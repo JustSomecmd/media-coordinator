@@ -70,7 +70,7 @@ class _Server(ThreadingHTTPServer):
 
 class FakeTA:
     def __init__(self, token: str = "secret-token", page_size: int = 2):
-        self.token = token
+        self.tokens = {token: True}          # token -> whether its user is an admin
         self.page_size = page_size
         self.allowed_hosts = {"127.0.0.1"}
         self.config = {"subscriptions": {"channel_size": 50, "live_channel_size": 50,
@@ -158,8 +158,12 @@ class FakeTA:
                 self._send(handler, 400, b"<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Bad Request (400)</title>\n"
                            b"</head>\n<body>\n  <h1>Bad Request (400)</h1><p></p>\n</body>\n</html>\n", "text/html")
                 return
-            if handler.headers.get("Authorization") != f"Token {self.token}":
+            given = (handler.headers.get("Authorization") or "").removeprefix("Token ")
+            if given not in self.tokens:
                 self._send(handler, 401, {"detail": "Invalid token."})
+                return
+            if parsed.path.startswith("/api/download/") and not self.tokens[given]:
+                self._send(handler, 403, {"detail": "You do not have permission to perform this action."})
                 return
             status, answer = self._route(method, parsed.path, query, body)
         self._send(handler, status, answer)
@@ -195,6 +199,9 @@ class FakeTA:
             else:
                 item["status"] = body["status"]
             return 200, body
+        if path == "/api/download/" and method == "GET":
+            items = [item for item in self.queue.values() if item["status"] == query.get("filter", item["status"])]
+            return 200, {"data": items, "paginate": {"total_hits": len(items), "last_page": False}}
         if path == "/api/download/" and method == "POST":
             autostart = query.get("autostart") == "true"
             added = 0

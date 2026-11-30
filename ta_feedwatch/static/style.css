@@ -98,10 +98,12 @@ h3 { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: 
 .bad { color: var(--bad); }
 .muted { color: var(--muted); }
 .card b.ok { color: var(--ok); }
+.card b.warn { color: var(--warn); }
 .card b.bad, .card span.bad { color: var(--bad); }
 .card em.warn { color: var(--warn); }
 
 .note { margin: 10px 0 0; padding: 8px 12px; border-radius: var(--radius); background: var(--panel); border-left: 3px solid var(--line); }
+.note.ok { border-left-color: var(--ok); }
 .note.bad { border-left-color: var(--bad); }
 .note.warn { border-left-color: var(--warn); }
 .doing { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
@@ -171,6 +173,39 @@ td.state .bad { overflow-wrap: anywhere; }
 .log time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .log .warning { color: var(--warn); }
 .log .error { color: var(--bad); }
+
+/* Log-in, setup and settings */
+main.center { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+.panel.lone { width: min(420px, 100%); margin: 0; }
+.panel.lone .brand { margin-bottom: 14px; }
+.panel h1 { font-size: 20px; margin: 0 0 8px; }
+.panel h2 { margin-bottom: 8px; }
+.panel p { margin: 0 0 10px; }
+.panel .note { margin: 0 0 12px; }
+.narrow { max-width: 620px; margin: 0 auto; }
+.narrow > .note { margin: 0 0 14px; }
+main > .note { margin: 0 0 14px; }
+.stack { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; margin: 4px 0 10px; }
+.stack label { display: flex; flex-direction: column; gap: 4px; width: 100%; color: var(--muted); font-size: 13px; }
+input[type=password], input[type=text] {
+  font: inherit;
+  font-size: 15px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  width: 100%;
+}
+input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+code { font-size: 13px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
 
 @media (max-width: 640px) {
   body { font-size: 14px; }

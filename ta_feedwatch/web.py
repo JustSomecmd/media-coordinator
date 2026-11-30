@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hmac
 import json
 import logging
 import os
@@ -11,12 +9,15 @@ import threading
 import time
 from collections import defaultdict, deque
 from html import escape
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import VERSION, youtube
+from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
+from .ta import TAError, TAUnreachable, TubeArchivist
 from .watcher import STATUS_LABELS, Watcher
 
 log = logging.getLogger("ta_feedwatch.web")
@@ -83,30 +84,153 @@ def esc(value) -> str:
     return escape("" if value is None else str(value), quote=True)
 
 
+def new_password_problem(password: str, again: str) -> str | None:
+    if len(password) < MIN_PASSWORD:
+        return f"The password needs at least {MIN_PASSWORD} characters."
+    if len(password) > 1024:
+        return "That password is longer than it needs to be."
+    if password != again:
+        return "The two passwords aren't the same."
+    return None
+
+
+def check_token(cfg: Config, token: str) -> tuple[str, str, bool]:
+    """Ask TubeArchivist whether a token works and is an admin's: (tone, message, may be saved)."""
+    client = TubeArchivist(cfg.ta_url, token, timeout=10)
+    try:
+        info = client.ping()
+        client.check_admin()
+    except TAUnreachable as err:
+        return ("warn", f"Saved, but it couldn't be checked: {err}. The watcher tries again every minute.", True)
+    except TAError as err:
+        return ("bad", f"Not saved: {err}.", False)
+    version = info.get("version") or ""
+    return ("ok", f"Saved and checked: TubeArchivist {version} takes it as an admin's token.", True)
+
+
 # -- the page -------------------------------------------------------------------------------
 
+BRAND = ("<div class=\"brand\"><img src=\"static/icon.svg\" alt=\"\" width=\"28\" height=\"28\">"
+         f"<span>TA feed watcher</span><small>{esc(VERSION)}</small></div>")
+
+
+def flash_html(flash: tuple[str, str] | None) -> str:
+    if not flash:
+        return ""
+    tone, text = flash
+    return f"<p class=\"note {esc(tone)}\" role=\"status\">{esc(text)}</p>"
+
+
 class Page:
-    def __init__(self, cfg: Config, db: DB, watcher: Watcher):
-        self.cfg, self.db, self.watcher = cfg, db, watcher
+    def __init__(self, cfg: Config, db: DB, watcher: Watcher, auth: Auth):
+        self.cfg, self.db, self.watcher, self.auth = cfg, db, watcher, auth
 
     def ta_link(self, path: str) -> str | None:
         return f"{self.cfg.ta_public_url}{path}" if self.cfg.ta_public_url else None
 
-    def document(self) -> str:
+    def document(self, title: str, main: str, nav: str | None = "", main_class: str = "") -> str:
+        header = f"<header>{BRAND}<nav>{nav}</nav></header>" if nav is not None else ""
+        main_attr = f" class=\"{main_class}\"" if main_class else ""
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            "<title>TA feed watcher</title>"
+            f"<title>{esc(title)}</title>"
             "<link rel=\"icon\" href=\"static/icon.svg\" type=\"image/svg+xml\">"
             "<link rel=\"stylesheet\" href=\"static/style.css\">"
             "<script src=\"static/app.js\" defer></script></head><body>"
-            "<header><div class=\"brand\"><img src=\"static/icon.svg\" alt=\"\" width=\"28\" height=\"28\">"
-            f"<span>TA feed watcher</span><small>{esc(VERSION)}</small></div>"
-            "<nav><form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
-            "<form method=\"post\" action=\"actions/sync\"><button class=\"quiet\">Read channels again</button></form>"
-            "</nav></header>"
-            f"<main>{self.main()}</main></body></html>"
+            f"{header}<main{main_attr}>{main}</main></body></html>"
         )
+
+    def dashboard(self, flash: tuple[str, str] | None = None) -> str:
+        nav = ("<form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
+               "<form method=\"post\" action=\"actions/sync\"><button class=\"quiet\">Read channels again</button></form>"
+               "<a class=\"button quiet\" href=\"settings\">Settings</a>")
+        return self.document("TA feed watcher", flash_html(flash) + f"<div id=\"live\">{self.main()}</div>", nav)
+
+    # pages without the dashboard
+
+    def login(self, error: str | None = None) -> str:
+        body = (
+            f"<div class=\"panel lone\">{BRAND}"
+            f"{flash_html(('bad', error)) if error else ''}"
+            "<form method=\"post\" action=\"login\" class=\"stack\">"
+            "<label>Password<input type=\"password\" name=\"password\" autocomplete=\"current-password\" "
+            "required autofocus></label>"
+            "<button>Log in</button></form></div>")
+        return self.document("Log in · TA feed watcher", body, nav=None, main_class="center")
+
+    def setup(self, error: str | None = None) -> str:
+        body = (
+            f"<div class=\"panel lone\">{BRAND}"
+            "<h1>Set up the watcher</h1>"
+            "<p>Choose a password for this page, and paste TubeArchivist's API token. "
+            "Whoever opens this page first sets the password, so do it now.</p>"
+            f"{flash_html(('bad', error)) if error else ''}"
+            "<form method=\"post\" action=\"setup\" class=\"stack\">"
+            f"<label>Password<input type=\"password\" name=\"password\" autocomplete=\"new-password\" "
+            f"minlength=\"{MIN_PASSWORD}\" required autofocus></label>"
+            f"<label>Repeat it<input type=\"password\" name=\"password2\" autocomplete=\"new-password\" "
+            f"minlength=\"{MIN_PASSWORD}\" required></label>"
+            "<label>TubeArchivist API token<input type=\"password\" name=\"token\" autocomplete=\"off\" "
+            "spellcheck=\"false\"></label>"
+            "<p class=\"hint\">It's on TubeArchivist's Settings → Application page, under Integrations, and it "
+            "has to be an admin's. It's checked with TubeArchivist before it's saved. You can also add it later "
+            "in Settings.</p>"
+            "<button>Save and start</button></form></div>")
+        return self.document("Set up · TA feed watcher", body, nav=None, main_class="center")
+
+    def settings(self, flash: tuple[str, str] | None = None) -> str:
+        auth = self.auth
+        ta = self.watcher.summary()["ta"]
+        source = auth.token_source()
+        hint = auth.token_hint()
+        if source == "page":
+            token_state = f"Saved here{', ending in ' + hint if hint else ''}."
+        elif source == "env":
+            token_state = (f"From TA_TOKEN in the environment{', ending in ' + hint if hint else ''}. "
+                           "A token saved here takes its place.")
+        else:
+            token_state = "Not set yet. The watcher waits until it has one."
+        if ta.get("ok"):
+            answer = f"<span class=\"ok\">TubeArchivist {esc(ta.get('version') or '')} takes it.</span>"
+        elif ta.get("error") and source:
+            answer = f"<span class=\"bad\">{esc(ta['error'])}</span>"
+        else:
+            answer = ""
+
+        if auth.password_source() == "env":
+            password = ("<p>Set by <code>WEB_PASSWORD</code> in the environment. Take it out of the "
+                        "environment to set one here.</p>")
+        else:
+            password = (
+                "<form method=\"post\" action=\"settings/password\" class=\"stack\">"
+                "<label>Current password<input type=\"password\" name=\"current\" "
+                "autocomplete=\"current-password\" required></label>"
+                f"<label>New password<input type=\"password\" name=\"password\" autocomplete=\"new-password\" "
+                f"minlength=\"{MIN_PASSWORD}\" required></label>"
+                f"<label>Repeat it<input type=\"password\" name=\"password2\" autocomplete=\"new-password\" "
+                f"minlength=\"{MIN_PASSWORD}\" required></label>"
+                "<button>Change password</button></form>"
+                "<p class=\"hint\">Changing it logs out every other browser. Forgot it? Start the container once "
+                "with <code>RESET_PASSWORD=true</code>, then open this page to choose a new one.</p>")
+
+        body = (
+            "<section class=\"narrow\">"
+            f"{flash_html(flash)}"
+            "<div class=\"panel\"><h2>TubeArchivist token</h2>"
+            f"<p>{esc(token_state)} {answer}</p>"
+            "<form method=\"post\" action=\"settings/token\" class=\"stack\">"
+            "<label>New token<input type=\"password\" name=\"token\" autocomplete=\"off\" spellcheck=\"false\" "
+            "required></label><button>Check and save</button></form>"
+            "<p class=\"hint\">On TubeArchivist's Settings → Application page, under Integrations. It has to be an "
+            "admin's, as only admins may add to the download queue. "
+            f"The watcher reaches TubeArchivist at <code>{esc(self.cfg.ta_url)}</code> (<code>TA_URL</code>).</p></div>"
+            f"<div class=\"panel\"><h2>Password</h2>{password}</div>"
+            "<div class=\"panel\"><h2>Log out</h2>"
+            "<form method=\"post\" action=\"logout\"><button class=\"quiet\">Log out of this browser</button></form>"
+            "</div></section>")
+        nav = "<a class=\"button quiet\" href=\"./\">Back to the watcher</a>"
+        return self.document("Settings · TA feed watcher", body, nav)
 
     def main(self) -> str:
         s = self.watcher.summary()
@@ -117,7 +241,9 @@ class Page:
     def status(self, s: dict) -> str:
         now = s["now"]
         ta = s["ta"]
-        if ta["ok"]:
+        if s["no_token"]:
+            ta_body = "<b class=\"warn\">No token yet</b><span><a href=\"settings\">Add it in Settings</a></span>"
+        elif ta["ok"]:
             ta_body = f"<b class=\"ok\">Connected</b><span>TubeArchivist {esc(ta['version'] or '')}</span>"
         elif ta["ok"] is None:
             ta_body = "<b>Connecting</b><span>&nbsp;</span>"
@@ -296,11 +422,19 @@ class Handler(BaseHTTPRequestHandler):
     page: Page
     cfg: Config
     watcher: Watcher
+    auth: Auth
     failures: dict = defaultdict(deque)
-    failures_lock = threading.Lock()
+    flashes: dict = {}
+    lock = threading.Lock()
 
     def log_message(self, format, *args):  # noqa: A002 - the base class's name
         log.debug("%s %s", self.address_string(), format % args)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.page.db.close()
 
     # answers
 
@@ -323,38 +457,61 @@ class Handler(BaseHTTPRequestHandler):
     def send_text(self, status: int, text: str) -> None:
         self.send(status, text.encode(), "text/plain; charset=utf-8")
 
-    def back(self) -> None:
-        depth = self.path.split("?")[0].count("/") - 1
-        self.send(303, b"", "text/plain; charset=utf-8", {"Location": "../" * depth or "./"})
+    def send_html(self, html: str, status: int = 200) -> None:
+        self.send(status, html.encode(), "text/html; charset=utf-8")
 
-    # checks
+    def relative(self, target: str) -> str:
+        """`target` ("", "login", "settings") as an address relative to this one, so a proxy's sub-path works."""
+        depth = urlparse(self.path).path.count("/") - 1
+        return ("../" * depth or "./") + target
 
-    def authorized(self) -> bool:
-        password = self.cfg.web_password
-        if not password:
-            return True
-        client = self.client_address[0]
+    def redirect(self, target: str, cookie: str | None = None) -> None:
+        extra = {"Location": self.relative(target)}
+        if cookie:
+            extra["Set-Cookie"] = cookie
+        self.send(303, b"", "text/plain; charset=utf-8", extra)
+
+    # log-ins
+
+    def session_id(self) -> str | None:
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie") or "")
+        except CookieError:
+            return None
+        morsel = cookie.get(COOKIE)
+        return morsel.value if morsel else None
+
+    def logged_in(self) -> bool:
+        return self.auth.session_valid(self.session_id())
+
+    def cookie(self, session_id: str) -> str:
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        return f"{COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}{secure}"
+
+    def cleared_cookie(self) -> str:
+        return f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+
+    def too_many_tries(self) -> bool:
         now = time.monotonic()
-        with self.failures_lock:
-            tries = self.failures[client]
+        with self.lock:
+            tries = self.failures[self.client_address[0]]
             while tries and now - tries[0] > 900:
                 tries.popleft()
-            if len(tries) >= 10:
-                self.send_text(429, "Too many wrong passwords. Try again in 15 minutes.")
-                return False
-        header = self.headers.get("Authorization", "")
-        if header.startswith("Basic "):
-            try:
-                _, _, given = base64.b64decode(header[6:]).decode("utf-8").partition(":")
-            except (ValueError, UnicodeDecodeError):
-                given = ""
-            if hmac.compare_digest(given.encode(), password.encode()):
-                return True
-            with self.failures_lock:
-                self.failures[client].append(now)
-        self.send(401, b"Password needed", "text/plain; charset=utf-8",
-                  {"WWW-Authenticate": 'Basic realm="TA feed watcher", charset="UTF-8"'})
-        return False
+            return len(tries) >= 10
+
+    def note_failure(self) -> None:
+        with self.lock:
+            self.failures[self.client_address[0]].append(time.monotonic())
+
+    def set_flash(self, session_id: str | None, tone: str, text: str) -> None:
+        if session_id:
+            with self.lock:
+                self.flashes[session_id] = (tone, text)
+
+    def take_flash(self) -> tuple[str, str] | None:
+        session_id = self.session_id()
+        with self.lock:
+            return self.flashes.pop(session_id, None) if session_id else None
 
     def same_origin(self) -> bool:
         """Refuse changes sent by a page on another site (other services on the same box count)."""
@@ -365,6 +522,15 @@ class Handler(BaseHTTPRequestHandler):
             return False
         hosts = {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}
         return urlparse(source).netloc in hosts
+
+    def read_form(self) -> dict[str, str]:
+        length = min(int(self.headers.get("Content-Length") or 0), 65536)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            fields = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=20)
+        except (UnicodeDecodeError, ValueError):
+            return {}
+        return {key: values[0] for key, values in fields.items()}
 
     # routes
 
@@ -387,12 +553,32 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_text(404, "Not found")
             return
-        if not self.authorized():
+        if path == "/setup":
+            if self.auth.needs_setup():
+                self.send_html(self.page.setup())
+            else:
+                self.redirect("")
+            return
+        if path == "/login":
+            if self.auth.needs_setup():
+                self.redirect("setup")
+            elif self.logged_in():
+                self.redirect("")
+            else:
+                self.send_html(self.page.login())
+            return
+        if not self.logged_in():
+            if path in ("/partial", "/api/status"):
+                self.send_text(401, "Log in first")
+            else:
+                self.redirect("setup" if self.auth.needs_setup() else "login")
             return
         if path == "/":
-            self.send(200, self.page.document().encode(), "text/html; charset=utf-8")
+            self.send_html(self.page.dashboard(self.take_flash()))
         elif path == "/partial":
-            self.send(200, self.page.main().encode(), "text/html; charset=utf-8")
+            self.send_html(self.page.main())
+        elif path == "/settings":
+            self.send_html(self.page.settings(self.take_flash()))
         elif path == "/api/status":
             self.send(200, json.dumps(self.page.status_json()).encode(), "application/json")
         else:
@@ -400,14 +586,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if not self.authorized():
-            return
         if not self.same_origin():
             self.send_text(403, "Refused: sent from another site")
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(min(length, 65536))
+        form = self.read_form()
+        if path == "/setup":
+            self.post_setup(form)
+            return
+        if path == "/login":
+            self.post_login(form)
+            return
+        if not self.logged_in():
+            self.send_text(401, "Log in first")
+            return
+        session_id = self.session_id()
+        if path == "/logout":
+            self.auth.end_session(session_id)
+            self.redirect("login", self.cleared_cookie())
+            return
+        if path == "/settings/token":
+            self.post_token(form, session_id)
+            return
+        if path == "/settings/password":
+            self.post_password(form, session_id)
+            return
         if path == "/actions/check":
             self.watcher.request_check()
         elif path == "/actions/sync":
@@ -423,13 +625,84 @@ class Handler(BaseHTTPRequestHandler):
         if "application/json" in (self.headers.get("Accept") or ""):
             self.send(202, b'{"ok": true}', "application/json")
         else:
-            self.back()
+            self.redirect("")
+
+    def post_setup(self, form: dict) -> None:
+        if not self.auth.needs_setup():
+            self.redirect("")
+            return
+        password, again = form.get("password", ""), form.get("password2", "")
+        token = form.get("token", "").strip()
+        problem = new_password_problem(password, again)
+        if problem:
+            self.send_html(self.page.setup(problem), 400)
+            return
+        message = None
+        if token:
+            tone, message, saveable = check_token(self.cfg, token)
+            if not saveable:
+                self.send_html(self.page.setup(message), 400)
+                return
+        self.auth.set_password(password)
+        session_id = self.auth.new_session()
+        if token:
+            self.auth.set_token(token)
+            self.watcher.token_changed()
+            self.set_flash(session_id, tone, f"Set up. {message}")
+        else:
+            self.set_flash(session_id, "warn", "Set up. Add TubeArchivist's API token in Settings to start watching.")
+        self.watcher.say("info", "Set up: password chosen on the page")
+        self.redirect("", self.cookie(session_id))
+
+    def post_login(self, form: dict) -> None:
+        if self.auth.needs_setup():
+            self.redirect("setup")
+            return
+        if self.too_many_tries():
+            self.send_html(self.page.login("Too many wrong passwords. Try again in 15 minutes."), 429)
+            return
+        if not self.auth.check_password(form.get("password", "")):
+            self.note_failure()
+            self.send_html(self.page.login("That's not the password."), 401)
+            return
+        self.redirect("", self.cookie(self.auth.new_session()))
+
+    def post_token(self, form: dict, session_id: str | None) -> None:
+        token = form.get("token", "").strip()
+        if not token:
+            self.set_flash(session_id, "bad", "Paste a token first.")
+        else:
+            tone, message, saveable = check_token(self.cfg, token)
+            if saveable:
+                self.auth.set_token(token)
+                self.watcher.token_changed()
+            self.set_flash(session_id, tone, message)
+        self.redirect("settings")
+
+    def post_password(self, form: dict, session_id: str | None) -> None:
+        if self.auth.password_source() == "env":
+            self.set_flash(session_id, "bad", "The password is set by WEB_PASSWORD in the environment.")
+        elif self.too_many_tries():
+            self.set_flash(session_id, "bad", "Too many wrong passwords. Try again in 15 minutes.")
+        elif not self.auth.check_password(form.get("current", "")):
+            self.note_failure()
+            self.set_flash(session_id, "bad", "The current password isn't right, so nothing changed.")
+        else:
+            problem = new_password_problem(form.get("password", ""), form.get("password2", ""))
+            if problem:
+                self.set_flash(session_id, "bad", problem)
+            else:
+                self.auth.set_password(form["password"])
+                self.auth.end_other_sessions(keep=session_id)
+                self.set_flash(session_id, "ok", "Password changed. Every other browser is logged out.")
+                self.watcher.say("info", "Password changed on the Settings page")
+        self.redirect("settings")
 
 
-def make_server(cfg: Config, db: DB, watcher: Watcher) -> ThreadingHTTPServer:
+def make_server(cfg: Config, db: DB, watcher: Watcher, auth: Auth) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {
-        "page": Page(cfg, db, watcher), "cfg": cfg, "watcher": watcher,
-        "failures": defaultdict(deque), "failures_lock": threading.Lock(),
+        "page": Page(cfg, db, watcher, auth), "cfg": cfg, "watcher": watcher, "auth": auth,
+        "failures": defaultdict(deque), "flashes": {}, "lock": threading.Lock(),
     })
     server = ThreadingHTTPServer((cfg.web_host, cfg.web_port), handler)
     server.daemon_threads = True
