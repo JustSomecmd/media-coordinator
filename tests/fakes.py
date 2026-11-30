@@ -1,0 +1,294 @@
+"""A made-up TubeArchivist and a made-up YouTube, answering as the real ones do.
+
+The TubeArchivist side follows its source (backend/, November 2026): paged lists with
+"paginate", the admin-only download queue, the extract_download task that skips indexed,
+queued, ignored, upcoming and live videos and raises a queued one to priority with autostart,
+and Django's 400 page for a host name missing from TA_HOST.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+from xml.sax.saxutils import escape
+
+
+class Clock:
+    def __init__(self, start: float = 1_800_000_000.0):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def make_feed(channel_id: str, entries: list[tuple[str, str, str]], name: str = "Channel") -> bytes:
+    """An Atom feed shaped like YouTube's /feeds/videos.xml."""
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" '
+        'xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">\n'
+        f' <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"/>\n'
+        f' <id>yt:channel:{channel_id[2:]}</id>\n <yt:channelId>{channel_id[2:]}</yt:channelId>\n'
+        f' <title>{escape(name)}</title>\n'
+        f' <author>\n  <name>{escape(name)}</name>\n  <uri>https://www.youtube.com/channel/{channel_id}</uri>\n </author>\n'
+        ' <published>2015-01-01T00:00:00+00:00</published>\n'
+    ]
+    for video_id, title, published in entries:
+        parts.append(
+            ' <entry>\n'
+            f'  <id>yt:video:{video_id}</id>\n'
+            f'  <yt:videoId>{video_id}</yt:videoId>\n'
+            f'  <yt:channelId>{channel_id}</yt:channelId>\n'
+            f'  <title>{escape(title)}</title>\n'
+            f'  <link rel="alternate" href="https://www.youtube.com/watch?v={video_id}"/>\n'
+            f'  <author>\n   <name>{escape(name)}</name>\n   <uri>https://www.youtube.com/channel/{channel_id}</uri>\n  </author>\n'
+            f'  <published>{published}</published>\n'
+            f'  <updated>{published}</updated>\n'
+            '  <media:group>\n'
+            f'   <media:title>{escape(title)}</media:title>\n'
+            f'   <media:content url="https://www.youtube.com/v/{video_id}?version=3" type="application/x-shockwave-flash" width="640" height="390"/>\n'
+            f'   <media:thumbnail url="https://i4.ytimg.com/vi/{video_id}/hqdefault.jpg" width="480" height="360"/>\n'
+            '   <media:description></media:description>\n'
+            '   <media:community>\n    <media:starRating count="10" average="5.00" min="1" max="5"/>\n'
+            '    <media:statistics views="100"/>\n   </media:community>\n'
+            '  </media:group>\n'
+            ' </entry>\n')
+    parts.append('</feed>\n')
+    return "".join(parts).encode()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class FakeTA:
+    def __init__(self, token: str = "secret-token", page_size: int = 2):
+        self.token = token
+        self.page_size = page_size
+        self.allowed_hosts = {"127.0.0.1"}
+        self.config = {"subscriptions": {"channel_size": 50, "live_channel_size": 50,
+                                         "shorts_channel_size": 50, "auto_start": False}}
+        self.channels: list[dict] = []
+        self.videos: dict[str, dict] = {}
+        self.queue: dict[str, dict] = {}
+        self.tasks: dict[str, dict] = {}
+        self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
+        self.task_pending_reads = 0          # how many times a new task answers PENDING first
+        self.calls: list[tuple[str, str, dict, object]] = []
+        self.lock = threading.Lock()
+        self._ids = itertools.count(1)
+        self.server: _Server | None = None
+        self.port: int | None = None
+
+    # control
+
+    def start(self, port: int = 0) -> "FakeTA":
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                fake._handle(self, "GET")
+
+            def do_POST(self):
+                fake._handle(self, "POST")
+
+        self.server = _Server(("127.0.0.1", port), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def add_channel(self, channel_id: str, name: str, *, overwrites: dict | None = None,
+                    tabs: list[str] | None = None, active: bool = True) -> None:
+        self.channels.append({
+            "channel_id": channel_id, "channel_name": name, "channel_active": active,
+            "channel_subscribed": True, "channel_overwrites": overwrites or {},
+            "channel_tabs": tabs if tabs is not None else ["videos", "streams", "shorts"],
+            "channel_last_refresh": "2026-11-29T00:00:00+00:00", "channel_subs": 1000,
+        })
+
+    def finish_download(self, video_id: str) -> None:
+        with self.lock:
+            item = self.queue.pop(video_id)
+            self.videos[video_id] = {"youtube_id": video_id, "title": item["title"]}
+
+    def posts(self, path: str) -> list[tuple[str, str, dict, object]]:
+        return [call for call in self.calls if call[0] == "POST" and call[1] == path]
+
+    # answers
+
+    def _send(self, handler, status: int, body, content_type: str = "application/json") -> None:
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+
+    def _handle(self, handler, method: str) -> None:
+        parsed = urlparse(handler.path)
+        query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+        body = None
+        if method == "POST":
+            length = int(handler.headers.get("Content-Length") or 0)
+            body = json.loads(handler.rfile.read(length) or b"null")
+        with self.lock:
+            self.calls.append((method, parsed.path, query, body))
+            host = (handler.headers.get("Host") or "").rsplit(":", 1)[0]
+            if host not in self.allowed_hosts:
+                self._send(handler, 400, b"<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Bad Request (400)</title>\n"
+                           b"</head>\n<body>\n  <h1>Bad Request (400)</h1><p></p>\n</body>\n</html>\n", "text/html")
+                return
+            if handler.headers.get("Authorization") != f"Token {self.token}":
+                self._send(handler, 401, {"detail": "Invalid token."})
+                return
+            status, answer = self._route(method, parsed.path, query, body)
+        self._send(handler, status, answer)
+
+    def _route(self, method, path, query, body):
+        parts = [part for part in path.split("/") if part]
+        if path == "/api/ping/":
+            return 200, {"response": "pong", "user": 1, "version": "v0.6.0", "ta_update": None}
+        if path == "/api/appsettings/config/":
+            return 200, self.config
+        if path == "/api/channel/" and method == "GET":
+            subscribed = [c for c in self.channels if c["channel_subscribed"]] if query.get("filter") == "subscribed" else self.channels
+            page = int(query.get("page", 1))
+            start = (page - 1) * self.page_size
+            data = subscribed[start:start + self.page_size]
+            pages = -(-len(subscribed) // self.page_size)
+            return 200, {"data": data, "paginate": {
+                "page_size": self.page_size, "page_from": start, "current_page": page,
+                "last_page": pages if page < pages and pages > 1 else False,
+                "total_hits": len(subscribed), "max_hits": False, "prev_pages": None, "next_pages": [], "params": ""}}
+        if parts[:2] == ["api", "video"] and len(parts) == 3:
+            video = self.videos.get(parts[2])
+            return (200, video) if video else (404, {"error": "video not found"})
+        if parts[:2] == ["api", "download"] and len(parts) == 3:
+            video_id = parts[2]
+            item = self.queue.get(video_id)
+            if method == "GET":
+                return (200, item) if item else (404, {"error": "Download item not found"})
+            if not item:
+                return 404, {"error": "Download item not found"}
+            if body["status"] == "priority":
+                item.update(status="pending", auto_start=True, message=None)
+            else:
+                item["status"] = body["status"]
+            return 200, body
+        if path == "/api/download/" and method == "POST":
+            autostart = query.get("autostart") == "true"
+            added = 0
+            for entry in body["data"]:
+                ref = entry["youtube_id"]
+                video_id = ref.rsplit("/", 1)[-1].split("=")[-1]
+                kind = "shorts" if "/shorts/" in ref else "videos"
+                if video_id in self.videos:
+                    continue
+                if video_id in self.queue:
+                    if autostart and self.queue[video_id]["status"] == "pending":
+                        self.queue[video_id]["auto_start"] = True
+                    continue
+                if video_id in self.unavailable:
+                    continue
+                self.queue[video_id] = {"youtube_id": video_id, "status": "pending", "auto_start": autostart,
+                                        "title": f"Title of {video_id}", "vid_type": kind, "channel_id": "UC",
+                                        "channel_name": "x", "channel_indexed": True, "duration": "1:00",
+                                        "published": None, "timestamp": 0, "vid_thumb_url": None}
+                added += 1
+            task_id = f"task-{next(self._ids)}"
+            self.tasks[task_id] = {"status": "SUCCESS", "result": f"added {added} Videos to Queue" if added else None,
+                                   "pending_reads": self.task_pending_reads, "name": "extract_download",
+                                   "traceback": None, "date_done": "2026-11-30T00:00:00"}
+            return 200, {"message": "add to queue task started", "task_id": task_id}
+        if parts[:3] == ["api", "task", "by-id"] and len(parts) == 4:
+            task = self.tasks.get(parts[3])
+            if not task:
+                return 404, {"error": "task ID not found"}
+            if task["pending_reads"] > 0:
+                task["pending_reads"] -= 1
+                return 200, {**task, "status": "PENDING", "result": None}
+            return 200, task
+        return 404, {"error": "not found"}
+
+
+class FakeYouTube:
+    def __init__(self):
+        self.feeds: dict[str, tuple[int, bytes]] = {}   # "channel_id=UC..." or "playlist_id=UULF..." -> answer
+        self.api: dict[str, list[dict]] = {}            # playlist ID -> playlistItems
+        self.api_key = "api-key"
+        self.requests: list[str] = []
+        self.server: _Server | None = None
+
+    def start(self) -> "FakeYouTube":
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+                fake.requests.append(self.path)
+                if parsed.path == "/feeds/videos.xml":
+                    key = "&".join(f"{k}={v}" for k, v in query.items())
+                    status, body = fake.feeds.get(key, (404, b"<!DOCTYPE html><html><body>404</body></html>"))
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/xml; charset=UTF-8" if status == 200 else "text/html")
+                elif parsed.path == "/youtube/v3/playlistItems":
+                    if query.get("key") != fake.api_key:
+                        status, body = 400, json.dumps({"error": {"message": "API key not valid."}}).encode()
+                    else:
+                        status = 200
+                        body = json.dumps({"items": fake.api.get(query.get("playlistId"), [])}).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                else:
+                    status, body = 404, b""
+                    self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = _Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def set_feed(self, channel_id: str, kind: str, entries: list[tuple[str, str, str]], status: int = 200) -> None:
+        prefixes = {"videos": "UULF", "shorts": "UUSH", "streams": "UULV"}
+        key = f"channel_id={channel_id}" if kind == "all" else f"playlist_id={prefixes[kind]}{channel_id[2:]}"
+        self.feeds[key] = (status, make_feed(channel_id, entries))
+
+    def fail_feed(self, channel_id: str, kind: str, status: int = 404) -> None:
+        prefixes = {"videos": "UULF", "shorts": "UUSH", "streams": "UULV"}
+        key = f"channel_id={channel_id}" if kind == "all" else f"playlist_id={prefixes[kind]}{channel_id[2:]}"
+        self.feeds[key] = (status, b"<!DOCTYPE html><html><body>Error 404 (Not Found)</body></html>")

@@ -1,0 +1,59 @@
+# Add the feedwatch service to the compose file TubeArchivist is in.
+# Keep the token out of this file: put TA_TOKEN=... in a .env file next to it.
+#
+# Two ways to set it up, depending on how TubeArchivist is attached to gluetun.
+# `docker compose config` shows `network_mode: service:gluetun` under tubearchivist if it is.
+
+services:
+
+  # --- A: TubeArchivist is on the compose network by its own name -------------------------
+  feedwatch:
+    image: ghcr.io/justsomecmd/ta-feedwatch:latest
+    container_name: ta-feedwatch
+    restart: unless-stopped
+    depends_on:
+      - tubearchivist
+    ports:
+      - "8095:8095"                       # the web app; leave out to reach it only through a proxy
+    environment:
+      - TA_URL=http://tubearchivist:8000  # add "tubearchivist" to TubeArchivist's TA_HOST (space-separated)
+      - TA_TOKEN=${TA_TOKEN}              # an admin's token, from TubeArchivist's settings page
+      - TA_PUBLIC_URL=http://box:8000     # optional: where your browser opens TubeArchivist, for links
+      - POLL_MINUTES=5
+      - WEB_PASSWORD=${FEEDWATCH_PASSWORD}  # optional
+      - TZ=Europe/Amsterdam
+      - PUID=99                           # Unraid's nobody:users; the data folder is handed to them
+      - PGID=100
+    volumes:
+      - /mnt/user/appdata/ta-feedwatch:/data
+
+  # --- B: TubeArchivist runs inside gluetun (network_mode: service:gluetun) ----------------
+  # Put the watcher inside gluetun too: its YouTube requests then leave through the VPN like
+  # TubeArchivist's downloads, and it reaches TubeArchivist on localhost.
+  #
+  # feedwatch:
+  #   image: ghcr.io/justsomecmd/ta-feedwatch:latest
+  #   container_name: ta-feedwatch
+  #   restart: unless-stopped
+  #   network_mode: service:gluetun
+  #   depends_on:
+  #     - gluetun
+  #     - tubearchivist
+  #   environment:
+  #     - TA_URL=http://localhost:8000      # add "localhost" to TubeArchivist's TA_HOST
+  #     - TA_TOKEN=${TA_TOKEN}
+  #     - TA_PUBLIC_URL=http://box:8000
+  #     - TZ=Europe/Amsterdam
+  #     - PUID=99
+  #     - PGID=100
+  #   volumes:
+  #     - /mnt/user/appdata/ta-feedwatch:/data
+  #
+  # and publish the web app's port on gluetun, next to TubeArchivist's:
+  #
+  # gluetun:
+  #   ports:
+  #     - "8095:8095"
+  #
+  # Leaving the watcher outside gluetun while TubeArchivist is inside also works:
+  # TA_URL=http://gluetun:8000, with "gluetun" in TA_HOST.
