@@ -52,13 +52,14 @@ Both can be changed later on the web app's Settings page. Until there's a token,
 - **Logging in:** with the password chosen on the first visit. A log-in lasts 30 days from its last use. *Log out* is on the Settings page.
 - **Settings:** a new TubeArchivist token (checked before it's saved), and a new password (which logs out every other browser).
 
-- **The top of the page:** whether TubeArchivist answers, how many channels and feeds are watched (and how many are failing), when the next feed is read, whether downloads start at once, and the Data API calls used today.
+- **The bar at the top:** what the watcher is doing this moment: which channel's feed it's checking (with a pulsing dot), or that it's waiting and which channel is next, with a countdown. Below that, how the last read went (nothing new, new videos, or the error) and how many feeds are still due. It changes as the watcher moves on, without reloading the page. If the page stops hearing from the watcher for 40 seconds, the bar says so.
+- **The cards:** whether TubeArchivist answers, how many channels and feeds are watched (and how many are failing), how often feeds are read, whether downloads start at once, and the Data API calls used today.
 - **Buttons:** *Check every feed now* and *Read channels again*.
 - **New videos:** each one with what happened to it, a link to it in TubeArchivist, and a *Try again* button for one that wasn't added.
 - **Channels:** each feed's state and when the channel last had a new video.
 - **Log:** what the watcher did.
 
-The page updates itself every 10 seconds. `GET /api/status` gives the same as JSON, to a logged-in browser. `GET /healthz` answers without logging in, for Docker's health check.
+The bar gets its news over one open connection to `/events` (server-sent events). The rest of the page reloads its lists every 10 seconds, and within a few seconds when the watcher changes something on them. Behind a reverse proxy, the proxy has to pass `/events` on as it comes rather than buffering it; when it doesn't, the page notices and asks `/now` every 3 seconds instead. `GET /api/status` gives the page's figures as JSON, to a logged-in browser. `GET /healthz` answers without logging in, for Docker's health check.
 
 ## Things to know
 

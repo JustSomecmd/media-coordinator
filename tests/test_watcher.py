@@ -1,4 +1,5 @@
 import http.client
+import json
 import os
 import sys
 import tempfile
@@ -6,6 +7,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -311,6 +313,59 @@ class WatcherTest(unittest.TestCase):
         self.run_idle()
         self.assertTrue(self.watcher.summary()["ta"]["ok"])
 
+    def test_says_what_it_is_doing(self):
+        seen = []
+        fetch = youtube.fetch_feed
+
+        def watched_fetch(*args, **kwargs):
+            seen.append(dict(self.watcher.activity))
+            return fetch(*args, **kwargs)
+
+        with mock.patch.object(youtube, "fetch_feed", watched_fetch):
+            self.assertEqual(self.watcher.activity["what"], "start")
+            self.start_watching()
+            self.assertEqual({(a["what"], a["channel"], a["kind"]) for a in seen},
+                             {("feed", "Alpha", "all"), ("feed", "Bravo", "videos"), ("feed", "Delta", "shorts")})
+            self.assertEqual(self.watcher.activity["what"], "idle")
+            state = self.watcher.now_state()
+            self.assertTrue(state["last"]["first"])
+            self.assertEqual(state["due"], 0)
+            self.assertGreater(state["next"]["at"], self.clock())
+
+            self.yt.set_feed(CH_A, "all", [("new00000003", "Fresh", iso(self.clock()))] + self.old)
+            self.yt.fail_feed(CH_B, "videos", 500)
+            self.watcher.request_check()
+            self.assertEqual(self.watcher.now_state()["due"], 3)
+            sent = []
+            handle = self.watcher.handle_video
+
+            def watched_handle(video_id):
+                handle(video_id)
+                sent.append(dict(self.watcher.activity))
+
+            with mock.patch.object(self.watcher, "handle_video", watched_handle):
+                for _ in range(3):
+                    self.watcher.step()
+                    last = self.watcher.last_read
+                    if last["channel_id"] == CH_A:
+                        self.assertEqual(last["new"], 1)
+                    elif last["channel_id"] == CH_B:
+                        self.assertIn("500", last["error"])
+                    else:
+                        self.assertEqual((last["new"], last["first"]), (0, False))
+            self.assertEqual([(a["what"], a["action"], a["title"]) for a in sent], [("video", "send", "Fresh")])
+            self.assertFalse(self.watcher.step())
+            self.assertEqual(self.watcher.activity["what"], "idle")
+
+    def test_change_wakes_a_waiting_page(self):
+        seen = self.watcher.version
+        self.assertEqual(self.watcher.wait_for_change(seen, 0.01), seen)
+        threading.Timer(0.1, self.watcher.set_activity, args=("sync",)).start()
+        self.assertGreater(self.watcher.wait_for_change(seen, 5), seen)
+        seen = self.watcher.version
+        self.watcher.set_activity("sync")  # the same again: nothing new to tell
+        self.assertEqual(self.watcher.version, seen)
+
     def test_autostart_can_follow_tubearchivist(self):
         cfg = make_config(self.ta.url, self.yt.url, self.tmp.name, autostart="ta")
         self.watcher = Watcher(cfg, self.db, clock=self.clock)
@@ -517,6 +572,51 @@ class WebTest(unittest.TestCase):
         self.assertIn("Sent to TubeArchivist", body)
         self.assertEqual(self.browser.get("/partial")[0], 200)
         self.assertIn('"channels": 1', self.browser.get("/api/status")[2])
+
+    def test_bar_says_what_the_watcher_is_doing(self):
+        self.assertEqual(self.browser.get("/now")[0], 401)
+        self.assertEqual(self.browser.get("/events")[0], 401)
+        self.set_up()
+        self.run_watcher()
+        self.watcher.request_check()
+        self.run_watcher()
+        state = json.loads(self.browser.get("/now")[2])
+        self.assertEqual(state["tone"], "idle")
+        self.assertIn("Waiting. Next: <b>Alpha &lt;b&gt;</b>", state["html"])
+        self.assertIn("Last: Alpha &lt;b&gt;, first read", state["html"])
+        page = self.browser.get("/")[2]
+        self.assertIn('id="now" class="now idle"', page)
+
+        self.watcher.set_activity("feed", channel="Alpha <b>", channel_id=CH_A, kind="shorts")
+        state = json.loads(self.browser.get("/now")[2])
+        self.assertEqual(state["tone"], "busy")
+        self.assertIn('Checking <b>Alpha &lt;b&gt;</b> <span class="tag">Shorts</span>', state["html"])
+
+    def test_bar_is_sent_as_it_changes(self):
+        self.set_up()
+        self.run_watcher()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/events", headers={"Cookie": self.browser.cookie})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+
+        def next_event():
+            while True:
+                line = response.fp.readline().decode()
+                if line.startswith("data: "):
+                    return json.loads(line[6:])
+
+        self.assertEqual(next_event()["tone"], "idle")
+        self.watcher.set_activity("sync")
+        self.assertIn("Reading the subscribed channels", next_event()["html"])
+        conn.close()
+        self.watcher.stop()
+        for _ in range(100):
+            if self.server.RequestHandlerClass.streams.open == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.server.RequestHandlerClass.streams.open, 0)
 
     def test_static_and_health_need_no_log_in(self):
         status, headers, _ = self.browser.get("/static/style.css")

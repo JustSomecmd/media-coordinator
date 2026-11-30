@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -36,6 +37,10 @@ STATUS_TONE = {
 }
 RETRYABLE = {"retry": "Try now", "failed": "Try again", "waiting": "Try now",
              "removed": "Queue again", "old": "Queue anyway"}
+
+STREAM_LIMIT = 16          # open /events streams at once; past that a page asks every few seconds
+STREAM_HEARTBEAT = 15.0    # seconds between sends when nothing changes, so dead streams are noticed
+STREAM_LIFETIME = 600.0    # a stream ends after this and the browser opens a new one (and logs in again)
 
 
 # -- formatting -----------------------------------------------------------------------------
@@ -76,6 +81,33 @@ def clock(ts: float | None, now: float) -> str:
     return time.strftime("%d %b %H:%M", local)
 
 
+def since_text(ts: float, now: float) -> str:
+    """To the second, for the bar at the top; app.js keeps it ticking with the same wording."""
+    delta = max(0.0, now - ts)
+    if delta < 2:
+        return "just now"
+    if delta < 60:
+        return f"{int(delta)} s ago"
+    if delta < 3600:
+        return f"{int(delta // 60)} min ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)} h ago"
+    return f"{int(delta // 86400)} d ago"
+
+
+def until_text(ts: float, now: float) -> str:
+    delta = ts - now
+    if delta < 1:
+        return "now"
+    if delta < 60:
+        return f"in {math.ceil(delta)} s"
+    if delta < 600:
+        return f"in {int(delta // 60)} min {int(delta % 60)} s"
+    if delta < 3600:
+        return f"in {round(delta / 60)} min"
+    return f"in {int(delta // 3600)} h {int(delta % 3600 // 60)} min"
+
+
 def plural(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
 
@@ -114,6 +146,30 @@ BRAND = ("<div class=\"brand\"><img src=\"static/icon.svg\" alt=\"\" width=\"28\
          f"<span>TA feed watcher</span><small>{esc(VERSION)}</small></div>")
 
 
+def channel_ref(item: dict, bold: bool = True) -> str:
+    """A channel's name for the bar, with the kind of feed when it's one of several."""
+    name = esc(item.get("channel") or item.get("channel_id") or "a channel")
+    text = f"<b>{name}</b>" if bold else name
+    kind = item.get("kind")
+    if kind in ("videos", "shorts", "streams"):
+        label = youtube.KIND_LABELS[kind]
+        text += f" <span class=\"tag\">{esc(label[:1].upper() + label[1:])}</span>"
+    return text
+
+
+def since_span(ts: float, now: float) -> str:
+    return f"<span data-ago=\"{ts:.3f}\">{esc(since_text(ts, now))}</span>"
+
+
+def until_span(ts: float, now: float) -> str:
+    return f"<span data-until=\"{ts:.3f}\">{esc(until_text(ts, now))}</span>"
+
+
+def _short(text: str, limit: int = 90) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def flash_html(flash: tuple[str, str] | None) -> str:
     if not flash:
         return ""
@@ -145,7 +201,70 @@ class Page:
         nav = ("<form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
                "<form method=\"post\" action=\"actions/sync\"><button class=\"quiet\">Read channels again</button></form>"
                "<a class=\"button quiet\" href=\"settings\">Settings</a>")
-        return self.document("TA feed watcher", flash_html(flash) + f"<div id=\"live\">{self.main()}</div>", nav)
+        state = self.now_payload()
+        bar = (f"<div id=\"now\" class=\"now {esc(state['tone'])}\" data-now=\"{state['now']:.3f}\" "
+               f"data-revision=\"{state['revision']}\">{state['html']}</div>")
+        return self.document("TA feed watcher", flash_html(flash) + bar + f"<div id=\"live\">{self.main()}</div>", nav)
+
+    # the bar at the top: what the watcher is doing this moment
+
+    def now_payload(self) -> dict:
+        state = self.watcher.now_state()
+        tone, html = self.now_bar(state)
+        return {"now": state["now"], "tone": tone, "html": html, "revision": state["revision"]}
+
+    def now_bar(self, n: dict) -> tuple[str, str]:
+        now = n["now"]
+        act = n["activity"]
+        what = act.get("what")
+        nxt = n["next"]
+        idle = what in ("idle", "start")
+        if not n["alive"]:
+            tone, head = "bad", "Stopped: the watcher hasn't moved for 5 minutes. See the container's log."
+        elif what == "no_token":
+            tone, head = "warn", "Waiting for a TubeArchivist token. Add it in <a href=\"settings\">Settings</a>."
+        elif what == "feed":
+            tone, head = "busy", f"Checking {channel_ref(act)}"
+        elif what == "sync":
+            tone, head = "busy", "Reading the subscribed channels from TubeArchivist"
+        elif what == "video":
+            verb = {"send": "Sending to TubeArchivist", "verify": "Asking TubeArchivist about",
+                    "queue": "Checking TubeArchivist's queue for"}.get(act.get("action"), "Checking")
+            tone = "busy"
+            head = (f"{verb}: <b>{esc(act.get('title'))}</b> "
+                    f"<span class=\"muted\">{esc(act.get('channel'))}</span>")
+        elif nxt:
+            tone, head = "idle", f"Waiting. Next: {channel_ref(nxt)} {until_span(nxt['at'], now)}"
+        else:
+            tone, head = "idle", "Starting" if what == "start" else "Waiting: there are no feeds to read"
+
+        sub = []
+        last = n["last"]
+        if last:
+            if last.get("error"):
+                result = f"<span class=\"bad\">failed: {esc(_short(last['error']))}</span>"
+            elif last.get("unchanged"):
+                result = "no change"
+            elif last.get("first"):
+                result = "first read, nothing queued"
+            elif last.get("new"):
+                result = f"<span class=\"ok\">{plural(last['new'], 'new video')}</span>"
+            elif last.get("earlier"):
+                result = "read"
+            else:
+                result = "nothing new"
+            if last.get("source") == "api":
+                result += " (through the Data API)"
+            sub.append(f"Last: {channel_ref(last, bold=False)}, {result}, {since_span(last['at'], now)}")
+        if nxt and not idle and what != "no_token":
+            sub.append(f"Next: {channel_ref(nxt, bold=False)} {until_span(nxt['at'], now)}")
+        more = n["due"] - (1 if nxt and nxt["at"] <= now else 0)  # due now, besides the next one
+        if more > 0 and not idle:
+            sub.append(f"{plural(more, 'more feed')} due now")
+        html = ("<span class=\"dot\" aria-hidden=\"true\"></span><div class=\"now-text\">"
+                f"<div class=\"now-head\">{head}</div>"
+                f"<div class=\"now-sub\">{' · '.join(sub) or '&nbsp;'}</div></div>")
+        return tone, html
 
     # pages without the dashboard
 
@@ -257,8 +376,8 @@ class Page:
             watching += f" · {s['feeds_starting']} not read yet"
         watching += "</span>"
 
-        poll = (f"<b>Every {s['poll_minutes']:g} min</b><span>next feed {esc(until(s['next_poll'], now))}"
-                f" · channels read {esc(ago(s['last_sync'], now))}</span>")
+        poll = (f"<b>Every {s['poll_minutes']:g} min</b>"
+                f"<span>channels read from TubeArchivist {esc(ago(s['last_sync'], now))}</span>")
         if s["last_sync_error"]:
             poll = f"<b>Every {s['poll_minutes']:g} min</b><span class=\"bad\">{esc(s['last_sync_error'])}</span>"
 
@@ -281,13 +400,9 @@ class Page:
             f"<div class=\"card\"><h3>{esc(title)}</h3>{body}</div>" for title, body in cards) + "</section>"
 
         notes = []
-        if not s["alive"]:
-            notes.append("<p class=\"note bad\">The watcher hasn't moved for 5 minutes. See the container's log.</p>")
         if s["too_many_feeds"]:
             notes.append("<p class=\"note warn\">There are more feeds than fit in one round at a second apart, "
                          "so each is read less often than POLL_MINUTES says. Raise POLL_MINUTES to match.</p>")
-        if s["doing"]:
-            notes.append(f"<p class=\"doing\">{esc(s['doing'])}…</p>")
 
         counts = s["counts"]
         order = ["downloaded", "in_queue", "queued", "retry", "waiting", "failed", "removed", "already", "ignored", "old"]
@@ -426,6 +541,7 @@ class Handler(BaseHTTPRequestHandler):
     failures: dict = defaultdict(deque)
     flashes: dict = {}
     lock = threading.Lock()
+    streams: "Streams"
 
     def log_message(self, format, *args):  # noqa: A002 - the base class's name
         log.debug("%s %s", self.address_string(), format % args)
@@ -568,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(self.page.login())
             return
         if not self.logged_in():
-            if path in ("/partial", "/api/status"):
+            if path in ("/partial", "/api/status", "/now", "/events"):
                 self.send_text(401, "Log in first")
             else:
                 self.redirect("setup" if self.auth.needs_setup() else "login")
@@ -577,12 +693,49 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(self.page.dashboard(self.take_flash()))
         elif path == "/partial":
             self.send_html(self.page.main())
+        elif path == "/now":
+            self.send(200, json.dumps(self.page.now_payload()).encode(), "application/json")
+        elif path == "/events":
+            self.stream_now()
         elif path == "/settings":
             self.send_html(self.page.settings(self.take_flash()))
         elif path == "/api/status":
             self.send(200, json.dumps(self.page.status_json()).encode(), "application/json")
         else:
             self.send_text(404, "Not found")
+
+    def stream_now(self) -> None:
+        """Server-sent events: the bar's contents each time the watcher moves on to something else."""
+        if self.command == "HEAD" or not self.streams.enter():
+            # Refused when too many are open: the page then asks /now every few seconds instead.
+            self.send_text(200 if self.command == "HEAD" else 503, "")
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")  # nginx and the like: pass it on as it comes
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(b"retry: 3000\n\n")
+            session_id = self.session_id()
+            started = checked = time.monotonic()
+            seen = -1
+            while True:
+                seen = self.watcher.wait_for_change(seen, STREAM_HEARTBEAT)
+                if self.watcher.stopping.is_set() or time.monotonic() - started > STREAM_LIFETIME:
+                    break
+                if time.monotonic() - checked > STREAM_HEARTBEAT:
+                    if not self.auth.session_valid(session_id):  # logged out meanwhile
+                        break
+                    checked = time.monotonic()
+                payload = json.dumps(self.page.now_payload(), separators=(",", ":"))
+                self.wfile.write(f"data: {payload}\n\n".encode())
+                time.sleep(0.2)  # a burst of changes goes out as one
+        except OSError:  # the page was closed or reloaded
+            pass
+        finally:
+            self.streams.leave()
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -699,10 +852,31 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect("settings")
 
 
+class Streams:
+    """Counts the open /events streams, so a pile of open tabs can't take every thread."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.open = 0
+        self.lock = threading.Lock()
+
+    def enter(self) -> bool:
+        with self.lock:
+            if self.open >= self.limit:
+                return False
+            self.open += 1
+            return True
+
+    def leave(self) -> None:
+        with self.lock:
+            self.open -= 1
+
+
 def make_server(cfg: Config, db: DB, watcher: Watcher, auth: Auth) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {
         "page": Page(cfg, db, watcher, auth), "cfg": cfg, "watcher": watcher, "auth": auth,
         "failures": defaultdict(deque), "flashes": {}, "lock": threading.Lock(),
+        "streams": Streams(STREAM_LIMIT),
     })
     server = ThreadingHTTPServer((cfg.web_host, cfg.web_port), handler)
     server.daemon_threads = True
