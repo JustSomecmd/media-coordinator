@@ -55,7 +55,8 @@ Both can be changed later on the web app's Settings page. Until there's a token,
 - **The bar at the top:** what the watcher is doing this moment: which channel's feed it's checking (with a pulsing dot), or that it's waiting and which channel is next, with a countdown. Below that, how the last read went (nothing new, new videos, or the error) and how many feeds are still due. It changes as the watcher moves on, without reloading the page. If the page stops hearing from the watcher for 40 seconds, the bar says so.
 - **The cards:** whether TubeArchivist answers, how many channels and feeds are watched (and how many are failing), how often feeds are read, whether downloads start at once, and the Data API calls used today.
 - **Buttons:** *Check every feed now* and *Read channels again*.
-- **New videos:** each one with what happened to it, a link to it in TubeArchivist, and a *Try again* button for one that wasn't added.
+- **New videos:** each one with what happened to it, a link to it in TubeArchivist, and a *Try again* button for one that wasn't added. Each says when it was found and how long after its upload time (as the feed lists it), for example *found 14:02, 4 min after upload*. A premiere or stream listed for a time still to come says how long before that time it was found.
+- **Thumbnails:** once a video is in TubeArchivist's library, the page shows the thumbnail TubeArchivist keeps for it. The watcher fetches it from TubeArchivist with its token (`/media/thumb/video/<id>.jpg`) and passes it on, so the browser never contacts YouTube or TubeArchivist for it. Videos not downloaded yet show an empty box.
 - **Channels:** each feed's state and when the channel last had a new video.
 - **Log:** what the watcher did.
 

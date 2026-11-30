@@ -10,6 +10,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from html import escape
+from xml.sax.saxutils import quoteattr
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -19,7 +20,7 @@ from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
 from .ta import TAError, TAUnreachable, TubeArchivist
-from .watcher import STATUS_LABELS, Watcher
+from .watcher import STATUS_LABELS, Watcher, parse_time
 
 log = logging.getLogger("ta_feedwatch.web")
 
@@ -27,7 +28,7 @@ STATIC = os.path.join(os.path.dirname(__file__), "static")
 STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".svg": "image/svg+xml"}
 
-CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' https://i.ytimg.com; "
+CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "
        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 
 STATUS_TONE = {
@@ -37,6 +38,8 @@ STATUS_TONE = {
 }
 RETRYABLE = {"retry": "Try now", "failed": "Try again", "waiting": "Try now",
              "removed": "Queue again", "old": "Queue anyway"}
+
+THUMB_STATUSES = "'downloaded', 'already'"   # in TubeArchivist's library, so it has a thumbnail
 
 STREAM_LIMIT = 16          # open /events streams at once; past that a page asks every few seconds
 STREAM_HEARTBEAT = 15.0    # seconds between sends when nothing changes, so dead streams are noticed
@@ -110,6 +113,34 @@ def until_text(ts: float, now: float) -> str:
 
 def plural(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+def span_text(seconds: float) -> str:
+    """A length of time in a few words: "under a minute", "4 min", "1 h 12 min", "3 days 2 h"."""
+    if seconds < 60:
+        return "under a minute"
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return plural(days, "day") + (f" {hours} h" if hours and days < 7 else "")
+
+
+def found_after(published: str | None, first_seen: float) -> tuple[str, str]:
+    """", 4 min after upload" for the list, and the times behind it for a tooltip."""
+    uploaded = parse_time(published)
+    if uploaded is None:
+        return "", ""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(uploaded))
+    delay = first_seen - uploaded
+    if delay >= -60:
+        text = f", {span_text(max(delay, 0))} after upload"
+    else:  # the feed lists a time still to come (a scheduled premiere or stream)
+        text = f", {span_text(-delay)} before its listed time"
+    return text, f"Uploaded {stamp}, as the feed lists it"
 
 
 def esc(value) -> str:
@@ -444,18 +475,24 @@ class Page:
             if status in RETRYABLE:
                 actions.append(f"<form method=\"post\" action=\"actions/retry/{esc(video_id)}\">"
                                f"<button class=\"quiet\">{esc(RETRYABLE[status])}</button></form>")
+            after, uploaded = found_after(row["published"], row["first_seen"])
+            # Thumbnails come from TubeArchivist, so only once the video is in its library.
+            after_html = f"<span class=\"after\" title={quoteattr(uploaded)}>{esc(after)}</span>" if after else ""
+            picture = (f"<img src=\"thumb/{esc(video_id)}.jpg\" alt=\"\" loading=\"lazy\">"
+                       if status in ("downloaded", "already") else "")
             took = ""
             if status == "downloaded" and row["done_at"]:
                 took = f" · downloaded {clock(row['done_at'], now)}"
             items.append(
                 "<li class=\"video\">"
-                f"<a class=\"thumb\" href=\"{esc(watch)}\"><img src=\"https://i.ytimg.com/vi/{esc(video_id)}/mqdefault.jpg\" "
-                "alt=\"\" loading=\"lazy\" referrerpolicy=\"no-referrer\"></a>"
+                f"<a class=\"thumb\" href=\"{esc(watch)}\">{picture}</a>"
                 "<div class=\"what\">"
                 f"<a class=\"title\" href=\"{esc(watch)}\">{esc(row['title'] or video_id)}</a>"
                 f"<span class=\"meta\">{esc(row['channel_name'] or row['channel_id'] or '')} · found "
                 f"<time title=\"{esc(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(row['first_seen'])))}\">"
-                f"{esc(clock(row['first_seen'], now))}</time>{esc(took)}"
+                f"{esc(clock(row['first_seen'], now))}</time>"
+                f"{after_html}"
+                f"{esc(took)}"
                 f"{' · ' + esc(youtube.KIND_LABELS.get(row['kind'], '')) if row['kind'] in ('shorts', 'streams') else ''}</span>"
                 f"<span class=\"state\"><span class=\"pill {tone}\">{esc(label)}</span>"
                 f"{'<span class=detail>' + esc(detail) + '</span>' if detail else ''}</span>"
@@ -554,7 +591,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # answers
 
-    def send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
+    def send(self, status: int, body: bytes, content_type: str, extra: dict | None = None,
+             cache: str | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -562,8 +600,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Cache-Control", "no-store" if not content_type.startswith(("text/css", "text/javascript", "image/"))
-                         else "max-age=300")
+        if cache is None:
+            cache = ("no-store" if not content_type.startswith(("text/css", "text/javascript", "image/"))
+                     else "max-age=300")
+        self.send_header("Cache-Control", cache)
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -684,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(self.page.login())
             return
         if not self.logged_in():
-            if path in ("/partial", "/api/status", "/now", "/events"):
+            if path in ("/partial", "/api/status", "/now", "/events") or path.startswith("/thumb/"):
                 self.send_text(401, "Log in first")
             else:
                 self.redirect("setup" if self.auth.needs_setup() else "login")
@@ -693,6 +733,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(self.page.dashboard(self.take_flash()))
         elif path == "/partial":
             self.send_html(self.page.main())
+        elif path.startswith("/thumb/") and path.endswith(".jpg"):
+            self.send_thumb(path[len("/thumb/"):-len(".jpg")])
         elif path == "/now":
             self.send(200, json.dumps(self.page.now_payload()).encode(), "application/json")
         elif path == "/events":
@@ -703,6 +745,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(self.page.status_json()).encode(), "application/json")
         else:
             self.send_text(404, "Not found")
+
+    def send_thumb(self, video_id: str) -> None:
+        """A downloaded video's thumbnail, from TubeArchivist with the watcher's token.
+
+        Only for videos the watcher found that are in TubeArchivist's library, so the browser
+        never asks YouTube, and this can't be used to read anything else from TubeArchivist."""
+        if not youtube.VIDEO_ID.fullmatch(video_id) or not self.page.db.one(
+                f"SELECT 1 FROM videos WHERE video_id=? AND status IN ({THUMB_STATUSES})", (video_id,)):
+            self.send_text(404, "Not found")
+            return
+        try:
+            found = self.watcher.ta.thumbnail(video_id)
+        except (TAError, TAUnreachable) as err:
+            log.debug("No thumbnail for %s: %s", video_id, err)
+            self.send(502, b"", "text/plain; charset=utf-8", cache="no-store")
+            return
+        if found is None:  # TubeArchivist has no file for it: the page shows an empty box
+            self.send(404, b"", "text/plain; charset=utf-8", cache="private, max-age=600")
+            return
+        data, content_type = found
+        self.send(200, data, content_type, cache="private, max-age=86400")
 
     def stream_now(self) -> None:
         """Server-sent events: the bar's contents each time the watcher moves on to something else."""

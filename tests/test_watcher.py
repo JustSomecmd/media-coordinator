@@ -19,7 +19,7 @@ from ta_feedwatch.db import DB  # noqa: E402
 from ta_feedwatch.ta import TAError, TAUnreachable, TubeArchivist  # noqa: E402
 from ta_feedwatch.watcher import Watcher, feed_kinds, wanted_types  # noqa: E402
 
-from tests.fakes import Clock, FakeTA, FakeYouTube, make_feed  # noqa: E402
+from tests.fakes import JPEG, Clock, FakeTA, FakeYouTube, make_feed  # noqa: E402
 
 CH_A = "UC" + "a" * 22   # everything wanted
 CH_B = "UC" + "b" * 22   # Shorts off for this channel
@@ -53,6 +53,15 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(wanted_types(config, {"subscriptions_channel_size": 0}, True), ["shorts"])
         self.assertEqual(wanted_types(config, {"subscriptions_channel_size": 0}, False),
                          ["videos", "shorts", "streams"])
+
+    def test_lengths_of_time(self):
+        self.assertEqual([web.span_text(n) for n in (0, 59, 60, 3599, 3600, 4320, 86400, 90000, 8 * 86400 + 3600)],
+                         ["under a minute", "under a minute", "1 min", "59 min", "1 h", "1 h 12 min",
+                          "1 day", "1 day 1 h", "8 days"])
+        self.assertEqual(web.found_after(None, 100.0), ("", ""))
+        noon = datetime(2026, 11, 30, 12, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(web.found_after("2026-11-30T12:00:00Z", noon + 30)[0], ", under a minute after upload")
+        self.assertEqual(web.found_after("2026-11-30T12:00:00+00:00", noon - 30)[0], ", under a minute after upload")
 
     def test_feed_kinds(self):
         self.assertEqual(feed_kinds(["videos", "shorts", "streams"], ["videos"]), ["all"])
@@ -393,7 +402,8 @@ class Browser:
             sent["Cookie"] = self.cookie
         conn.request(method, path, body=body, headers=sent)
         response = conn.getresponse()
-        text = response.read().decode()
+        self.body = response.read()
+        text = self.body.decode(errors="replace")
         got = {key.lower(): value for key, value in response.getheaders()}
         if "set-cookie" in got:
             pair = got["set-cookie"].split(";", 1)[0]
@@ -572,6 +582,55 @@ class WebTest(unittest.TestCase):
         self.assertIn("Sent to TubeArchivist", body)
         self.assertEqual(self.browser.get("/partial")[0], 200)
         self.assertIn('"channels": 1', self.browser.get("/api/status")[2])
+
+    def test_page_says_how_long_after_upload_a_video_was_found(self):
+        self.set_up()
+        self.run_watcher()
+        self.watcher.request_check()
+        self.run_watcher()
+        now = self.clock()
+        self.yt.set_feed(CH_A, "all", [("late0000001", "Late", iso(now - 2 * 3600 - 300)),
+                                       ("fast0000001", "Fast", iso(now - 250)),
+                                       ("soon0000001", "Premiere", iso(now + 3 * 86400))])
+        self.watcher.request_check()
+        self.run_watcher()
+        body = self.browser.get("/")[2]
+        self.assertIn(", 4 min after upload</span>", body)
+        self.assertIn(", 2 h 5 min after upload</span>", body)
+        self.assertIn(", 3 days before its listed time</span>", body)
+
+    def test_thumbnails_come_from_tubearchivist_once_downloaded(self):
+        self.assertEqual(self.browser.get("/thumb/fast0000001.jpg")[0], 401)
+        self.set_up()
+        self.run_watcher()
+        self.watcher.request_check()
+        self.run_watcher()
+        self.yt.set_feed(CH_A, "all", [("fast0000001", "Fast", iso(self.clock()))])
+        self.watcher.request_check()
+        self.run_watcher()
+        body = self.browser.get("/")[2]
+        self.assertNotIn("thumb/fast", body)   # not in TubeArchivist's library yet
+        self.assertNotIn("ytimg", body)
+        self.assertIn("img-src 'self';", self.browser.get("/")[1]["content-security-policy"])
+        self.assertEqual(self.browser.get("/thumb/fast0000001.jpg")[0], 404)
+
+        self.ta.videos["fast0000001"] = {"youtube_id": "fast0000001", "title": "Fast"}
+        self.watcher.set_video("fast0000001", status="downloaded")
+        self.assertIn('<img src="thumb/fast0000001.jpg"', self.browser.get("/")[2])
+        status, headers, _ = self.browser.get("/thumb/fast0000001.jpg")
+        self.assertEqual((status, headers["content-type"]), (200, "image/jpeg"))
+        self.assertEqual(self.browser.body, JPEG)
+        self.assertIn("private", headers["cache-control"])
+        thumb_calls = [call for call in self.ta.calls if call[1].startswith("/media/")]
+        self.assertEqual([call[1] for call in thumb_calls], ["/media/thumb/video/fast0000001.jpg"])
+
+        self.ta.no_thumb.add("fast0000001")
+        self.assertEqual(self.browser.get("/thumb/fast0000001.jpg")[0], 404)
+        self.ta.stop()
+        self.assertEqual(self.browser.get("/thumb/fast0000001.jpg")[0], 502)
+        # Only videos the watcher found, and only by ID.
+        self.assertEqual(self.browser.get("/thumb/xxxxxxxxxxx.jpg")[0], 404)
+        self.assertEqual(self.browser.get("/thumb/..%2Fapi%2Fping.jpg")[0], 404)
 
     def test_bar_says_what_the_watcher_is_doing(self):
         self.assertEqual(self.browser.get("/now")[0], 401)
