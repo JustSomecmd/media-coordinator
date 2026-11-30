@@ -16,7 +16,7 @@ services:
     ports:
       - "8095:8095"                       # the web app; leave out to reach it only through a proxy
     environment:
-      - TA_URL=http://tubearchivist:8000  # add "tubearchivist" to TubeArchivist's TA_HOST (space-separated)
+      - TA_URL=http://tubearchivist:8000  # TubeArchivist always accepts "tubearchivist" and "localhost"
       - TA_TOKEN=${TA_TOKEN}              # an admin's token, from TubeArchivist's settings page
       - TA_PUBLIC_URL=http://box:8000     # optional: where your browser opens TubeArchivist, for links
       - POLL_MINUTES=5
@@ -40,7 +40,7 @@ services:
   #     - gluetun
   #     - tubearchivist
   #   environment:
-  #     - TA_URL=http://localhost:8000      # add "localhost" to TubeArchivist's TA_HOST
+  #     - TA_URL=http://localhost:8000      # TubeArchivist's TA_PORT, 8000 unless set; no TA_HOST change needed
   #     - TA_TOKEN=${TA_TOKEN}
   #     - TA_PUBLIC_URL=http://box:8000
   #     - TZ=Europe/Amsterdam
@@ -56,4 +56,5 @@ services:
   #     - "8095:8095"
   #
   # Leaving the watcher outside gluetun while TubeArchivist is inside also works:
-  # TA_URL=http://gluetun:8000, with "gluetun" in TA_HOST.
+  # TA_URL=http://gluetun:8000 with "gluetun" added to TA_HOST, or the server's own address and
+  # TubeArchivist's published port, if that address is in TA_HOST already.
