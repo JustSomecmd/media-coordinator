@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import socket
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -37,6 +37,10 @@ class TAUnreachable(TAError):
     """TubeArchivist didn't answer at all."""
 
 
+class TANoToken(TAError):
+    """There's no token to ask with yet."""
+
+
 def _error_text(body: Any) -> str:
     if isinstance(body, dict):
         for key in ("error", "message", "detail"):
@@ -45,19 +49,29 @@ def _error_text(body: Any) -> str:
     return ""
 
 
+NO_TOKEN = "No TubeArchivist token yet: add it in Settings"
+
+
 class TubeArchivist:
-    def __init__(self, base_url: str, token: str, timeout: float = 30):
+    def __init__(self, base_url: str, token: str | None | Callable[[], str | None], timeout: float = 30):
+        """`token` can be a function, so a token changed on the Settings page is used at once."""
         self.base_url = base_url.rstrip("/")
-        self._token = token
+        self._token = token if callable(token) else (lambda: token)
         self.timeout = timeout
+
+    def has_token(self) -> bool:
+        return bool(self._token())
 
     def _request(self, method: str, path: str, query: dict | None = None,
                  body: Any = None) -> tuple[int, Any]:
         url = self.base_url + path
         if query:
             url += "?" + urlencode(query)
+        token = self._token()
+        if not token:
+            raise TANoToken(NO_TOKEN)
         headers = {
-            "Authorization": f"Token {self._token}",
+            "Authorization": f"Token {token}",
             "Accept": "application/json",
             "User-Agent": f"ta-feedwatch/{VERSION}",
         }
@@ -82,7 +96,7 @@ class TubeArchivist:
             raise TAError("TubeArchivist refused the address it was asked at: add this host name "
                           "to TA_HOST in TubeArchivist's environment", status)
         if status == 401:
-            raise TAError("TubeArchivist refused the token (401): check TA_TOKEN", status)
+            raise TAError("TubeArchivist refused the token (401): add the current one in Settings", status)
         if status == 403:
             raise TAError("TubeArchivist says this token may not do that (403): "
                           "the token must belong to an admin", status)
@@ -99,6 +113,11 @@ class TubeArchivist:
     def ping(self) -> dict:
         status, body = self._request("GET", "/api/ping/")
         return self._expect(status, body, "ping") or {}
+
+    def check_admin(self) -> None:
+        """The download queue is admin only, so listing it says whether the token is an admin's."""
+        status, body = self._request("GET", "/api/download/", {"filter": "pending", "page": 1})
+        self._expect(status, body, "reading the download queue")
 
     def app_config(self) -> dict:
         status, body = self._request("GET", "/api/appsettings/config/")

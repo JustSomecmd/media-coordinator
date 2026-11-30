@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS log (
     level TEXT NOT NULL,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+    key TEXT PRIMARY KEY,
+    created REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    expires REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -87,6 +93,13 @@ class DB:
             conn.execute("PRAGMA foreign_keys=ON")
             self._local.conn = conn
         return conn
+
+    def close(self) -> None:
+        """Close this thread's connection (each web request runs in a thread of its own)."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
 
     def execute(self, sql: str, params=()) -> sqlite3.Cursor:
         return self.connect().execute(sql, params)

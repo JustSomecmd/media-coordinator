@@ -31,7 +31,7 @@ from datetime import datetime
 from . import youtube
 from .config import Config
 from .db import DB
-from .ta import TAError, TAUnreachable, TubeArchivist
+from .ta import NO_TOKEN, TAError, TAUnreachable, TubeArchivist
 
 log = logging.getLogger("ta_feedwatch")
 
@@ -190,6 +190,10 @@ class Watcher:
     def step(self) -> bool:
         """Do the next thing that's due; False when nothing was."""
         now = self.now()
+        if not self.ta.has_token():
+            # Nothing to do until a token is added in Settings, which wakes the loop.
+            self.ta_state.update(ok=None, error=NO_TOKEN, version=None)
+            return False
         if self.sync_requested or now >= self.next_sync:
             self.doing = "Reading the subscribed channels from TubeArchivist"
             self.sync_channels()
@@ -211,6 +215,8 @@ class Watcher:
         return False
 
     def seconds_until_next(self) -> float:
+        if not self.ta.has_token():
+            return 30.0
         now = self.now()
         times = [self.next_sync]
         row = self.db.one("SELECT MIN(next_poll) AS t FROM feeds")
@@ -247,6 +253,14 @@ class Watcher:
     def request_sync(self) -> None:
         self.sync_requested = True
         self.wake.set()
+
+    def token_changed(self) -> None:
+        """A new token was saved in Settings: start over with TubeArchivist at once."""
+        self.ta_state.update(ok=None, error=None, version=None, checked=None)
+        self.last_sync_error = None
+        self.ta_down_until = 0.0
+        self.say("info", "New TubeArchivist token saved in Settings")
+        self.request_sync()
 
     def retry_video(self, video_id: str) -> bool:
         row = self.video_row(video_id)
@@ -624,6 +638,7 @@ class Watcher:
         return {
             "now": now,
             "alive": now - self.last_loop < 300,
+            "no_token": not self.ta.has_token(),
             "doing": self.doing,
             "ta": dict(self.ta_state),
             "autostart": self.autostart(),

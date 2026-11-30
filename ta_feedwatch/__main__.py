@@ -9,7 +9,9 @@ import sys
 import threading
 
 from . import VERSION, config, web
+from .auth import Auth
 from .db import DB
+from .ta import TubeArchivist
 from .watcher import Watcher
 
 
@@ -46,9 +48,19 @@ def main() -> int:
         print(f"ta-feedwatch: can't switch to PUID/PGID: {err}", file=sys.stderr)
         return 2
 
-    db = DB(os.path.join(cfg.data_dir, "feedwatch.db"))
-    watcher = Watcher(cfg, db)
-    server = web.make_server(cfg, db, watcher)
+    os.umask(0o077)  # the database holds the TubeArchivist token: for the watcher's own user only
+    db_path = os.path.join(cfg.data_dir, "feedwatch.db")
+    db = DB(db_path)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(db_path + suffix):
+            os.chmod(db_path + suffix, 0o600)
+    auth = Auth(cfg, db)
+    if cfg.reset_password:
+        auth.reset_password()
+        log.warning("RESET_PASSWORD is set: the password is cleared, so the web app asks for a new one. "
+                    "Take RESET_PASSWORD out again once it's chosen.")
+    watcher = Watcher(cfg, db, ta=TubeArchivist(cfg.ta_url, auth.token))
+    server = web.make_server(cfg, db, watcher, auth)
 
     def shut_down(signum, frame):
         log.info("Stopping")

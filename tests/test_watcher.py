@@ -1,4 +1,4 @@
-import base64
+import http.client
 import os
 import sys
 import tempfile
@@ -6,12 +6,12 @@ import threading
 import time
 import unittest
 from datetime import datetime, timezone
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ta_feedwatch import web, youtube  # noqa: E402
+from ta_feedwatch.auth import Auth, hash_password, verify_password  # noqa: E402
 from ta_feedwatch.config import Config  # noqa: E402
 from ta_feedwatch.db import DB  # noqa: E402
 from ta_feedwatch.ta import TAError, TAUnreachable, TubeArchivist  # noqa: E402
@@ -93,7 +93,7 @@ class TAClientTest(unittest.TestCase):
         self.assertEqual(pages, ["1", "2", "3"])
 
     def test_explains_refusals(self):
-        with self.assertRaisesRegex(TAError, "TA_TOKEN"):
+        with self.assertRaisesRegex(TAError, "Settings"):
             TubeArchivist(self.ta.url, "wrong").ping()
         self.ta.allowed_hosts = {"tubearchivist"}
         with self.assertRaisesRegex(TAError, "TA_HOST"):
@@ -130,6 +130,7 @@ class WatcherTest(unittest.TestCase):
     def tearDown(self):
         self.ta.stop()
         self.yt.stop()
+        self.db.close()
         self.tmp.cleanup()
 
     def run_idle(self, limit: int = 200) -> None:
@@ -297,6 +298,19 @@ class WatcherTest(unittest.TestCase):
         self.assertIsNone(self.db.one("SELECT * FROM feeds WHERE channel_id=?", (CH_B,)))
         self.assertEqual(self.db.one("SELECT subscribed FROM channels WHERE channel_id=?", (CH_B,))["subscribed"], 0)
 
+    def test_waits_for_a_token(self):
+        token = {"value": None}
+        self.watcher = Watcher(self.cfg, self.db, ta=TubeArchivist(self.ta.url, lambda: token["value"]),
+                               clock=self.clock)
+        self.assertFalse(self.watcher.step())
+        self.assertTrue(self.watcher.summary()["no_token"])
+        self.assertEqual(self.watcher.seconds_until_next(), 30.0)
+        self.assertEqual(self.ta.calls, [])
+        token["value"] = "secret-token"
+        self.watcher.token_changed()
+        self.run_idle()
+        self.assertTrue(self.watcher.summary()["ta"]["ok"])
+
     def test_autostart_can_follow_tubearchivist(self):
         cfg = make_config(self.ta.url, self.yt.url, self.tmp.name, autostart="ta")
         self.watcher = Watcher(cfg, self.db, clock=self.clock)
@@ -306,98 +320,272 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(self.ta.posts("/api/download/")[-1][2], {})
 
 
+class Browser:
+    """A browser enough for the web app: forms, its cookie, and no following of redirects."""
+
+    def __init__(self, port: int):
+        self.port = port
+        self.cookie = None
+
+    def request(self, method, path, form=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        sent = dict(headers or {})
+        body = None
+        if form is not None:
+            body = urlencode(form)
+            sent["Content-Type"] = "application/x-www-form-urlencoded"
+        if self.cookie:
+            sent["Cookie"] = self.cookie
+        conn.request(method, path, body=body, headers=sent)
+        response = conn.getresponse()
+        text = response.read().decode()
+        got = {key.lower(): value for key, value in response.getheaders()}
+        if "set-cookie" in got:
+            pair = got["set-cookie"].split(";", 1)[0]
+            self.cookie = pair if pair.split("=", 1)[1] else None
+        conn.close()
+        return response.status, got, text
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, form=None, **kwargs):
+        return self.request("POST", path, form=form or {}, **kwargs)
+
+
 class WebTest(unittest.TestCase):
-    def setUp(self):
+    password = "correct horse"
+
+    def setUp(self, **config):
         self.tmp = tempfile.TemporaryDirectory()
         self.ta = FakeTA().start()
+        self.ta.tokens.update({"viewer-token-0000": False, "second-token-1234": True})
         self.yt = FakeYouTube().start()
         self.clock = Clock()
         self.ta.add_channel(CH_A, "Alpha <b>")
         self.yt.set_feed(CH_A, "all", [])
-        self.cfg = make_config(self.ta.url, self.yt.url, self.tmp.name, web_password="pw")
+        self.cfg = make_config(self.ta.url, self.yt.url, self.tmp.name, ta_token=None, **config)
         self.db = DB(os.path.join(self.tmp.name, "feedwatch.db"))
-        self.watcher = Watcher(self.cfg, self.db, clock=self.clock)
-        while self.watcher.step():
-            pass
-        self.watcher.request_check()
-        while self.watcher.step():
-            pass
-        self.yt.set_feed(CH_A, "all", [("xss00000001", "<script>alert(1)</script>", iso(self.clock()))])
-        self.watcher.request_check()
-        while self.watcher.step():
-            pass
-        self.watcher.last_loop = time.time() + 10 ** 9   # the page thinks the loop is alive
-        self.server = web.make_server(self.cfg, self.db, self.watcher)
+        self.auth = Auth(self.cfg, self.db)
+        self.watcher = Watcher(self.cfg, self.db, ta=TubeArchivist(self.cfg.ta_url, self.auth.token), clock=self.clock)
+        self.watcher.last_loop = time.time() + 10 ** 9   # the page takes the loop for alive
+        self.server = web.make_server(self.cfg, self.db, self.watcher, self.auth)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.port = self.server.server_address[1]
+        self.browser = Browser(self.port)
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
         self.ta.stop()
         self.yt.stop()
+        self.db.close()
         self.tmp.cleanup()
 
-    def get(self, path, password="pw", method="GET", headers=None):
-        request = Request(self.base + path, method=method, headers=headers or {})
-        if password:
-            request.add_header("Authorization", "Basic " + base64.b64encode(f"admin:{password}".encode()).decode())
-        try:
-            with urlopen(request) as response:
-                return response.status, dict(response.headers), response.read().decode()
-        except HTTPError as err:
-            return err.code, dict(err.headers), err.read().decode()
+    def set_up(self, token="secret-token"):
+        status, headers, _ = self.browser.post("/setup", {"password": self.password, "password2": self.password,
+                                                          "token": token})
+        self.assertEqual((status, headers["location"]), (303, "./"))
+        self.assertIsNotNone(self.browser.cookie)
 
-    def test_page_needs_the_password(self):
-        status, headers, _ = self.get("/", password=None)
+    def run_watcher(self):
+        while self.watcher.step():
+            pass
+
+    def test_first_visit_asks_for_setup(self):
+        self.assertEqual(self.browser.get("/")[1]["location"], "./setup")
+        self.assertEqual(self.browser.get("/login")[1]["location"], "./setup")
+        self.assertEqual(self.browser.get("/partial")[0], 401)
+        status, headers, body = self.browser.get("/setup")
+        self.assertEqual(status, 200)
+        self.assertIn("default-src 'none'", headers["content-security-policy"])
+        self.assertIn("Whoever opens this page first sets the password", body)
+
+    def test_setup_refuses_bad_input(self):
+        cases = [
+            ({"password": "short", "password2": "short", "token": ""}, "at least 8"),
+            ({"password": self.password, "password2": "something else", "token": ""}, "aren&#x27;t the same"),
+            ({"password": self.password, "password2": self.password, "token": "wrong"}, "refused the token"),
+            ({"password": self.password, "password2": self.password, "token": "viewer-token-0000"}, "admin"),
+        ]
+        for form, expected in cases:
+            status, _, body = self.browser.post("/setup", form)
+            self.assertEqual(status, 400)
+            self.assertIn(expected, body)
+        self.assertTrue(self.auth.needs_setup())
+        self.assertIsNone(self.auth.token())
+        self.assertIsNone(self.browser.cookie)
+
+    def test_setup_saves_both_and_starts_watching(self):
+        self.set_up()
+        status, _, body = self.browser.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("Saved and checked", body)
+        self.assertEqual(self.auth.token(), "secret-token")
+        self.assertNotIn("secret-token", self.db.get_meta("password_hash"))
+        self.run_watcher()
+        self.assertTrue(self.watcher.summary()["ta"]["ok"])
+        self.assertEqual(self.browser.get("/setup")[1]["location"], "./")
+
+    def test_setup_without_a_token_waits_for_one(self):
+        self.set_up(token="")
+        self.assertFalse(self.watcher.step())
+        self.assertEqual(self.ta.calls, [])
+        self.assertIn("No token yet", self.browser.get("/")[2])
+        self.browser.post("/settings/token", {"token": "secret-token"})
+        self.assertIn("Saved and checked", self.browser.get("/settings")[2])
+        self.run_watcher()
+        self.assertTrue(self.watcher.summary()["ta"]["ok"])
+
+    def test_token_saved_while_tubearchivist_is_down(self):
+        self.set_up(token="")
+        self.ta.stop()
+        self.browser.post("/settings/token", {"token": "second-token-1234"})
+        self.assertIn("couldn&#x27;t be checked", self.browser.get("/settings")[2])
+        self.assertEqual(self.auth.token(), "second-token-1234")
+
+    def test_changing_the_token(self):
+        self.set_up()
+        self.browser.post("/settings/token", {"token": "viewer-token-0000"})
+        self.assertIn("admin", self.browser.get("/settings")[2])
+        self.assertEqual(self.auth.token(), "secret-token")
+        self.browser.post("/settings/token", {"token": "second-token-1234"})
+        body = self.browser.get("/settings")[2]
+        self.assertIn("Saved and checked", body)
+        self.assertIn("ending in …1234", body)
+        self.assertNotIn("second-token-1234", body)
+        self.assertEqual(self.auth.token(), "second-token-1234")
+        self.assertTrue(self.watcher.sync_requested)
+
+    def test_log_in_and_out(self):
+        self.set_up()
+        other = Browser(self.port)
+        self.assertEqual(other.get("/")[1]["location"], "./login")
+        status, _, body = other.post("/login", {"password": "nope nope"})
         self.assertEqual(status, 401)
-        self.assertIn("Basic", headers["WWW-Authenticate"])
-        self.assertEqual(self.get("/", password="nope")[0], 401)
+        self.assertIn("not the password", body)
+        status, headers, _ = other.post("/login", {"password": self.password})
+        self.assertEqual((status, headers["location"]), (303, "./"))
+        self.assertEqual(other.get("/")[0], 200)
+        self.assertEqual(other.get("/login")[1]["location"], "./")
+        status, headers, _ = other.post("/logout")
+        self.assertEqual(headers["location"], "./login")
+        self.assertIsNone(other.cookie)
+        self.assertEqual(self.browser.get("/")[0], 200, "the other browser stays logged in")
+
+    def test_too_many_wrong_passwords(self):
+        self.set_up()
+        other = Browser(self.port)
+        for _ in range(10):
+            other.post("/login", {"password": "nope nope"})
+        self.assertEqual(other.post("/login", {"password": self.password})[0], 429)
+
+    def test_changing_the_password(self):
+        self.set_up()
+        other = Browser(self.port)
+        other.post("/login", {"password": self.password})
+        self.browser.post("/settings/password", {"current": "wrong one", "password": "new password", "password2": "new password"})
+        self.assertIn("isn&#x27;t right", self.browser.get("/settings")[2])
+        self.browser.post("/settings/password", {"current": self.password, "password": "new password", "password2": "different"})
+        self.assertIn("aren&#x27;t the same", self.browser.get("/settings")[2])
+        self.browser.post("/settings/password", {"current": self.password, "password": "new password", "password2": "new password"})
+        self.assertIn("Password changed", self.browser.get("/settings")[2])
+        self.assertEqual(self.browser.get("/")[0], 200)
+        self.assertEqual(other.get("/")[1]["location"], "./login")
+        self.assertEqual(other.post("/login", {"password": self.password})[0], 401)
+        self.assertEqual(other.post("/login", {"password": "new password"})[0], 303)
+
+    def test_other_sites_are_refused(self):
+        self.set_up()
+        for path in ("/login", "/actions/check", "/settings/token", "/setup"):
+            self.assertEqual(self.browser.post(path, {}, headers={"Origin": "http://box:8090"})[0], 403)
+        status, headers, _ = self.browser.post("/actions/check", {}, headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual((status, headers["location"]), (303, "../"))
 
     def test_page_shows_videos_escaped(self):
-        status, headers, body = self.get("/")
-        self.assertEqual(status, 200)
-        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.set_up()
+        self.run_watcher()
+        self.watcher.request_check()
+        self.run_watcher()
+        self.yt.set_feed(CH_A, "all", [("xss00000001", "<script>alert(1)</script>", iso(self.clock()))])
+        self.watcher.request_check()
+        self.run_watcher()
+        body = self.browser.get("/")[2]
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
         self.assertNotIn("<script>alert", body)
         self.assertIn("Alpha &lt;b&gt;", body)
         self.assertIn("Sent to TubeArchivist", body)
+        self.assertEqual(self.browser.get("/partial")[0], 200)
+        self.assertIn('"channels": 1', self.browser.get("/api/status")[2])
 
-    def test_actions_refuse_other_sites(self):
-        status, _, _ = self.get("/actions/check", method="POST", headers={"Origin": "http://box:8090"})
-        self.assertEqual(status, 403)
-        request = Request(self.base + "/actions/check", method="POST", data=b"",
-                          headers={"Origin": self.base,
-                                   "Authorization": "Basic " + base64.b64encode(b"admin:pw").decode()})
-
-        class NoRedirect(__import__("urllib.request").request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-
-        opener = __import__("urllib.request").request.build_opener(NoRedirect)
-        try:
-            opener.open(request)
-            self.fail("expected a redirect")
-        except HTTPError as err:
-            self.assertEqual(err.code, 303)
-            self.assertEqual(err.headers["Location"], "../")
-
-    def test_static_and_health_need_no_password(self):
-        status, headers, _ = self.get("/static/style.css", password=None)
+    def test_static_and_health_need_no_log_in(self):
+        status, headers, _ = self.browser.get("/static/style.css")
         self.assertEqual(status, 200)
-        self.assertTrue(headers["Content-Type"].startswith("text/css"))
-        self.assertEqual(self.get("/static/../web.py", password=None)[0], 404)
-        self.assertEqual(self.get("/healthz", password=None)[0], 200)
+        self.assertTrue(headers["content-type"].startswith("text/css"))
+        self.assertEqual(self.browser.get("/static/../web.py")[0], 404)
+        self.assertEqual(self.browser.get("/healthz")[0], 200)
 
-    def test_status_json(self):
-        status, _, body = self.get("/api/status")
-        self.assertEqual(status, 200)
-        self.assertIn('"channels": 1', body)
 
-    def test_too_many_wrong_passwords(self):
-        for _ in range(10):
-            self.get("/", password="nope")
-        self.assertEqual(self.get("/")[0], 429)
+class EnvPasswordTest(WebTest):
+    """WEB_PASSWORD in the environment: no setup, and the page can't change it."""
+
+    def setUp(self):
+        super().setUp(web_password="from the environment")
+
+    def test_env_password(self):
+        self.assertEqual(self.browser.get("/")[1]["location"], "./login")
+        self.assertEqual(self.browser.get("/setup")[1]["location"], "./")
+        self.assertEqual(self.browser.post("/login", {"password": "from the environment"})[0], 303)
+        self.assertIn("WEB_PASSWORD", self.browser.get("/settings")[2])
+        self.browser.post("/settings/password", {"current": "from the environment", "password": "new password",
+                                                 "password2": "new password"})
+        self.assertIn("set by WEB_PASSWORD", self.browser.get("/settings")[2])
+        self.assertTrue(self.auth.check_password("from the environment"))
+
+    # The setup-based tests don't apply when the environment sets the password.
+    for _name in [n for n in dir(WebTest) if n.startswith("test_") and n != "test_static_and_health_need_no_log_in"]:
+        locals()[_name] = None
+    del _name
+
+
+class AuthTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.clock = Clock()
+        self.cfg = make_config("http://ta", "http://yt", self.tmp.name, ta_token="from-env")
+        self.db = DB(os.path.join(self.tmp.name, "feedwatch.db"))
+        self.auth = Auth(self.cfg, self.db, clock=self.clock)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_password_hash(self):
+        stored = hash_password("correct horse")
+        self.assertTrue(verify_password("correct horse", stored))
+        self.assertFalse(verify_password("correct hors", stored))
+        self.assertNotEqual(stored, hash_password("correct horse"), "each hash has its own salt")
+        self.assertFalse(verify_password("x", "nonsense"))
+
+    def test_sessions_expire_and_reset_clears_everything(self):
+        self.auth.set_password("correct horse")
+        session = self.auth.new_session()
+        self.assertTrue(self.auth.session_valid(session))
+        self.clock.advance(29 * 86400)
+        self.assertTrue(self.auth.session_valid(session), "use keeps it alive")
+        self.clock.advance(29 * 86400)
+        self.assertTrue(self.auth.session_valid(session))
+        self.clock.advance(31 * 86400)
+        self.assertFalse(self.auth.session_valid(session))
+        session = self.auth.new_session()
+        self.auth.reset_password()
+        self.assertTrue(self.auth.needs_setup())
+        self.assertFalse(self.auth.session_valid(session))
+
+    def test_token_saved_on_the_page_wins(self):
+        self.assertEqual((self.auth.token(), self.auth.token_source()), ("from-env", "env"))
+        self.auth.set_token("from-the-page")
+        self.assertEqual((self.auth.token(), self.auth.token_source()), ("from-the-page", "page"))
 
 
 if __name__ == "__main__":

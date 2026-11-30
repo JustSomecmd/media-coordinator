@@ -18,17 +18,18 @@ It's Python's standard library only, so the image has no packages of its own to 
 
 ## Setting it up
 
-1. **A token:** use the API token on TubeArchivist's settings page, from an admin user. The download queue is admin-only.
+1. **The service:** add it to TubeArchivist's compose file. See [docker-compose.example.yml](docker-compose.example.yml), which covers TubeArchivist both outside and inside gluetun. Inside gluetun, the watcher reaches TubeArchivist on `localhost` at its `TA_PORT` (8000 unless set).
 2. **TA_HOST:** TubeArchivist refuses requests for a host name it doesn't know. It always accepts `localhost` and `tubearchivist`. Any other name in `TA_URL` (such as `gluetun`, or the server's address) has to be in TubeArchivist's `TA_HOST`, separated by a space.
-3. **The service:** add it to TubeArchivist's compose file. See [docker-compose.example.yml](docker-compose.example.yml), which covers TubeArchivist both outside and inside gluetun. Inside gluetun, the watcher reaches TubeArchivist on `localhost` at its `TA_PORT` (8000 unless set).
-4. **The web app:** open port 8095.
+3. **The web app:** open port 8095. The first visit asks you to choose a password and to paste TubeArchivist's API token, which is on TubeArchivist's Settings → Application page, under Integrations. The token has to be an admin's, as only admins may add to the download queue. It's checked with TubeArchivist before it's saved. Whoever opens the page first sets the password, so do this as soon as the container is up.
+
+Both can be changed later on the web app's Settings page. Until there's a token, the watcher waits.
 
 ## Settings
 
 | Variable | Default | What it does |
 |---|---|---|
 | `TA_URL` | (required) | TubeArchivist's address as the watcher reaches it, such as `http://tubearchivist:8000` |
-| `TA_TOKEN` | (required) | An admin's API token. `TA_TOKEN_FILE` reads it from a file (Docker secrets) |
+| `TA_TOKEN` | | Optional: an admin's API token, in place of adding it on the Settings page. One saved on the page wins. `TA_TOKEN_FILE` reads it from a file (Docker secrets) |
 | `TA_PUBLIC_URL` | | TubeArchivist's address as your browser opens it, for links on the page |
 | `POLL_MINUTES` | 5 | How often each feed is read |
 | `SYNC_MINUTES` | 15 | How often the subscribed channels and settings are read from TubeArchivist |
@@ -38,7 +39,8 @@ It's Python's standard library only, so the image has no packages of its own to 
 | `GIVE_UP_HOURS` | 48 | Stop trying a video TubeArchivist won't add after this long |
 | `YOUTUBE_API_KEY` | | Optional. When a feed fails, read the same playlist from the YouTube Data API instead (see below). `YOUTUBE_API_KEY_FILE` works too |
 | `YOUTUBE_API_DAILY_LIMIT` | 9000 | The most Data API calls a day (the free quota is 10,000 units; a call costs 1) |
-| `WEB_PASSWORD` | | Optional password for the web app (any user name). `WEB_PASSWORD_FILE` works too |
+| `WEB_PASSWORD` | | Optional: the web app's password, in place of choosing one on the page. The page can't change it then. `WEB_PASSWORD_FILE` works too |
+| `RESET_PASSWORD` | false | `true` clears the password chosen on the page and logs everyone out, so the next visit asks for a new one. Take it out again afterwards |
 | `WEB_PORT` | 8095 | The web app's port |
 | `PUID`, `PGID` | | Run as this user and group, and hand them the data folder (Unraid: 99 and 100) |
 | `TZ` | | Time zone for the times on the page |
@@ -47,15 +49,20 @@ It's Python's standard library only, so the image has no packages of its own to 
 
 ## The web app
 
+- **Logging in:** with the password chosen on the first visit. A log-in lasts 30 days from its last use. *Log out* is on the Settings page.
+- **Settings:** a new TubeArchivist token (checked before it's saved), and a new password (which logs out every other browser).
+
 - **The top of the page:** whether TubeArchivist answers, how many channels and feeds are watched (and how many are failing), when the next feed is read, whether downloads start at once, and the Data API calls used today.
 - **Buttons:** *Check every feed now* and *Read channels again*.
 - **New videos:** each one with what happened to it, a link to it in TubeArchivist, and a *Try again* button for one that wasn't added.
 - **Channels:** each feed's state and when the channel last had a new video.
 - **Log:** what the watcher did.
 
-The page updates itself every 10 seconds. `GET /api/status` gives the same as JSON. `GET /healthz` answers without a password, for Docker's health check.
+The page updates itself every 10 seconds. `GET /api/status` gives the same as JSON, to a logged-in browser. `GET /healthz` answers without logging in, for Docker's health check.
 
 ## Things to know
+
+- **What's kept where:** everything is in `feedwatch.db` in the data folder, which only the watcher's own user can read. The password is kept only as an scrypt hash. The token has to be sent to TubeArchivist, so it's kept as it is.
 
 - **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail. With `YOUTUBE_API_KEY` set, a failed feed is read from the Data API instead, which uses the same playlists.
 - **A feed holds the newest 15 uploads.** If a channel posts more than 15 between two reads, the extra ones are left to TubeArchivist's own scan.

@@ -63,7 +63,7 @@ def _url(name: str, value: str | None) -> str | None:
 @dataclass(frozen=True)
 class Config:
     ta_url: str
-    ta_token: str
+    ta_token: str | None  # optional: usually set on the web app's Settings page
     ta_public_url: str | None
     poll_minutes: float
     sync_minutes: float
@@ -80,6 +80,7 @@ class Config:
     feed_base: str
     api_base: str
     request_gap: float
+    reset_password: bool = False
 
     @property
     def poll_seconds(self) -> float:
@@ -95,8 +96,6 @@ def load() -> Config:
     if not ta_url:
         raise ConfigError("TA_URL is required, such as http://tubearchivist:8000")
     token = _env("TA_TOKEN")
-    if not token:
-        raise ConfigError("TA_TOKEN is required: the API token from TubeArchivist's settings page")
 
     autostart = (_env("AUTOSTART", "true") or "true").lower()
     if autostart in ("1", "yes", "on"):
@@ -125,4 +124,5 @@ def load() -> Config:
         feed_base=_url("YOUTUBE_FEED_BASE", _env("YOUTUBE_FEED_BASE", "https://www.youtube.com")),
         api_base=_url("YOUTUBE_API_BASE", _env("YOUTUBE_API_BASE", "https://www.googleapis.com")),
         request_gap=_number("REQUEST_GAP_SECONDS", 1.0, 0, 60),
+        reset_password=_bool("RESET_PASSWORD", False),
     )

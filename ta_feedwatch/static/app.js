@@ -1,7 +1,8 @@
 // Keeps the page up to date without reloading it, and keeps open sections open.
 (function () {
   "use strict";
-  var main = document.querySelector("main");
+  var main = document.getElementById("live");
+  if (!main) return;  // only the watcher's own page updates itself
   var busy = false;
 
   function openSections() {
@@ -17,7 +18,10 @@
     busy = true;
     var keep = openSections();
     fetch("partial", { cache: "no-store", credentials: "same-origin" })
-      .then(function (response) { return response.ok ? response.text() : null; })
+      .then(function (response) {
+        if (response.status === 401) { location.reload(); return null; }  // logged out: off to the log-in page
+        return response.ok ? response.text() : null;
+      })
       .then(function (html) {
         if (html === null) return;
         main.innerHTML = html;
