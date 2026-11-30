@@ -1,0 +1,157 @@
+"""TubeArchivist's API, as far as the watcher uses it.
+
+Checked against TubeArchivist's source (backend/, November 2026):
+- Auth is Django REST framework's TokenAuthentication: "Authorization: Token <key>".
+- Lists answer {"data": [...], "paginate": {"total_hits": n, ...}}, a page at a time (?page=N),
+  as many per page as the token's user has set (25 unless changed).
+- The download queue (/api/download/) is admin only, so the token must be an admin's.
+- POST /api/download/?autostart=true starts an "extract_download" task and answers its task_id.
+  The task skips videos already indexed, queued or ignored, and upcoming or live videos;
+  for a video already queued it raises it to priority instead. Its result is
+  "added N Videos to Queue", or None when it added nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from . import VERSION
+
+MAX_BODY = 10 * 1024 * 1024
+
+
+class TAError(Exception):
+    """TubeArchivist answered, but not with what was asked for."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class TAUnreachable(TAError):
+    """TubeArchivist didn't answer at all."""
+
+
+def _error_text(body: Any) -> str:
+    if isinstance(body, dict):
+        for key in ("error", "message", "detail"):
+            if body.get(key):
+                return str(body[key])
+    return ""
+
+
+class TubeArchivist:
+    def __init__(self, base_url: str, token: str, timeout: float = 30):
+        self.base_url = base_url.rstrip("/")
+        self._token = token
+        self.timeout = timeout
+
+    def _request(self, method: str, path: str, query: dict | None = None,
+                 body: Any = None) -> tuple[int, Any]:
+        url = self.base_url + path
+        if query:
+            url += "?" + urlencode(query)
+        headers = {
+            "Authorization": f"Token {self._token}",
+            "Accept": "application/json",
+            "User-Agent": f"ta-feedwatch/{VERSION}",
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        request = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                status, raw = response.status, response.read(MAX_BODY)
+        except HTTPError as err:
+            status, raw = err.code, err.read(MAX_BODY)
+        except (URLError, socket.timeout, ConnectionError, OSError) as err:
+            reason = getattr(err, "reason", err)
+            raise TAUnreachable(f"TubeArchivist can't be reached at {self.base_url}: {reason}") from err
+        try:
+            parsed = json.loads(raw) if raw else None
+        except ValueError:
+            parsed = None
+        if status == 400 and b"Bad Request" in raw[:400] and parsed is None:
+            raise TAError("TubeArchivist refused the address it was asked at: add this host name "
+                          "to TA_HOST in TubeArchivist's environment", status)
+        if status == 401:
+            raise TAError("TubeArchivist refused the token (401): check TA_TOKEN", status)
+        if status == 403:
+            raise TAError("TubeArchivist says this token may not do that (403): "
+                          "the token must belong to an admin", status)
+        return status, parsed
+
+    def _expect(self, status: int, body: Any, what: str, ok=(200,)) -> Any:
+        if status not in ok:
+            detail = _error_text(body)
+            raise TAError(f"{what}: TubeArchivist answered {status}" + (f" ({detail})" if detail else ""), status)
+        return body
+
+    # -- what the watcher asks ----------------------------------------------------------
+
+    def ping(self) -> dict:
+        status, body = self._request("GET", "/api/ping/")
+        return self._expect(status, body, "ping") or {}
+
+    def app_config(self) -> dict:
+        status, body = self._request("GET", "/api/appsettings/config/")
+        return self._expect(status, body, "reading TubeArchivist's settings") or {}
+
+    def subscribed_channels(self, max_pages: int = 400) -> list[dict]:
+        channels: list[dict] = []
+        page = 1
+        while page <= max_pages:
+            status, body = self._request("GET", "/api/channel/", {"filter": "subscribed", "page": page})
+            if status == 404:
+                break
+            body = self._expect(status, body, "listing subscribed channels") or {}
+            data = body.get("data") or []
+            channels.extend(data)
+            paginate = body.get("paginate") or {}
+            total = paginate.get("total_hits")
+            if not data:
+                break
+            if total is not None:
+                if len(channels) >= total:
+                    break
+            elif not paginate.get("last_page"):
+                break
+            page += 1
+        return channels
+
+    def video(self, video_id: str) -> dict | None:
+        status, body = self._request("GET", f"/api/video/{quote(video_id)}/")
+        if status == 404:
+            return None
+        return self._expect(status, body, "looking up a video")
+
+    def queue_item(self, video_id: str) -> dict | None:
+        status, body = self._request("GET", f"/api/download/{quote(video_id)}/")
+        if status == 404:
+            return None
+        return self._expect(status, body, "looking up the download queue")
+
+    def add_to_queue(self, ref: str, autostart: bool) -> str | None:
+        """Queue one video (an ID or a youtube.com address); answers the task's ID."""
+        query = {"autostart": "true"} if autostart else None
+        status, body = self._request("POST", "/api/download/", query,
+                                     {"data": [{"youtube_id": ref, "status": "pending"}]})
+        body = self._expect(status, body, "adding to the download queue") or {}
+        return body.get("task_id")
+
+    def prioritize(self, video_id: str) -> None:
+        status, body = self._request("POST", f"/api/download/{quote(video_id)}/", body={"status": "priority"})
+        self._expect(status, body, "moving a video to the front of the queue")
+
+    def task(self, task_id: str) -> dict | None:
+        status, body = self._request("GET", f"/api/task/by-id/{quote(task_id)}/")
+        if status == 404:
+            return None
+        return self._expect(status, body, "looking up a task")

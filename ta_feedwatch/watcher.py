@@ -1,0 +1,659 @@
+"""The watcher: keeps a feed per subscribed channel, polls them in turn, and queues new uploads.
+
+One thread does all the work, one step at a time, so TubeArchivist and YouTube are never asked
+two things at once. The web app only reads the records and leaves requests for this thread.
+
+A video's way through (its status):
+  new        just found in a feed
+  queued     handed to TubeArchivist; its task is looking the video up
+  in_queue   in TubeArchivist's download queue (at the front, with autostart)
+  downloaded in TubeArchivist's library, after being queued here
+  already    in TubeArchivist's library before it was seen here
+  ignored    TubeArchivist has it as ignored, so it's left alone
+  retry      TubeArchivist didn't add it (a premiere or a live stream not ended yet, or not
+             available yet); tried again later
+  waiting    TubeArchivist couldn't be reached; tried again soon
+  failed     still not added after GIVE_UP_HOURS
+  removed    left TubeArchivist's queue without reaching its library
+  old        published more than MAX_AGE_DAYS ago, left alone
+  baseline   was in the feed when watching it began, left alone
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import threading
+import time
+from datetime import datetime
+
+from . import youtube
+from .config import Config
+from .db import DB
+from .ta import TAError, TAUnreachable, TubeArchivist
+
+log = logging.getLogger("ta_feedwatch")
+
+TYPES = ("videos", "shorts", "streams")
+SIZE_KEYS = {
+    "videos": ("channel_size", "subscriptions_channel_size"),
+    "shorts": ("shorts_channel_size", "subscriptions_shorts_channel_size"),
+    "streams": ("live_channel_size", "subscriptions_live_channel_size"),
+}
+
+VERIFY_FIRST = 45            # seconds after queueing before asking how TubeArchivist's task went
+VERIFY_AGAIN = 30
+TASK_PATIENCE = 30 * 60      # a task still running after this is looked past
+RETRY_STEPS = (5 * 60, 15 * 60, 30 * 60, 60 * 60, 2 * 3600, 3 * 3600)
+QUEUE_CHECK_FAST = 120
+QUEUE_FAST_FOR = 2 * 3600
+QUEUE_CHECK_SLOW = 15 * 60
+QUEUE_WATCH_FOR = 3 * 86400
+TA_DOWN_WAIT = 120
+
+STATUS_LABELS = {
+    "new": "Found",
+    "queued": "Sent to TubeArchivist",
+    "in_queue": "In TubeArchivist's queue",
+    "downloaded": "Downloaded",
+    "already": "Already in TubeArchivist",
+    "ignored": "Ignored in TubeArchivist",
+    "retry": "Not added yet",
+    "waiting": "Waiting for TubeArchivist",
+    "failed": "Gave up",
+    "removed": "Left the queue",
+    "old": "Too old, left alone",
+    "baseline": "In the feed before watching began",
+}
+
+
+def wanted_types(app_config: dict | None, overwrites: dict | None, follow: bool) -> list[str]:
+    """The kinds of upload TubeArchivist's subscription scan takes for a channel.
+
+    The same rule as TubeArchivist's VideoQueryBuilder: a channel's own size of 0 turns a kind
+    off, any other size of its own turns it on, and otherwise the global size decides (0 off).
+    """
+    if not follow:
+        return list(TYPES)
+    subscriptions = (app_config or {}).get("subscriptions") or {}
+    overwrites = overwrites or {}
+    wanted = []
+    for kind in TYPES:
+        config_key, overwrite_key = SIZE_KEYS[kind]
+        overwrite = overwrites.get(overwrite_key)
+        if overwrite == 0:
+            continue
+        if overwrite:
+            wanted.append(kind)
+            continue
+        if subscriptions.get(config_key) == 0:
+            continue
+        wanted.append(kind)
+    return wanted
+
+
+def feed_kinds(wanted: list[str], tabs: list[str] | None) -> list[str]:
+    """Which feeds cover those kinds: one for everything, or one per kind the channel has."""
+    if set(wanted) >= set(TYPES):
+        return ["all"]
+    tabs = [tab for tab in tabs or [] if tab in TYPES]
+    return [kind for kind in wanted if not tabs or kind in tabs]
+
+
+def parse_time(text: str | None) -> float | None:
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+class Watcher:
+    def __init__(self, cfg: Config, db: DB, ta: TubeArchivist | None = None, clock=time.time):
+        self.cfg = cfg
+        self.db = db
+        self.ta = ta or TubeArchivist(cfg.ta_url, cfg.ta_token)
+        self.clock = clock
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.sync_requested = True
+        self.next_sync = 0.0
+        self.last_loop = 0.0
+        self.last_sync: float | None = None
+        self.last_sync_error: str | None = None
+        self.ta_state: dict = {"ok": None, "version": None, "error": None, "checked": None}
+        self.ta_autostart: bool | None = None
+        self.ta_down_until = 0.0
+        self.doing: str | None = None
+        self._last_youtube = 0.0
+
+    # -- helpers ---------------------------------------------------------------------------
+
+    def now(self) -> float:
+        return self.clock()
+
+    def say(self, level: str, text: str) -> None:
+        getattr(log, "warning" if level == "warning" else level, log.info)(text)
+        if level != "debug":
+            self.db.log(level, text)
+
+    def autostart(self) -> bool:
+        if self.cfg.autostart == "ta":
+            return bool(self.ta_autostart)
+        return self.cfg.autostart == "true"
+
+    def channel_name(self, channel_id: str | None) -> str:
+        row = self.db.one("SELECT name FROM channels WHERE channel_id=?", (channel_id,))
+        return (row["name"] if row else None) or channel_id or "a channel"
+
+    def set_video(self, video_id: str, **fields) -> None:
+        fields["updated"] = self.now()
+        names = ", ".join(f"{key}=?" for key in fields)
+        self.db.execute(f"UPDATE videos SET {names} WHERE video_id=?", (*fields.values(), video_id))
+
+    def video_row(self, video_id: str):
+        return self.db.one("SELECT * FROM videos WHERE video_id=?", (video_id,))
+
+    def _ta_down(self, err: Exception) -> None:
+        now = self.now()
+        self.ta_down_until = now + 60
+        if self.ta_state.get("ok") is not False:
+            self.say("error", str(err))
+        self.ta_state.update(ok=False, error=str(err), checked=now)
+
+    # -- the loop --------------------------------------------------------------------------
+
+    def run(self) -> None:
+        self.say("info", f"Started: feeds every {self.cfg.poll_minutes:g} min, "
+                         f"channels from TubeArchivist every {self.cfg.sync_minutes:g} min")
+        self.respread_overdue()
+        while not self.stopping.is_set():
+            self.last_loop = self.now()
+            busy = False
+            try:
+                busy = self.step()
+            except Exception:  # the thread must not die; the next step may well work
+                log.exception("unexpected error")
+                self.db.log("error", "Unexpected error, see the container's log")
+                self.stopping.wait(10)
+            if not busy:
+                self.wake.wait(self.seconds_until_next())
+                self.wake.clear()
+        self.say("info", "Stopped")
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.wake.set()
+
+    def step(self) -> bool:
+        """Do the next thing that's due; False when nothing was."""
+        now = self.now()
+        if self.sync_requested or now >= self.next_sync:
+            self.doing = "Reading the subscribed channels from TubeArchivist"
+            self.sync_channels()
+            self.doing = None
+            return True
+        if self.check_due_videos():
+            return True
+        feed = self.db.one(
+            "SELECT f.*, c.name FROM feeds f JOIN channels c USING(channel_id) "
+            "WHERE f.next_poll <= ? ORDER BY f.next_poll LIMIT 1", (now,))
+        if feed:
+            self.wait_gap()
+            if self.stopping.is_set():
+                return False
+            self.doing = f"Reading {feed['name'] or feed['channel_id']}'s feed"
+            self.poll_feed(feed)
+            self.doing = None
+            return True
+        return False
+
+    def seconds_until_next(self) -> float:
+        now = self.now()
+        times = [self.next_sync]
+        row = self.db.one("SELECT MIN(next_poll) AS t FROM feeds")
+        if row and row["t"] is not None:
+            times.append(row["t"])
+        row = self.db.one("SELECT MIN(next_check) AS t FROM videos WHERE next_check IS NOT NULL")
+        if row and row["t"] is not None:
+            times.append(max(row["t"], self.ta_down_until))
+        return max(0.2, min(30.0, min(times) - now))
+
+    def wait_gap(self) -> None:
+        elapsed = time.monotonic() - self._last_youtube
+        if elapsed < self.cfg.request_gap:
+            self.stopping.wait(self.cfg.request_gap - elapsed)
+
+    def respread_overdue(self) -> None:
+        """After a restart, spread feeds that came due meanwhile, rather than reading them all at once."""
+        now = self.now()
+        rows = self.db.all("SELECT channel_id, kind FROM feeds WHERE next_poll < ?", (now,))
+        span = min(self.cfg.poll_seconds, max(30.0, len(rows) * self.cfg.request_gap * 2))
+        for row in rows:
+            self.db.execute("UPDATE feeds SET next_poll=? WHERE channel_id=? AND kind=?",
+                            (now + random.uniform(0, span), row["channel_id"], row["kind"]))
+
+    # -- requests from the web app ---------------------------------------------------------
+
+    def request_check(self) -> int:
+        now = self.now()
+        cursor = self.db.execute("UPDATE feeds SET next_poll=?", (now,))
+        self.say("info", "Reading every feed now, as asked")
+        self.wake.set()
+        return cursor.rowcount
+
+    def request_sync(self) -> None:
+        self.sync_requested = True
+        self.wake.set()
+
+    def retry_video(self, video_id: str) -> bool:
+        row = self.video_row(video_id)
+        if not row or row["status"] not in ("retry", "failed", "waiting", "removed", "old"):
+            return False
+        now = self.now()
+        self.set_video(video_id, status="retry", window_start=now, next_check=now, message=None)
+        self.say("info", f"Trying again, as asked: {row['title']}")
+        self.wake.set()
+        return True
+
+    # -- channels --------------------------------------------------------------------------
+
+    def sync_channels(self) -> None:
+        self.sync_requested = False
+        now = self.now()
+        try:
+            ping = self.ta.ping()
+            app_config = self.ta.app_config()
+            channels = self.ta.subscribed_channels()
+        except TAError as err:
+            if self.last_sync_error != str(err):
+                self.say("error", f"Couldn't read the channels from TubeArchivist: {err}")
+            self.last_sync_error = str(err)
+            self.ta_state.update(ok=False, error=str(err), checked=now)
+            if isinstance(err, TAUnreachable):
+                self.ta_down_until = now + 60
+            self.next_sync = now + min(60 if isinstance(err, TAUnreachable) else 300, self.cfg.sync_seconds)
+            return
+
+        if self.ta_state.get("ok") is False:
+            self.say("info", "TubeArchivist answers again")
+        self.ta_state.update(ok=True, version=ping.get("version"), error=None, checked=now)
+        self.ta_down_until = 0.0
+        self.ta_autostart = bool((app_config.get("subscriptions") or {}).get("auto_start"))
+
+        added, removed, changed_feeds = [], [], 0
+        listed = set()
+        conn = self.db.connect()
+        conn.execute("BEGIN")
+        try:
+            for channel in channels:
+                channel_id = channel.get("channel_id") or ""
+                if not youtube.CHANNEL_ID.fullmatch(channel_id):
+                    continue
+                listed.add(channel_id)
+                name = channel.get("channel_name") or channel_id
+                active = channel.get("channel_active", True) is not False
+                wanted = wanted_types(app_config, channel.get("channel_overwrites"), self.cfg.follow_ta_types)
+                tabs = [tab for tab in channel.get("channel_tabs") or [] if tab in TYPES]
+                kinds = feed_kinds(wanted, tabs) if active else []
+                known = self.db.one("SELECT subscribed FROM channels WHERE channel_id=?", (channel_id,))
+                if known is None:
+                    self.db.execute(
+                        "INSERT INTO channels(channel_id, name, subscribed, active, wanted, tabs, first_seen, updated) "
+                        "VALUES(?, ?, 1, ?, ?, ?, ?, ?)",
+                        (channel_id, name, int(active), json.dumps(wanted), json.dumps(tabs), now, now))
+                    added.append(name)
+                else:
+                    if not known["subscribed"]:
+                        added.append(name)
+                    self.db.execute(
+                        "UPDATE channels SET name=?, subscribed=1, active=?, wanted=?, tabs=?, updated=? "
+                        "WHERE channel_id=?",
+                        (name, int(active), json.dumps(wanted), json.dumps(tabs), now, channel_id))
+                have = {row["kind"] for row in self.db.all("SELECT kind FROM feeds WHERE channel_id=?", (channel_id,))}
+                for kind in have - set(kinds):
+                    self.db.execute("DELETE FROM feeds WHERE channel_id=? AND kind=?", (channel_id, kind))
+                    changed_feeds += 1
+                for kind in set(kinds) - have:
+                    self.db.execute("INSERT INTO feeds(channel_id, kind, next_poll) VALUES(?, ?, ?)",
+                                    (channel_id, kind, now + random.uniform(0, self.cfg.poll_seconds)))
+                    changed_feeds += 1
+            for row in self.db.all("SELECT channel_id, name FROM channels WHERE subscribed=1"):
+                if row["channel_id"] not in listed:
+                    self.db.execute("UPDATE channels SET subscribed=0, updated=? WHERE channel_id=?",
+                                    (now, row["channel_id"]))
+                    self.db.execute("DELETE FROM feeds WHERE channel_id=?", (row["channel_id"],))
+                    removed.append(row["name"] or row["channel_id"])
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        self.last_sync = now
+        self.last_sync_error = None
+        self.next_sync = now + self.cfg.sync_seconds
+        if added:
+            self.say("info", "Now watching " + _names(added))
+        if removed:
+            self.say("info", "No longer subscribed in TubeArchivist, so no longer watched: " + _names(removed))
+        if added or removed or changed_feeds:
+            feeds = self.db.one("SELECT COUNT(*) AS n FROM feeds")["n"]
+            watched = self.db.one("SELECT COUNT(*) AS n FROM channels WHERE subscribed=1")["n"]
+            self.say("info", f"Watching {watched} channel{'' if watched == 1 else 's'} "
+                             f"through {feeds} feed{'' if feeds == 1 else 's'}")
+
+    # -- feeds -----------------------------------------------------------------------------
+
+    def api_day(self) -> str:
+        # The Data API's quota starts again at midnight Pacific time.
+        return time.strftime("%Y-%m-%d", time.gmtime(self.now() - 8 * 3600))
+
+    def api_calls_today(self) -> int:
+        if self.db.get_meta("api_day") != self.api_day():
+            return 0
+        return int(self.db.get_meta("api_calls", "0") or 0)
+
+    def api_allowed(self) -> bool:
+        return bool(self.cfg.youtube_api_key) and self.api_calls_today() < self.cfg.api_daily_limit
+
+    def count_api_call(self) -> None:
+        calls = self.api_calls_today() + 1
+        self.db.set_meta("api_day", self.api_day())
+        self.db.set_meta("api_calls", str(calls))
+
+    def error_delay(self, errors: int) -> float:
+        if errors < 6:
+            return self.cfg.poll_seconds
+        return min(self.cfg.poll_seconds * 2 ** (errors - 5), max(3600.0, self.cfg.poll_seconds))
+
+    def poll_feed(self, feed) -> None:
+        channel_id, kind = feed["channel_id"], feed["kind"]
+        name = feed["name"] or channel_id
+        label = youtube.KIND_LABELS[kind]
+        url = youtube.feed_url(self.cfg.feed_base, channel_id, kind)
+        self._last_youtube = time.monotonic()
+        source = "feed"
+        etag, modified = feed["etag"], feed["last_modified"]
+        try:
+            result = youtube.fetch_feed(url, etag, modified)
+            entries, etag, modified = result.entries, result.etag, result.last_modified
+            not_modified = entries is None
+        except youtube.FeedError as err:
+            entries, not_modified, error = None, False, str(err)
+            if self.api_allowed():
+                try:
+                    entries = youtube.fetch_api(self.cfg.api_base, self.cfg.youtube_api_key,
+                                                youtube.playlist_id(channel_id, kind))
+                    source = "api"
+                except youtube.FeedError as api_err:
+                    error = f"{err}; {api_err}"
+                finally:
+                    self.count_api_call()
+            if entries is None:
+                now = self.now()
+                errors = feed["errors"] + 1
+                self.db.execute(
+                    "UPDATE feeds SET last_poll=?, last_error=?, errors=?, next_poll=? WHERE channel_id=? AND kind=?",
+                    (now, error, errors, now + self.error_delay(errors), channel_id, kind))
+                if errors in (3, 12, 48):
+                    self.say("warning", f"{name}'s feed ({label}) has failed {errors} times in a row: {error}")
+                return
+
+        now = self.now()
+        if feed["errors"] >= 3:
+            self.say("info", f"{name}'s feed ({label}) works again")
+        self.db.execute(
+            "UPDATE feeds SET last_poll=?, last_ok=?, last_error=NULL, errors=0, etag=?, last_modified=?, "
+            "last_source=?, next_poll=? WHERE channel_id=? AND kind=?",
+            (now, now, etag, modified, source, now + self.cfg.poll_seconds * random.uniform(0.9, 1.1),
+             channel_id, kind))
+        if not_modified or entries is None:
+            return
+        self.take_entries(feed, entries, source)
+
+    def take_entries(self, feed, entries: list[youtube.Entry], source: str) -> None:
+        channel_id, kind = feed["channel_id"], feed["kind"]
+        name = feed["name"] or channel_id
+        now = self.now()
+        if not feed["baseline"]:
+            for entry in entries:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO videos(video_id, channel_id, kind, title, published, first_seen, "
+                    "window_start, status, updated, source) VALUES(?, ?, ?, ?, ?, ?, ?, 'baseline', ?, ?)",
+                    (entry.video_id, channel_id, kind, entry.title, entry.published, now, now, now, source))
+            self.db.execute("UPDATE feeds SET baseline=1 WHERE channel_id=? AND kind=?", (channel_id, kind))
+            self.say("debug", f"Watching {name} ({youtube.KIND_LABELS[kind]}): "
+                              f"{len(entries)} videos already in the feed left alone")
+            return
+
+        ids = [entry.video_id for entry in entries]
+        if not ids:
+            return
+        marks = ",".join("?" * len(ids))
+        known = {row["video_id"] for row in self.db.all(f"SELECT video_id FROM videos WHERE video_id IN ({marks})", ids)}
+        cutoff = now - self.cfg.max_age_days * 86400
+        for entry in reversed(entries):  # oldest first
+            if entry.video_id in known:
+                continue
+            known.add(entry.video_id)
+            published = parse_time(entry.published)
+            old = published is not None and published < cutoff
+            self.db.execute(
+                "INSERT OR IGNORE INTO videos(video_id, channel_id, kind, title, published, first_seen, "
+                "window_start, status, updated, source) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (entry.video_id, channel_id, kind, entry.title, entry.published, now, now,
+                 "old" if old else "new", now, source))
+            if old:
+                self.say("info", f"Left alone, published over {self.cfg.max_age_days:g} days ago: "
+                                 f"{entry.title} ({name})")
+                continue
+            self.db.execute("UPDATE channels SET last_new=? WHERE channel_id=?", (now, channel_id))
+            self.say("info", f"New from {name}: {entry.title}" + (" (read through the Data API)" if source == "api" else ""))
+            self.handle_video(entry.video_id)
+
+    # -- videos ----------------------------------------------------------------------------
+
+    def check_due_videos(self, limit: int = 20) -> bool:
+        now = self.now()
+        if now < self.ta_down_until:
+            return False
+        rows = self.db.all("SELECT video_id FROM videos WHERE next_check IS NOT NULL AND next_check <= ? "
+                           "ORDER BY next_check LIMIT ?", (now, limit))
+        for row in rows:
+            if self.now() < self.ta_down_until:
+                break
+            try:
+                self.handle_video(row["video_id"])
+            except Exception:  # one odd video mustn't hold up the rest, or come round every second
+                log.exception("unexpected error with video %s", row["video_id"])
+                self.set_video(row["video_id"], next_check=self.now() + 600,
+                               message="Unexpected error, see the container's log")
+        return bool(rows)
+
+    def handle_video(self, video_id: str) -> None:
+        row = self.video_row(video_id)
+        if not row:
+            return
+        now = self.now()
+        status = row["status"]
+        keep = status if status in ("queued", "in_queue") else "waiting"
+        if now < self.ta_down_until:
+            self.set_video(video_id, status=keep, next_check=self.ta_down_until + TA_DOWN_WAIT,
+                           message=self.ta_state.get("error"))
+            return
+        try:
+            if status == "queued":
+                self._verify_queued(row)
+            elif status == "in_queue":
+                self._watch_queue(row)
+            else:
+                self._queue(row)
+        except TAUnreachable as err:
+            self._ta_down(err)
+            self.set_video(video_id, status=keep, message=str(err), next_check=now + TA_DOWN_WAIT)
+        except TAError as err:
+            self.say("error", f"{row['title']}: {err}")
+            self.set_video(video_id, status=keep, message=str(err), next_check=now + 600)
+
+    def _queue(self, row) -> None:
+        video_id = row["video_id"]
+        now = self.now()
+        if self.ta.video(video_id):
+            self._downloaded(row)
+            return
+        item = self.ta.queue_item(video_id)
+        if item:
+            self._in_queue(row, item)
+            return
+        if row["status"] == "retry" and now - row["window_start"] > self.cfg.give_up_hours * 3600:
+            self._give_up(row, row["message"])
+            return
+        autostart = self.autostart()
+        task_id = self.ta.add_to_queue(youtube.video_ref(video_id, row["kind"]), autostart)
+        self.set_video(video_id, status="queued", queued_at=now, task_id=task_id,
+                       attempts=row["attempts"] + 1, next_check=now + VERIFY_FIRST,
+                       message="Download starts as soon as TubeArchivist has it" if autostart else None)
+
+    def _verify_queued(self, row) -> None:
+        video_id = row["video_id"]
+        now = self.now()
+        since = now - (row["queued_at"] or now)
+        task = None
+        if row["task_id"]:
+            try:
+                task = self.ta.task(row["task_id"])
+            except TAUnreachable:
+                raise
+            except TAError:
+                task = None
+        state = (task or {}).get("status")
+        if state in ("PENDING", "STARTED", "RETRY") and since < TASK_PATIENCE:
+            self.set_video(video_id, next_check=now + VERIFY_AGAIN,
+                           message="TubeArchivist is looking the video up")
+            return
+        if self.ta.video(video_id):
+            self._downloaded(row)
+            return
+        item = self.ta.queue_item(video_id)
+        if item:
+            self._in_queue(row, item)
+            return
+        if task is None and row["task_id"] and since < 5 * 60:
+            # The task isn't listed yet, or this TubeArchivist doesn't list tasks: look again shortly.
+            self.set_video(video_id, next_check=now + VERIFY_AGAIN)
+            return
+        if state == "FAILURE":
+            detail = str((task or {}).get("result") or "").strip().splitlines()
+            reason = "TubeArchivist's task failed" + (f": {detail[0][:200]}" if detail else "")
+        else:
+            reason = ("TubeArchivist didn't add it: a premiere or live stream that hasn't ended, "
+                      "or a video that isn't available yet")
+        if now - row["window_start"] > self.cfg.give_up_hours * 3600:
+            self._give_up(row, reason)
+            return
+        step = RETRY_STEPS[min(max(row["attempts"], 1) - 1, len(RETRY_STEPS) - 1)]
+        self.set_video(video_id, status="retry", message=reason, next_check=now + step)
+        if row["attempts"] <= 1:
+            self.say("info", f"Not added yet, trying again later: {row['title']}")
+
+    def _watch_queue(self, row) -> None:
+        video_id = row["video_id"]
+        now = self.now()
+        if self.ta.video(video_id):
+            self._downloaded(row)
+            return
+        item = self.ta.queue_item(video_id)
+        if item is None:
+            self.set_video(video_id, status="removed", next_check=None,
+                           message="No longer in TubeArchivist's queue, and not in its library")
+            self.say("warning", f"Left TubeArchivist's queue without being downloaded: {row['title']}")
+            return
+        if item.get("status") == "ignore":
+            self.set_video(video_id, status="ignored", next_check=None, message=None)
+            return
+        since = now - (row["queued_at"] or row["first_seen"])
+        message = item.get("message") or None
+        if since > QUEUE_WATCH_FOR:
+            self.set_video(video_id, next_check=None,
+                           message=message or "Still in TubeArchivist's queue after 3 days; no longer checked")
+            return
+        self.set_video(video_id, message=message,
+                       next_check=now + (QUEUE_CHECK_FAST if since < QUEUE_FAST_FOR else QUEUE_CHECK_SLOW))
+
+    def _in_queue(self, row, item: dict) -> None:
+        video_id = row["video_id"]
+        now = self.now()
+        if item.get("status") == "ignore":
+            self.set_video(video_id, status="ignored", next_check=None, message=None)
+            self.say("info", f"Ignored in TubeArchivist, so left alone: {row['title']}")
+            return
+        message = item.get("message") or None
+        if self.autostart() and not item.get("auto_start"):
+            self.ta.prioritize(video_id)
+            message = message or "Moved to the front of TubeArchivist's queue"
+        self.set_video(video_id, status="in_queue", message=message, next_check=now + QUEUE_CHECK_FAST)
+
+    def _downloaded(self, row) -> None:
+        now = self.now()
+        if row["queued_at"]:
+            took = now - row["first_seen"]
+            self.set_video(row["video_id"], status="downloaded", next_check=None, done_at=now, message=None)
+            self.say("info", f"Downloaded, {_duration(took)} after it was found: {row['title']}")
+        else:
+            self.set_video(row["video_id"], status="already", next_check=None, done_at=now, message=None)
+
+    def _give_up(self, row, reason: str | None) -> None:
+        hours = self.cfg.give_up_hours
+        self.set_video(row["video_id"], status="failed", next_check=None,
+                       message=(reason or "TubeArchivist didn't add it") +
+                       f". Gave up after {hours:g} hours; TubeArchivist's own scan of the channel can still find it.")
+        self.say("warning", f"Gave up after {hours:g} hours: {row['title']}")
+
+    # -- for the web app -------------------------------------------------------------------
+
+    def summary(self) -> dict:
+        now = self.now()
+        counts = {row["status"]: row["n"] for row in self.db.all(
+            "SELECT status, COUNT(*) AS n FROM videos WHERE status != 'baseline' GROUP BY status")}
+        feeds = self.db.one("SELECT COUNT(*) AS n, SUM(errors > 0) AS failing, MIN(next_poll) AS next, "
+                            "SUM(baseline = 0) AS starting FROM feeds")
+        channels = self.db.one("SELECT COUNT(*) AS n FROM channels WHERE subscribed=1")["n"]
+        feed_count = feeds["n"] or 0
+        return {
+            "now": now,
+            "alive": now - self.last_loop < 300,
+            "doing": self.doing,
+            "ta": dict(self.ta_state),
+            "autostart": self.autostart(),
+            "autostart_setting": self.cfg.autostart,
+            "channels": channels,
+            "feeds": feed_count,
+            "feeds_failing": feeds["failing"] or 0,
+            "feeds_starting": feeds["starting"] or 0,
+            "next_poll": feeds["next"],
+            "poll_minutes": self.cfg.poll_minutes,
+            "too_many_feeds": feed_count * max(self.cfg.request_gap, 0.5) > self.cfg.poll_seconds,
+            "last_sync": self.last_sync,
+            "last_sync_error": self.last_sync_error,
+            "next_sync": self.next_sync,
+            "counts": counts,
+            "api": {"enabled": bool(self.cfg.youtube_api_key), "calls_today": self.api_calls_today(),
+                    "limit": self.cfg.api_daily_limit},
+        }
+
+
+def _names(names: list[str]) -> str:
+    if len(names) <= 5:
+        return ", ".join(names)
+    return ", ".join(names[:5]) + f" and {len(names) - 5} more"
+
+
+def _duration(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "under a minute"
+    if minutes < 120:
+        return f"{minutes} min"
+    return f"{minutes // 60} h {minutes % 60} min"
