@@ -52,12 +52,19 @@ jobs:
             ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
 
   # A job of its own with read rights only, so the scanner never holds the token that publishes images.
+  # It logs in to read the image, as a new package on ghcr.io is private until made public.
   scan:
     needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ needs.image.outputs.image }}:${{ needs.image.outputs.version }}

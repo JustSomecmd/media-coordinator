@@ -19,8 +19,8 @@ It's Python's standard library only, so the image has no packages of its own to 
 ## Setting it up
 
 1. **A token:** use the API token on TubeArchivist's settings page, from an admin user. The download queue is admin-only.
-2. **TA_HOST:** TubeArchivist refuses requests for a host name that isn't in its `TA_HOST`. Add the name the watcher uses in `TA_URL`, separated by a space: `TA_HOST=box tubearchivist`.
-3. **The service:** add it to TubeArchivist's compose file. See [docker-compose.example.yml](docker-compose.example.yml), which covers TubeArchivist both outside and inside gluetun.
+2. **TA_HOST:** TubeArchivist refuses requests for a host name it doesn't know. It always accepts `localhost` and `tubearchivist`. Any other name in `TA_URL` (such as `gluetun`, or the server's address) has to be in TubeArchivist's `TA_HOST`, separated by a space.
+3. **The service:** add it to TubeArchivist's compose file. See [docker-compose.example.yml](docker-compose.example.yml), which covers TubeArchivist both outside and inside gluetun. Inside gluetun, the watcher reaches TubeArchivist on `localhost` at its `TA_PORT` (8000 unless set).
 4. **The web app:** open port 8095.
 
 ## Settings
