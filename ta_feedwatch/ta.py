@@ -64,6 +64,15 @@ class TubeArchivist:
 
     def _request(self, method: str, path: str, query: dict | None = None,
                  body: Any = None) -> tuple[int, Any]:
+        status, raw, _ = self._exchange(method, path, query, body)
+        try:
+            parsed = json.loads(raw) if raw else None
+        except ValueError:
+            parsed = None
+        return status, parsed
+
+    def _exchange(self, method: str, path: str, query: dict | None = None, body: Any = None,
+                  accept: str = "application/json") -> tuple[int, bytes, str]:
         url = self.base_url + path
         if query:
             url += "?" + urlencode(query)
@@ -72,7 +81,7 @@ class TubeArchivist:
             raise TANoToken(NO_TOKEN)
         headers = {
             "Authorization": f"Token {token}",
-            "Accept": "application/json",
+            "Accept": accept,
             "User-Agent": f"ta-feedwatch/{VERSION}",
         }
         data = None
@@ -83,16 +92,14 @@ class TubeArchivist:
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 status, raw = response.status, response.read(MAX_BODY)
+                content_type = response.headers.get("Content-Type") or ""
         except HTTPError as err:
             status, raw = err.code, err.read(MAX_BODY)
+            content_type = (err.headers.get("Content-Type") if err.headers else None) or ""
         except (URLError, socket.timeout, ConnectionError, OSError) as err:
             reason = getattr(err, "reason", err)
             raise TAUnreachable(f"TubeArchivist can't be reached at {self.base_url}: {reason}") from err
-        try:
-            parsed = json.loads(raw) if raw else None
-        except ValueError:
-            parsed = None
-        if status == 400 and b"Bad Request" in raw[:400] and parsed is None:
+        if status == 400 and b"Bad Request" in raw[:400] and "json" not in content_type:
             raise TAError("TubeArchivist refused the address it was asked at: add this host name "
                           "to TA_HOST in TubeArchivist's environment", status)
         if status == 401:
@@ -100,7 +107,7 @@ class TubeArchivist:
         if status == 403:
             raise TAError("TubeArchivist says this token may not do that (403): "
                           "the token must belong to an admin", status)
-        return status, parsed
+        return status, raw, content_type
 
     def _expect(self, status: int, body: Any, what: str, ok=(200,)) -> Any:
         if status not in ok:
@@ -150,6 +157,16 @@ class TubeArchivist:
         if status == 404:
             return None
         return self._expect(status, body, "looking up a video")
+
+    def thumbnail(self, video_id: str) -> tuple[bytes, str] | None:
+        """The thumbnail TubeArchivist keeps for a video in its library, with its type; None if it has none."""
+        status, raw, content_type = self._exchange("GET", f"/media/thumb/video/{quote(video_id)}.jpg",
+                                                   accept="image/*")
+        if status == 404:
+            return None
+        if status != 200 or not content_type.startswith("image/"):
+            raise TAError(f"getting a thumbnail: TubeArchivist answered {status}", status)
+        return raw, content_type.split(";")[0].strip()
 
     def queue_item(self, video_id: str) -> dict | None:
         status, body = self._request("GET", f"/api/download/{quote(video_id)}/")

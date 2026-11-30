@@ -80,6 +80,7 @@ class FakeTA:
         self.queue: dict[str, dict] = {}
         self.tasks: dict[str, dict] = {}
         self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
+        self.no_thumb: set[str] = set()      # in the library without a thumbnail file
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
@@ -166,10 +167,16 @@ class FakeTA:
                 self._send(handler, 403, {"detail": "You do not have permission to perform this action."})
                 return
             status, answer = self._route(method, parsed.path, query, body)
-        self._send(handler, status, answer)
+        self._send(handler, status, answer, "image/jpeg" if isinstance(answer, bytes) else "application/json")
 
     def _route(self, method, path, query, body):
         parts = [part for part in path.split("/") if part]
+        if parts[:3] == ["media", "thumb", "video"] and len(parts) == 4 and parts[3].endswith(".jpg"):
+            # TubeArchivist keeps a thumbnail for each video in its library (VideoThumbView)
+            video_id = parts[3][:-4]
+            if video_id in self.videos and video_id not in self.no_thumb:
+                return 200, JPEG
+            return 404, {"error": "file not found"}
         if path == "/api/ping/":
             return 200, {"response": "pong", "user": 1, "version": "v0.6.0", "ta_update": None}
         if path == "/api/appsettings/config/":
@@ -299,3 +306,6 @@ class FakeYouTube:
         prefixes = {"videos": "UULF", "shorts": "UUSH", "streams": "UULV"}
         key = f"channel_id={channel_id}" if kind == "all" else f"playlist_id={prefixes[kind]}{channel_id[2:]}"
         self.feeds[key] = (status, b"<!DOCTYPE html><html><body>Error 404 (Not Found)</body></html>")
+
+
+JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(64) + b"\xff\xd9"   # enough of a JPEG to pass as one
