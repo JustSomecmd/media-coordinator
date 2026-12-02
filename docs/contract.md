@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.3)
+# media-coordinator API contract (v0.4)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -13,11 +13,16 @@ v0.2 is phase 1: more event types (TubeArchivist's bot-detection stops, subscrip
 in Jellyfin), each behind a feature name. No new endpoints: they come through the same events
 call and stream.
 
+v0.4 is phase 3, progress and watched (`/api/progress`, `/api/continue`).
+
 v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
 (`/api/push`).
 
 ## Changes
 
+- **v0.4 (coordinator 0.8.0):** `PUT` and `GET /api/progress`, `GET /api/continue`, the stream's
+  `progress` messages, and `progress_writes` in the ping (feature `progress`). Nothing in v0.3
+  changed.
 - **v0.3 (coordinator 0.7.0):** `GET` and `POST /api/links` (feature `links`); `PUT`, `GET`
   and `DELETE /api/push` and `POST /api/push/test` (feature `unified_push`); error code
   `push_failed`. Nothing in v0.2 changed.
@@ -72,6 +77,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/push` | `app` | (v0.3) This device's push registration. |
 | `DELETE /api/push` | `app` | (v0.3) Stop pushing to this device. |
 | `POST /api/push/test` | `app` | (v0.3) Push a test message now. |
+| `PUT /api/progress` | `app` | (v0.4) A save: a place in a TubeArchivist video or a Jellyfin item (Progress, below). |
+| `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
+| `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
+| `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
 
 ### Ping
 
@@ -101,7 +110,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `jellyfin_events` (v0.2): `jellyfin_item_added`. Listed while the coordinator is signed in
     to Jellyfin;
   - `links` (v0.3): `/api/links`;
-  - `unified_push` (v0.3): `/api/push`.
+  - `unified_push` (v0.3): `/api/push`;
+  - `progress` (v0.4): `/api/progress`, `/api/continue` and the stream's `progress` messages.
+- **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
+  watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
+  `progress` feature. Apps go on writing those themselves unless it's `on`.
 
   Features that depend on a connection come and go with it, so an app reads them from each ping
   rather than once.
@@ -337,13 +350,89 @@ PUT /api/push
 - **No VAPID** yet: ntfy doesn't ask for it. A push server that does would refuse the
   registration in the connector.
 
+### Progress (v0.4)
+
+One save per play goes to the coordinator, which keeps the time, device and player of every
+save and writes the place where it plays. JRWI episodes are the exception: apps save them to the
+archiver as now, and the coordinator copies them on.
+
+```
+PUT /api/progress
+{"youtube_id": "TAonly0001a", "position": 1234.5, "duration": 2400, "player": "3f0c…",
+ "updated_at": "2026-12-02T16:03:11+00:00"}
+→ {"youtube_id": "TAonly0001a", "position": 1234.5, "duration": 2400.0, "finished": false,
+   "updated_at": "2026-12-02T16:03:11+00:00", "device": "Pixel", "player": "3f0c…", "source": "app"}
+```
+
+- **What's saved:** a TubeArchivist video by `youtube_id`, or a Jellyfin item by `jellyfin_id`
+  (Jellyfin's own movies and episodes, as a small save beside the play session the app still
+  reports to Jellyfin). A `jellyfin_id` that is TubeArchivist's copy of a video counts as that
+  video, and the answer has its `youtube_id`.
+- **Fields:** `position` in seconds (required); `duration` (the length, kept from earlier saves
+  when left out); `player`, an ID the app makes each time a player opens (up to 64
+  characters); `updated_at`, for a save made earlier (offline), with a UTC offset; `finished`,
+  `true` or `false` to decide it outright (a watched button), or left out for the coordinator
+  to decide. `device` comes from the token.
+- **Watched:** a save without `finished` is watched when what's left is at most the archiver's
+  `watched_left` seconds (from its ping, 120 until it's been read), or the last 5% of
+  something shorter; and not watched further back, so playing a watched video again from
+  earlier takes the mark off. The answer's `finished` says what was decided.
+- **Older saves:** a save whose `updated_at` is older than what's kept changes nothing, and the
+  answer is what's kept, so a late offline save can't undo a play since on another device.
+- **The answer** is what's kept after the save. `source` is `app`, or `jellyfin` for a place
+  read from Jellyfin's own clients (with `device` `Jellyfin`).
+- **`GET /api/progress?youtube_id=a,b&jellyfin_id=c`:** `{"progress": [...]}`, one per ID asked,
+  in order, with `position` `null` for one never saved.
+- **`GET /api/progress?since=<time>&limit=200`:** `{"items": [...], "more": false, "next_since":
+  "…"}`, every place saved at or after the time, oldest first, up to `limit` (at most 500). Ask
+  again with `next_since` while `more` is `true`; the last ones come again, so skip what's held
+  by ID and `updated_at`.
+- **`GET /api/continue?limit=12`:** `{"items": [...]}`: TubeArchivist videos 10 seconds or more
+  in and not finished, last played first (up to 50).
+- **On the stream:** every save that changes what's kept goes on `GET /api/stream` as
+  `event: progress` with the answer's JSON, and no `id`: saves aren't kept as events (apps
+  save every few seconds). An app that sees one from another device or player than its own,
+  for what it's playing, can say so ("another device saved newer"). An app that was away
+  reads `GET /api/progress` for what it needs.
+
+**What the coordinator writes, and where.** Set on its Settings page, and given in the ping as
+`progress_writes`:
+
+- **`log` (the default):** nothing is written; each write it would make is listed on its
+  Settings page, to compare with what the apps write now.
+- **`on`:**
+  - **A TubeArchivist video:** the place to TubeArchivist (`POST /api/video/<id>/progress/`),
+    held just short of TubeArchivist's own watched rule (half of a video under a minute, 90%
+    up to 15 minutes, else 3 minutes before the end) so TubeArchivist doesn't mark it early;
+    the watched mark, on and off, by the rule above (`POST /api/watched/`); and the place and
+    played mark to its copies in Jellyfin (`POST /UserItems/{id}/UserData`, which Jellyfin saves
+    as given, without its own 90% rule).
+  - **A JRWI episode:** from the archiver's saves (`GET /api/progress?since=`, archiver feature
+    `progress_since`, read every 15 seconds): the archived video's place to its Jellyfin item,
+    and the YouTube post's place to TubeArchivist and TubeArchivist's copy in Jellyfin (a
+    handed-over video's place goes there too). The archive's `finished` goes with them.
+    Saves the coordinator made itself (device `media-coordinator`) are skipped.
+  - **Plays in Jellyfin's own clients:** Jellyfin tells the coordinator when a play stops (not
+    while it plays). A TubeArchivist copy's place is kept and written to TubeArchivist, and
+    Jellyfin's played mark counts as watched there. An archived JRWI video's place is saved to
+    the archiver (`device` `media-coordinator`, `updated_at` from Jellyfin, `finished` left out
+    so the archive decides); Jellyfin's played mark isn't passed on, as it comes at Jellyfin's
+    90%, and marking it unplayed in Jellyfin sends `finished: false`. Jellyfin's own items are
+    kept only. The first word about an item after the coordinator starts is only noted, as a
+    play starting repeats the old place with a new time.
+- **`off`:** saves are kept and answered; nothing is written or listed.
+- **Small moves:** a place less than 10 seconds from the last one written, with the same mark,
+  isn't written again within a minute.
+- **No loops:** writes to Jellyfin are remembered for two minutes and skipped when Jellyfin tells
+  of them; saves to the archiver carry `device` `media-coordinator`.
+
 ## Notifications
 
 Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
 Settings page), so the phone hears of them while no app runs. Apps that show their own
 notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
 
-## Not in v0.3
+## Not in v0.4
 
-Planned, each behind a feature name of its own when it comes: progress and watched (phase 3), lists (phase 4), the account's settings
-and places (phase 5), downloads across devices (phase 6).
+Planned, each behind a feature name of its own when it comes: lists (phase 4), the account's
+settings and places (phase 5), downloads across devices (phase 6).

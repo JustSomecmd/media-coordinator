@@ -15,12 +15,13 @@ from urllib.parse import parse_qs
 
 from . import VERSION
 from .events import iso
+from .progress import parse_time
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.3"
+CONTRACT = "0.4"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -104,6 +105,12 @@ class ApiMixin:
                 self.api_links(None)
         elif path == "/api/push":
             self.api_push("GET")
+        elif path == "/api/progress":
+            if self.api_device("app") is not None:
+                self.api_progress_get()
+        elif path == "/api/continue":
+            if self.api_device("app") is not None:
+                self.api_continue()
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -177,6 +184,85 @@ class ApiMixin:
             "jellyfin": iso(counts["jellyfin"]["read"]) if counts["jellyfin"]["read"] else None,
             "jrwi": iso(counts["jrwi"]["read"]) if counts["jrwi"]["read"] else None}})
 
+    # progress (phase 3)
+
+    def progress_hub(self):
+        hub = self.page.services.progress
+        if hub is None:
+            self.api_error(404, "not_found", "No such endpoint")
+        return hub
+
+    def api_progress_put(self, device) -> None:
+        hub = self.progress_hub()
+        if hub is None:
+            return
+        body = self.read_json()
+        if not isinstance(body, dict):
+            self.api_error(400, "bad_request", 'Send JSON: {"youtube_id" or "jellyfin_id", "position", ...}')
+            return
+        keys = [k for k in ("youtube_id", "jellyfin_id") if body.get(k)]
+        if len(keys) != 1 or not isinstance(body[keys[0]], str) or len(body[keys[0]]) > 64:
+            self.api_error(400, "bad_request", "Give one of youtube_id or jellyfin_id")
+            return
+        key_name = keys[0]
+        try:
+            record = hub.app_save("youtube" if key_name == "youtube_id" else "jellyfin", body[key_name], body, device)
+        except ValueError as err:
+            self.api_error(400, "bad_request", str(err))
+            return
+        self.api_json(200, record)
+
+    def api_progress_get(self) -> None:
+        hub = self.progress_hub()
+        if hub is None:
+            return
+        _, _, raw = self.path.partition("?")
+        try:
+            fields = parse_qs(raw, max_num_fields=MAX_ASKED + 10)
+        except ValueError:
+            self.api_error(400, "bad_request", f"Ask about at most {MAX_ASKED} at once")
+            return
+        try:
+            limit = min(max(int((fields.get("limit") or ["200"])[0]), 1), 500)
+        except ValueError:
+            self.api_error(400, "bad_request", "limit should be a number")
+            return
+        if fields.get("since"):
+            since = parse_time(fields["since"][0])
+            if since is None:
+                self.api_error(400, "bad_request", "since should be a time with a UTC offset (+ written %2B)")
+                return
+            items, more = hub.store.since(since, limit)
+            next_since = items[-1]["updated_at"] if items else iso(since)
+            self.api_json(200, {"items": items, "more": more, "next_since": next_since})
+            return
+        asked = [(kind, v) for name, kind in (("youtube_id", "youtube"), ("jellyfin_id", "jellyfin"))
+                 for value in fields.get(name, []) for v in value.split(",") if v]
+        if not asked:
+            self.api_error(400, "bad_request", "Ask with youtube_id, jellyfin_id or since")
+            return
+        if len(asked) > MAX_ASKED:
+            self.api_error(400, "bad_request", f"Ask about at most {MAX_ASKED} at once")
+            return
+        found = []
+        for kind, key in asked:
+            record = hub.store.get(kind, key)
+            found.append(record or {("youtube_id" if kind == "youtube" else "jellyfin_id"): key, "position": None,
+                                    "duration": None, "finished": False, "updated_at": None, "device": None,
+                                    "player": None, "source": None})
+        self.api_json(200, {"progress": found})
+
+    def api_continue(self) -> None:
+        hub = self.progress_hub()
+        if hub is None:
+            return
+        try:
+            limit = min(max(int(self.query().get("limit") or 12), 1), 50)
+        except ValueError:
+            self.api_error(400, "bad_request", "limit should be a number")
+            return
+        self.api_json(200, {"items": hub.store.continue_watching(limit)})
+
     # UnifiedPush
 
     def api_push(self, method: str) -> None:
@@ -239,6 +325,8 @@ class ApiMixin:
     def api_ping(self) -> None:
         features = FEATURES + self.page.services.features(self.watcher.ta.has_token())
         answer = {"name": "media-coordinator", "version": VERSION, "contract": CONTRACT, "features": features}
+        if self.page.services.progress is not None:
+            answer["progress_writes"] = self.page.services.progress.mode()
         if self.bearer() is not None:
             device = self.devices.verify(self.bearer(), self.client_address[0])
             if device is None:
@@ -283,6 +371,7 @@ class ApiMixin:
             self.wfile.write(f"event: ready\ndata: {json.dumps(ready)}\n\n".encode())
             if cursor is None:
                 cursor = ready["last_id"]
+            flash_cursor = self.events.flash_cursor()
             started = time.monotonic()
             while not self.watcher.stopping.is_set():
                 counter = self.events.counter()
@@ -291,6 +380,9 @@ class ApiMixin:
                     payload = json.dumps(event, separators=(",", ":"))
                     self.wfile.write(f"id: {event['id']}\nevent: {event['type']}\ndata: {payload}\n\n".encode())
                     cursor = event["id"]
+                for seq, kind, data in self.events.flashes_after(flash_cursor):
+                    self.wfile.write(f"event: {kind}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode())
+                    flash_cursor = seq
                 if len(batch) == STREAM_BATCH:
                     continue
                 if time.monotonic() - started > STREAM_LIFETIME:

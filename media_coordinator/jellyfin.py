@@ -145,6 +145,13 @@ class Jellyfin:
             "includeItemTypes": ITEM_TYPES, "limit": str(limit), "fields": ITEM_FIELDS, "enableImages": "false"})
         return (answer or {}).get("Items") or []
 
+    def set_user_data(self, item_id: str, position: float, played: bool, last_played: str) -> dict:
+        """POST /UserItems/{id}/UserData: the place and played mark as given, saved as they are
+        (UserDataSaveReason.UpdateUserData), so Jellyfin's own 90% rule doesn't act on them."""
+        return self._request("POST", f"/UserItems/{item_id}/UserData", {"userId": self.user_id or ""}, {
+            "PlaybackPositionTicks": 0 if played else int(round(position * 10_000_000)),
+            "Played": bool(played), "LastPlayedDate": last_played}) or {}
+
     def library_page(self, start: int, limit: int = 500) -> tuple[list[dict], int]:
         """One page of every movie, episode, video and series, with what the link table needs."""
         answer = self._request("GET", "/Items", {
@@ -198,6 +205,7 @@ class JellyfinFollower(threading.Thread):
         self.state: dict = {"connected": False, "since": None, "error": None, "server": None}
         self.on_library = None   # the link table's: (items added or changed, IDs removed)
         self.on_connect = None   # the link table's: called after each (re)connection
+        self.on_user_data = None  # progress's: Jellyfin's UserDataChanged entries
 
     def client(self) -> Jellyfin | None:
         config = self.connections.jellyfin()
@@ -258,6 +266,11 @@ class JellyfinFollower(threading.Thread):
                 self.announce([item for item in items if item.get("Id") in added])
             if self.on_library and (items or removed):
                 self.on_library(items, removed)
+        elif kind == "UserDataChanged" and self.on_user_data:
+            data = message.get("Data") or {}
+            changed = [entry for entry in data.get("UserDataList") or [] if isinstance(entry, dict) and entry.get("ItemId")]
+            if changed:
+                self.on_user_data(changed)
         return False
 
     # the connection
