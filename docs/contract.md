@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.1)
+# media-coordinator API contract (v0.2)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -9,8 +9,15 @@ v0.1 is phase 0: who is talking (device tokens), what the coordinator has (the p
 look, the live stream and its events, and the feed reader's two calls. Later phases add endpoints
 behind new names in the ping's `features`; nothing in v0.1 changes meaning later.
 
+v0.2 is phase 1: more event types (TubeArchivist's bot-detection stops, subscriptions, new items
+in Jellyfin), each behind a feature name. No new endpoints: they come through the same events
+call and stream.
+
 ## Changes
 
+- **v0.2 (coordinator 0.6.0):** event types `ta_blocked`, `channel_subscribed`,
+  `channel_unsubscribed` and `jellyfin_item_added`, and features `ta_blocked`,
+  `subscription_events` and `jellyfin_events`. Nothing in v0.1 changed.
 - **v0.1 (coordinator 0.5.0):** the first version.
 
 ## General rules
@@ -56,8 +63,9 @@ behind new names in the ping's `features`; nothing in v0.1 changes meaning later
 ### Ping
 
 ```json
-{"name": "media-coordinator", "version": "0.5.0", "contract": "0.1",
- "features": ["devices", "events", "stream", "video_events"],
+{"name": "media-coordinator", "version": "0.6.0", "contract": "0.2",
+ "features": ["devices", "events", "stream", "video_events", "ta_blocked",
+              "subscription_events", "jellyfin_events"],
  "device": {"name": "Pixel", "kind": "app", "created": "2026-12-02T01:30:00+00:00"}}
 ```
 
@@ -71,7 +79,17 @@ behind new names in the ping's `features`; nothing in v0.1 changes meaning later
   - `devices`: device tokens and the `device` field of the ping;
   - `events`: `GET /api/events`;
   - `stream`: `GET /api/stream`;
-  - `video_events`: the `video_*` events below.
+  - `video_events`: the `video_*` events below;
+  - `ta_blocked` (v0.2): the `ta_blocked` event below. Listed while the coordinator has a
+    TubeArchivist token. An app that checks TubeArchivist's tasks itself for bot detection stops
+    doing so when this is listed, so a stop isn't told twice;
+  - `subscription_events` (v0.2): `channel_subscribed` and `channel_unsubscribed`. Listed while
+    the coordinator has a TubeArchivist token;
+  - `jellyfin_events` (v0.2): `jellyfin_item_added`. Listed while the coordinator is signed in
+    to Jellyfin.
+
+  Features that depend on a connection come and go with it, so an app reads them from each ping
+  rather than once.
 - **`contract`:** the version of this document the coordinator follows.
 
 ### Events
@@ -97,6 +115,24 @@ behind new names in the ping's `features`; nothing in v0.1 changes meaning later
   - `video_failed`: TubeArchivist didn't take it and the coordinator has given up, with
     `data.message` saying why.
   
+- **Types in v0.2:**
+  - `ta_blocked` (feature `ta_blocked`): YouTube's bot detection stopped a TubeArchivist task.
+    `data`: `{"task_id", "name", "label", "date_done", "message"}`. `name` is TubeArchivist's
+    task name (`download_pending`, `update_subscribed`, …); `label` says it in words ("The
+    download queue"); `message` is the start of TubeArchivist's error, up to 300 characters.
+    Found by reading `GET /api/task/by-name/` once a minute: a task whose result or traceback
+    mentions "bot detection" or "not a bot". Each task once; those that ended before the
+    coordinator first looked aren't told.
+  - `channel_subscribed`, `channel_unsubscribed` (feature `subscription_events`): a channel was
+    subscribed or unsubscribed in TubeArchivist, seen at the coordinator's channel read (every
+    `SYNC_MINUTES`, 15 by default). `data`: `{"channel_id", "channel"}`. Not sent for the
+    coordinator's first read, which finds every channel.
+  - `jellyfin_item_added` (feature `jellyfin_events`): a movie, episode, video or music video
+    was added to Jellyfin. `data`: `{"jellyfin_id", "name", "type", "created", "path",
+    "provider_ids"}`, plus `series`, `season` and `episode` for an episode and `year` when
+    Jellyfin has one. Folders (series, seasons) aren't told. Items added while the coordinator
+    was away from Jellyfin are told when it's back, from Jellyfin's newest 100.
+
   An app ignores types it doesn't know: later versions add more without a new feature name for
   each, as long as the ones above keep their meaning.
 
@@ -193,9 +229,14 @@ to `wait` seconds (at most 30) for one.
   coordinator keeps the feed's schedule, health and ETag, and decides what's new; the reader keeps
   nothing.
 
-## Not in v0.1
+## Notifications
 
-Planned, each behind a feature name of its own when it comes: TubeArchivist's bot-detection stops
-and subscriptions, Jellyfin's new items and notifications through ntfy (phase 1), links between
+Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
+Settings page), so the phone hears of them while no app runs. Apps that show their own
+notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
+
+## Not in v0.2
+
+Planned, each behind a feature name of its own when it comes: links between
 the servers (phase 2), progress and watched (phase 3), lists (phase 4), the account's settings
 and places (phase 5), downloads across devices (phase 6).

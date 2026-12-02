@@ -29,7 +29,7 @@ import logging
 import random
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from . import youtube
 from .config import Config
@@ -55,6 +55,12 @@ QUEUE_FAST_FOR = 2 * 3600
 QUEUE_CHECK_SLOW = 15 * 60
 QUEUE_WATCH_FOR = 3 * 86400
 TA_DOWN_WAIT = 120
+TASK_CHECK_EVERY = 60        # seconds between reads of TubeArchivist's task results (bot-detection stops)
+TASK_IDS_KEPT = 200
+# TubeArchivist's task names, as Winchivist words them (its Background.kt)
+TASK_LABELS = {"download_pending": "The download queue", "update_subscribed": "The subscription rescan",
+               "extract_download": "Adding to the download queue", "check_reindex": "The reindex",
+               "subscribe_to": "Adding a subscription"}
 FEED_LEASE = 120             # a feed handed to the reader is booked this long
 READER_QUIET = 120           # seconds without a word from the feed reader before the page says so
 
@@ -116,6 +122,19 @@ def parse_time(text: str | None) -> float | None:
         return None
 
 
+def parse_utc(text: str | None) -> float | None:
+    """Like parse_time, but a time without an offset is UTC (Celery writes date_done either way)."""
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp()
+
+
 class Watcher:
     def __init__(self, cfg: Config, db: DB, ta: TubeArchivist | None = None, clock=time.time,
                  events: Events | None = None):
@@ -140,6 +159,7 @@ class Watcher:
         self.reader_has_api = False
         self.feeds_changed = threading.Condition()
         self.claim_lock = threading.Lock()
+        self.next_task_check = 0.0
         # For the bar at the top of the page: what's being done now, and how the last feed read went.
         # `version` goes up whenever either changes; `revision` when something the page lists changes.
         self.activity: dict = {"what": "start"}
@@ -248,6 +268,9 @@ class Watcher:
             self.set_activity("sync")
             self.sync_channels()
             return True
+        if now >= self.next_task_check:
+            self.next_task_check = now + TASK_CHECK_EVERY
+            self.check_tasks()
         if self.check_due_videos():
             return True
         self.set_activity("idle")
@@ -257,7 +280,7 @@ class Watcher:
         if not self.ta.has_token():
             return 30.0
         now = self.now()
-        times = [self.next_sync]
+        times = [self.next_sync, self.next_task_check]
         row = self.db.one("SELECT MIN(next_check) AS t FROM videos WHERE next_check IS NOT NULL")
         if row and row["t"] is not None:
             times.append(max(row["t"], self.ta_down_until))
@@ -271,6 +294,43 @@ class Watcher:
         for row in rows:
             self.db.execute("UPDATE feeds SET next_poll=? WHERE channel_id=? AND kind=?",
                             (now + random.uniform(0, span), row["channel_id"], row["kind"]))
+
+    # -- TubeArchivist's task results: bot-detection stops ----------------------------------
+
+    def check_tasks(self) -> None:
+        """As Winchivist does (its Background.kt): a failed task whose result or traceback mentions
+        YouTube's bot detection is a stop. Each task once; those from before the first check ignored."""
+        try:
+            results = self.ta.task_results()
+        except TAError as err:
+            log.debug("Couldn't read TubeArchivist's task results: %s", err)
+            return
+        since = self.db.get_meta("tasks_since")
+        if since is None:
+            since = str(self.now())
+            self.db.set_meta("tasks_since", since)
+        seen = json.loads(self.db.get_meta("tasks_seen", "[]") or "[]")
+        stops = []
+        for item in results:
+            task_id = str(item.get("task_id") or "")
+            if not task_id or task_id in seen:
+                continue
+            text = f"{item.get('result') or ''} {item.get('traceback') or ''}".lower()
+            if "bot detection" not in text and "not a bot" not in text:
+                continue
+            seen.append(task_id)
+            done = parse_utc(str(item.get("date_done") or ""))
+            if done is not None and done < float(since):
+                continue
+            stops.append((done or self.now(), item))
+        self.db.set_meta("tasks_seen", json.dumps(seen[-TASK_IDS_KEPT:]))
+        for done, item in sorted(stops, key=lambda pair: pair[0]):
+            name = str(item.get("name") or "")
+            label = TASK_LABELS.get(name, "A background task")
+            message = " ".join(str(item.get("result") or "").split())[:300]
+            self.say("warning", f"YouTube's bot detection stopped a TubeArchivist task: {label} ({name})")
+            self.events.add("ta_blocked", {"task_id": str(item.get("task_id")), "name": name, "label": label,
+                                           "date_done": iso(done), "message": message})
 
     # -- requests from the web app ---------------------------------------------------------
 
@@ -330,6 +390,8 @@ class Watcher:
         self.ta_autostart = bool((app_config.get("subscriptions") or {}).get("auto_start"))
 
         added, removed, changed_feeds = [], [], 0
+        added_ids, removed_ids = [], []
+        first_sync = self.db.one("SELECT COUNT(*) AS n FROM channels WHERE subscribed=1")["n"] == 0
         listed = set()
         conn = self.db.connect()
         conn.execute("BEGIN")
@@ -351,9 +413,11 @@ class Watcher:
                         "VALUES(?, ?, 1, ?, ?, ?, ?, ?)",
                         (channel_id, name, int(active), json.dumps(wanted), json.dumps(tabs), now, now))
                     added.append(name)
+                    added_ids.append((channel_id, name))
                 else:
                     if not known["subscribed"]:
                         added.append(name)
+                        added_ids.append((channel_id, name))
                     self.db.execute(
                         "UPDATE channels SET name=?, subscribed=1, active=?, wanted=?, tabs=?, updated=? "
                         "WHERE channel_id=?",
@@ -372,6 +436,7 @@ class Watcher:
                                     (now, row["channel_id"]))
                     self.db.execute("DELETE FROM feeds WHERE channel_id=?", (row["channel_id"],))
                     removed.append(row["name"] or row["channel_id"])
+                    removed_ids.append((row["channel_id"], row["name"] or row["channel_id"]))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -380,6 +445,11 @@ class Watcher:
         self.last_sync = now
         self.last_sync_error = None
         self.next_sync = now + self.cfg.sync_seconds
+        if not first_sync:  # the first read lists every channel there is: nothing to tell the apps
+            for channel_id, name in added_ids:
+                self.events.add("channel_subscribed", {"channel_id": channel_id, "channel": name})
+            for channel_id, name in removed_ids:
+                self.events.add("channel_unsubscribed", {"channel_id": channel_id, "channel": name})
         if added:
             self.say("info", "Now watching " + _names(added))
         if removed:

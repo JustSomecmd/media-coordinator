@@ -18,7 +18,7 @@ from .events import iso
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.1"
+CONTRACT = "0.2"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 STREAM_KEEPALIVE = 15.0
@@ -111,7 +111,8 @@ class ApiMixin:
     # ping, events, stream
 
     def api_ping(self) -> None:
-        answer = {"name": "media-coordinator", "version": VERSION, "contract": CONTRACT, "features": FEATURES}
+        features = FEATURES + self.page.services.features(self.watcher.ta.has_token())
+        answer = {"name": "media-coordinator", "version": VERSION, "contract": CONTRACT, "features": features}
         if self.bearer() is not None:
             device = self.devices.verify(self.bearer(), self.client_address[0])
             if device is None:

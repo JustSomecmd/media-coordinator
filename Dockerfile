@@ -3,7 +3,7 @@ FROM python:3.13-slim
 LABEL org.opencontainers.image.source="https://github.com/JustSomecmd/media-coordinator" \
       org.opencontainers.image.description="Coordinates TubeArchivist, Jellyfin and the JRWI archiver for the apps; its feed reader (ROLE=feeds) queues new YouTube uploads within minutes"
 
-# Debian's security fixes, and time zones for TZ. Nothing else: the service is Python's standard library only.
+# Debian's security fixes, and time zones for TZ.
 RUN apt-get update \
     && apt-get -y upgrade \
     && apt-get install -y --no-install-recommends tzdata \
@@ -16,6 +16,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WEB_PORT=8095
 
 WORKDIR /app
+# One package beyond Python's standard library: websockets, for Jellyfin's live connection.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 COPY media_coordinator ./media_coordinator
 
 VOLUME /data

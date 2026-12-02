@@ -15,7 +15,11 @@ from . import VERSION, config, web
 from .auth import Auth
 from .backup import Backups
 from .db import DB
+from .archiver import ArchiverLink
+from .connections import Connections
 from .devices import Devices
+from .jellyfin import JellyfinFollower
+from .notify import Ntfy
 from .events import Events
 from .reader import CoordinatorClient, FeedReader, healthy
 from .ta import TubeArchivist
@@ -90,7 +94,12 @@ def run_coordinator(cfg: config.Config) -> int:
     events.prune()
     watcher = Watcher(cfg, db, ta=TubeArchivist(cfg.ta_url, auth.token), events=events)
     devices = Devices(db)
-    server = web.make_server(cfg, db, watcher, auth, devices)
+    connections = Connections(db)
+    follower = JellyfinFollower(connections, events, watcher.stopping, say=watcher.say)
+    archiver = ArchiverLink(connections, events, watcher.stopping, say=watcher.say)
+    ntfy = Ntfy(connections, events, watcher.stopping, ta_public_url=cfg.ta_public_url, say=watcher.say)
+    services = web.Services(connections, follower, archiver, ntfy)
+    server = web.make_server(cfg, db, watcher, auth, devices, services)
     backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
                       watcher.stopping)
 
@@ -105,6 +114,8 @@ def run_coordinator(cfg: config.Config) -> int:
     worker = threading.Thread(target=watcher.run, name="watcher", daemon=True)
     worker.start()
     backups.start()
+    for thread in (follower, archiver, ntfy):
+        thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)
     try:

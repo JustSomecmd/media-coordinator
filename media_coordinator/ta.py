@@ -186,6 +186,16 @@ class TubeArchivist:
         status, body = self._request("POST", f"/api/download/{quote(video_id)}/", body={"status": "priority"})
         self._expect(status, body, "moving a video to the front of the queue")
 
+    def task_results(self) -> list[dict]:
+        """Every task result TubeArchivist keeps (a day's worth, in Redis). Admin-only.
+
+        TubeArchivist answers an error rather than an empty list when none are kept
+        (TaskManager.get_all_results returns False), so any error here means "nothing to report"."""
+        status, body = self._request("GET", "/api/task/by-name/")
+        if status != 200 or not isinstance(body, list):
+            return []
+        return [item for item in body if isinstance(item, dict)]
+
     def task(self, task_id: str) -> dict | None:
         status, body = self._request("GET", f"/api/task/by-id/{quote(task_id)}/")
         if status == 404:
