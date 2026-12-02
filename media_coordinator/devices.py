@@ -95,6 +95,8 @@ class Devices:
     def revoke(self, device_id: int) -> bool:
         cursor = self.db.execute("UPDATE devices SET revoked=? WHERE id=? AND revoked IS NULL",
                                  (self.clock(), device_id))
+        if cursor.rowcount and self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='push'"):
+            self.db.execute("DELETE FROM push WHERE device_id=?", (device_id,))
         return cursor.rowcount > 0
 
     def rename(self, device_id: int, name: str) -> bool:

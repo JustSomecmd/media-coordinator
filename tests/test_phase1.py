@@ -195,7 +195,7 @@ class ArchiverTest(Base):
         self.link.send_seen(client)
         self.assertEqual(self.archiver.posts("/api/tubearchivist/seen"), [])
         self.assertEqual(len([s for s in self.said if "tubearchivist/seen" in s[1]]), 1)
-        self.archiver.features.append("tubearchivist_seen")
+        self.archiver.features.append("ta_seen")
         self.link.poke()
         self.link.refresh(client)
         self.events.add("video_downloaded", {"youtube_id": "abcdefghijk"})
@@ -203,11 +203,12 @@ class ArchiverTest(Base):
         self.events.add("video_downloaded", {"youtube_id": "not an id"})
         self.link.send_seen(client)
         posts = self.archiver.posts("/api/tubearchivist/seen")
-        self.assertEqual(posts[0][3], {"youtube_ids": ["abcdefghijk", "bbcdefghijk"]})
+        self.assertEqual(posts[0][3], {"videos": [{"youtube_id": "abcdefghijk", "change": "new"},
+                                                   {"youtube_id": "bbcdefghijk", "change": "new"}]})
         self.assertEqual(posts[0][4]["authorization"], "Token arch-token")
 
     def test_files_changed_are_rescanned_in_jellyfin(self):
-        self.archiver.events = [{"id": 1, "type": "files_changed", "files": [{"path": "Old/a.mkv"}]}]
+        self.archiver.events = [{"id": 1, "type": "files_changed", "data": {"all": False, "paths": [{"path": "Old/a.mkv"}]}}]
         client = self.link.client()
         self.link.refresh(client)
         self.link.follow_events(client)          # the first time: history isn't news
@@ -217,18 +218,20 @@ class ArchiverTest(Base):
         self.connections.set_media_path("/media/jrwi")
         self.archiver.events += [
             {"id": 2, "type": "post_added", "post_id": 5},
-            {"id": 3, "type": "files_changed", "files": [
+            {"id": 3, "type": "files_changed", "post_id": None, "data": {"all": False, "count": 4, "paths": [
                 {"path": "Show/S01/e1.mkv", "change": "created"}, "Show/S01/e1.nfo",
-                {"path": "../x", "change": "deleted"}, {"path": "Show/S01/old.mkv", "change": "removed"}]}]
+                {"path": "../x", "change": "deleted"}, {"path": "Show/S01/old.mkv", "change": "deleted"}]}},
+            {"id": 4, "type": "files_changed", "post_id": None, "data": {"all": True, "count": 900, "paths": []}}]
         self.link.follow_events(client)
         posts = self.jf.posts("/Library/Media/Updated")
         self.assertEqual(posts[0][3], {"Updates": [
             {"Path": "/media/jrwi/Show/S01/e1.mkv", "UpdateType": "Created"},
             {"Path": "/media/jrwi/Show/S01/e1.nfo", "UpdateType": "Modified"},
             {"Path": "/media/jrwi/Show/S01/old.mkv", "UpdateType": "Deleted"}]})
-        self.assertEqual(self.db.get_meta("archiver_event_id"), "3")
+        self.assertEqual(posts[1][3], {"Updates": [{"Path": "/media/jrwi", "UpdateType": "Modified"}]})
+        self.assertEqual(self.db.get_meta("archiver_event_id"), "4")
         self.link.follow_events(client)
-        self.assertEqual(len(self.jf.posts("/Library/Media/Updated")), 1)
+        self.assertEqual(len(self.jf.posts("/Library/Media/Updated")), 2)
 
     def test_a_wrong_token_shows(self):
         self.connections.set_archiver(self.archiver.url, "wrong")

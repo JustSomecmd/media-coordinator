@@ -4,16 +4,15 @@ The coordinator uses a token of its own in the archiver (made on the archiver's 
 contract v0.33, feature `coordinator_token`). What it does, each only when the archiver's ping
 lists the feature:
 
-- `tubearchivist_seen`: every video the coordinator sees downloaded in TubeArchivist goes to
-  `POST /api/tubearchivist/seen` as `{"youtube_ids": [...]}`, so the archiver can hand an episode
-  over at once rather than at its next check. Any YouTube ID; the archiver ignores the rest.
-- `event_ids` (v0.33): the archiver's events are read with `GET /api/events?after=<id>`, and a
-  `files_changed` event has the paths it names rescanned in Jellyfin (`POST /Library/Media/Updated`),
-  joined to where Jellyfin sees the archiver's Jellyfin folder (set on the Settings page).
-
-`tubearchivist_seen` and `files_changed` are the archiver's phase 1 parts; until it has them, the
-coordinator only notes they're missing. The shapes it expects are written up in
-`claude/media-coordinator.md` for the archiver chat.
+- `ta_seen` (v0.34): every video the coordinator sees downloaded in TubeArchivist goes to
+  `POST /api/tubearchivist/seen` as `{"videos": [{"youtube_id": ..., "change": "new"}]}`, so the
+  archiver can hand an episode over at once rather than at its next check. Any YouTube ID; the
+  archiver ignores the rest. Up to 200 at a time; it answers 202.
+- `event_ids` (v0.33): the archiver's events are read with `GET /api/events?after=<id>`.
+  - `files_changed` (v0.34): `data.paths` (`[{"path", "change"}]`, relative to the archiver's
+    Jellyfin folder) are rescanned in Jellyfin (`POST /Library/Media/Updated`), joined to where
+    Jellyfin sees that folder (set on the Settings page). `data.all` means the whole folder.
+  - `new_item` and `video_handed_over` go to the link table (phase 2), when one is given.
 """
 
 from __future__ import annotations
@@ -37,13 +36,15 @@ log = logging.getLogger("media_coordinator")
 
 POLL_EVENTS = 20          # seconds between reads of the archiver's events
 PING_EVERY = 900          # seconds between reads of its ping (features, version)
-SEEN_BATCH = 100
+SEEN_BATCH = 200
 CHANGE_TYPES = {"created": "Created", "added": "Created", "modified": "Modified", "changed": "Modified",
                 "moved": "Modified", "deleted": "Deleted", "removed": "Deleted"}
 
 
 class ArchiverError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class ArchiverUnauthorized(ArchiverError):
@@ -81,7 +82,7 @@ class Archiver:
             raise ArchiverUnauthorized("the archiver doesn't accept the coordinator's token")
         if status >= 400:
             message = parsed.get("error") if isinstance(parsed, dict) else None
-            raise ArchiverError(f"the archiver answered {status} to {path}" + (f": {message}" if message else ""))
+            raise ArchiverError(f"the archiver answered {status} to {path}" + (f": {message}" if message else ""), status)
         return parsed
 
     def ping(self) -> dict:
@@ -102,8 +103,38 @@ class Archiver:
             answer = answer.get("events") or answer.get("items") or []
         return [event for event in answer or [] if isinstance(event, dict)]
 
+    def posts_page(self, page: int, page_size: int = 200) -> tuple[list[dict], int]:
+        answer = self._request("GET", "/api/posts", {"page": str(page), "page_size": str(page_size),
+                                                      "order": "asc"})
+        if isinstance(answer, dict):
+            return [p for p in answer.get("items") or [] if isinstance(p, dict)], int(answer.get("total") or 0)
+        return [], 0
+
+    def posts_for_youtube(self, youtube_id: str) -> list[dict]:
+        answer = self._request("GET", "/api/posts", {"youtube_id": youtube_id, "page_size": "50"})
+        return [p for p in (answer or {}).get("items") or [] if isinstance(p, dict)] if isinstance(answer, dict) else []
+
+    def item(self, post_id: int) -> dict | None:
+        try:
+            answer = self._request("GET", f"/api/items/{int(post_id)}")
+        except ArchiverError as err:
+            if err.status == 404:
+                return None
+            raise
+        return answer if isinstance(answer, dict) else None
+
+    def post(self, post_id: int) -> dict | None:
+        try:
+            answer = self._request("GET", f"/api/posts/{int(post_id)}")
+        except ArchiverError as err:
+            if err.status == 404:
+                return None
+            raise
+        return answer if isinstance(answer, dict) else None
+
     def seen(self, youtube_ids: list[str]) -> None:
-        self._request("POST", "/api/tubearchivist/seen", body={"youtube_ids": youtube_ids})
+        self._request("POST", "/api/tubearchivist/seen",
+                      body={"videos": [{"youtube_id": video_id, "change": "new"} for video_id in youtube_ids]})
 
 
 class ArchiverLink(threading.Thread):
@@ -119,6 +150,7 @@ class ArchiverLink(threading.Thread):
         self.state: dict = {"ok": None, "version": None, "features": [], "error": None, "checked": None}
         self._ping_at: float | None = None
         self._warned: set[str] = set()
+        self.on_item = None  # the link table's, for new_item and video_handed_over
         events.listen(self.on_event)
 
     def on_event(self, event: dict) -> None:
@@ -156,8 +188,8 @@ class ArchiverLink(threading.Thread):
                 break
         if not ids:
             return
-        if "tubearchivist_seen" not in self.state["features"]:
-            self.warn_once("seen", "The archiver doesn't take tubearchivist/seen yet (its phase 1); "
+        if "ta_seen" not in self.state["features"]:
+            self.warn_once("seen", "This archiver doesn't take tubearchivist/seen (from its 0.16.0); "
                                    "it finds new TubeArchivist videos at its own checks, as before")
             return
         try:
@@ -193,6 +225,8 @@ class ArchiverLink(threading.Thread):
                     continue
                 if event.get("type") == "files_changed":
                     self.files_changed(event)
+                elif event.get("type") in ("new_item", "video_handed_over") and self.on_item:
+                    self.on_item(event)
                 cursor = max(cursor, int(event.get("id") or 0))
                 self.db.set_meta("archiver_event_id", str(cursor))
 
@@ -203,8 +237,11 @@ class ArchiverLink(threading.Thread):
             self.warn_once("files", "The archiver changed files in its Jellyfin folder; set Jellyfin and "
                                     "\"Jellyfin's path to the archiver's folder\" in Settings to have Jellyfin rescan them at once")
             return
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
         updates = []
-        for item in event.get("files") or event.get("paths") or []:
+        if data.get("all"):  # past 500 paths: the whole folder changed
+            updates.append((root.rstrip("/") or "/", "Modified"))
+        for item in data.get("paths") or event.get("paths") or []:
             path, change = (item, "modified") if isinstance(item, str) else (item.get("path"), item.get("change"))
             full = map_path(root, str(path or ""))
             if full:

@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.2)
+# media-coordinator API contract (v0.3)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -13,8 +13,14 @@ v0.2 is phase 1: more event types (TubeArchivist's bot-detection stops, subscrip
 in Jellyfin), each behind a feature name. No new endpoints: they come through the same events
 call and stream.
 
+v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
+(`/api/push`).
+
 ## Changes
 
+- **v0.3 (coordinator 0.7.0):** `GET` and `POST /api/links` (feature `links`); `PUT`, `GET`
+  and `DELETE /api/push` and `POST /api/push/test` (feature `unified_push`); error code
+  `push_failed`. Nothing in v0.2 changed.
 - **v0.2 (coordinator 0.6.0):** event types `ta_blocked`, `channel_subscribed`,
   `channel_unsubscribed` and `jellyfin_item_added`, and features `ta_blocked`,
   `subscription_events` and `jellyfin_events`. Nothing in v0.1 changed.
@@ -38,8 +44,9 @@ call and stream.
   are in seconds.
 - **Errors** come back as `{"error": "message", "code": "name"}` with a 4xx or 5xx status.
   `error` is words for people and can change; `code` is for apps to act on. An app that only
-  reads `error`, as it does for the archiver, works too. Codes in v0.1: `bad_token`,
-  `wrong_kind`, `not_found`, `bad_request`, `other_site`, `too_many_streams`, `server_error`.
+  reads `error`, as it does for the archiver, works too. Codes: `bad_token`,
+  `wrong_kind`, `not_found`, `bad_request`, `other_site`, `too_many_streams`, `server_error`, and
+  since v0.3 `push_failed`.
 - **Changes from other sites:** a `POST`, `PUT`, `PATCH` or `DELETE` whose `Origin` (or, without
   one, `Referer`) is another address than the coordinator's own, or `null`, gets `403` with code
   `other_site`, as the archiver does (its v0.21). Apps don't send these headers.
@@ -59,6 +66,12 @@ call and stream.
 | `GET /api/feeds/pair/<request>` | none | The feed reader collects its token once allowed. |
 | `GET /api/feeds/next?wait=<s>` | `feeds` | The next feed to read. |
 | `POST /api/feeds/read` | `feeds` | What a read found. |
+| `GET /api/links?youtube_id=&jellyfin_id=&jrwi_post=` | `app` | (v0.3) What these are on the other servers (Links, below). |
+| `POST /api/links` | `app` | (v0.3) The same, for many at once. |
+| `PUT /api/push` | `app` | (v0.3) Push this device's events to its UnifiedPush endpoint (Push, below). |
+| `GET /api/push` | `app` | (v0.3) This device's push registration. |
+| `DELETE /api/push` | `app` | (v0.3) Stop pushing to this device. |
+| `POST /api/push/test` | `app` | (v0.3) Push a test message now. |
 
 ### Ping
 
@@ -86,7 +99,9 @@ call and stream.
   - `subscription_events` (v0.2): `channel_subscribed` and `channel_unsubscribed`. Listed while
     the coordinator has a TubeArchivist token;
   - `jellyfin_events` (v0.2): `jellyfin_item_added`. Listed while the coordinator is signed in
-    to Jellyfin.
+    to Jellyfin;
+  - `links` (v0.3): `/api/links`;
+  - `unified_push` (v0.3): `/api/push`.
 
   Features that depend on a connection come and go with it, so an app reads them from each ping
   rather than once.
@@ -229,14 +244,106 @@ to `wait` seconds (at most 30) for one.
   coordinator keeps the feed's schedule, health and ETag, and decides what's new; the reader keeps
   nothing.
 
+### Links (v0.3)
+
+What a video or episode is on the other servers: TubeArchivist, Jellyfin and the JRWI archiver,
+from any one of its IDs there. One request in place of the apps' own lookups.
+
+```
+GET /api/links?youtube_id=JRWI136ytAA
+GET /api/links?youtube_id=JRWI136ytAA,TAonly0001a&jrwi_post=298&jellyfin_id=8f2c…
+POST /api/links  {"youtube_ids": ["…"], "jellyfin_ids": ["…"], "jrwi_posts": [298]}
+```
+
+```json
+{"links": [
+  {"for": {"youtube_id": "JRWI136ytAA"},
+   "youtube_id": "JRWI136ytAA",
+   "tubearchivist": {"youtube_id": "JRWI136ytAA", "channel_id": "UC…"},
+   "jellyfin": [{"id": "8f2c…", "type": "Episode", "name": "…", "series_id": "…",
+                 "source": "tubearchivist", "youtube_id": "JRWI136ytAA", "jrwi_post": null},
+                {"id": "a1b9…", "type": "Episode", "name": "…", "series_id": "…",
+                 "source": "jrwi", "youtube_id": null, "jrwi_post": 300}],
+   "jrwi": {"item_id": 300, "show": "riptide", "title": "Through the Fire | Riptide #136",
+            "posts": [{"post_id": 298, "version": "audio", "youtube_id": null, "archived": false, "handed_over": false},
+                      {"post_id": 300, "version": "video", "youtube_id": null, "archived": true, "handed_over": false},
+                      {"post_id": 301, "version": "youtube", "youtube_id": "JRWI136ytAA", "archived": false, "handed_over": false}]}}],
+ "indexed": {"jellyfin": "2026-12-02T08:40:00+00:00", "jrwi": "2026-12-02T08:40:05+00:00"}}
+```
+
+- **Asking:** `youtube_id`, `jellyfin_id` and `jrwi_post` (a post ID of any version), each
+  repeated or comma-separated, up to 100 in all; `POST` takes the same as lists. One link per
+  thing asked, in the order asked (youtube IDs, then Jellyfin IDs, then posts, as given), with
+  `for` saying which. Asking about the same episode two ways gives the same link twice.
+- **`youtube_id`:** the YouTube video it is or has: the one asked, a Jellyfin item's, or the
+  JRWI item's YouTube version. `null` when there's none.
+- **`tubearchivist`:** set when TubeArchivist has the video; `null` when it doesn't or isn't
+  known. `channel_id` when known.
+- **`jellyfin`:** every Jellyfin item for it: TubeArchivist's copy (`source` `tubearchivist`,
+  matched by the TubeArchivist plugin's provider ID, else TubeArchivist's file name) and the
+  archiver's video (`source` `jrwi`, matched by `ProviderIds.jrwi`, else `[jrwi-<post>]` in the
+  file name). An archived video handed over to TubeArchivist has only TubeArchivist's copy.
+- **`jrwi`:** the archiver's item with every post of it, or `null`. `archived` is whether the
+  post has an archived video file; `handed_over` whether its archived video was deleted for
+  TubeArchivist's copy (the post then carries the `youtube_id`).
+- **`series`:** only when a Jellyfin series was asked: `{"jellyfin_id", "name", "channel_id",
+  "jrwi_show"}`, its TubeArchivist channel or the archiver's show.
+- **Nothing known:** a link with `youtube_id`, `tubearchivist` and `jrwi` `null` and `jellyfin`
+  empty, not an error.
+- **`indexed`:** when the coordinator last read Jellyfin's library and the archiver's posts
+  whole, or `null` while it hasn't (not connected, or just started). An app that gets `null`
+  for one keeps its own lookup for that server.
+- **How fresh:** both are read whole every 6 hours; between, Jellyfin's live connection (items
+  added, changed, removed) and the archiver's `new_item` and `video_handed_over` events keep
+  them up to date, so a new download or episode is usually linked within a minute of Jellyfin or
+  the archiver having it. A YouTube ID neither table knows is asked of TubeArchivist and the
+  archiver at once (up to 20 per request; their answers are kept for a day and an hour).
+- **Offline:** apps keep the links of what they've downloaded, as they keep their own now.
+
+### Push (v0.3)
+
+UnifiedPush, for the phone while its app is closed. The app registers its endpoint; the
+coordinator then sends each new event of the types it chose there, encrypted for the app.
+
+```
+PUT /api/push
+{"endpoint": "https://ntfy.sh/upAbC123?up=1", "p256dh": "BCVxsr7N…", "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+ "types": ["video_downloaded", "video_failed", "ta_blocked", "jellyfin_item_added"]}
+→ {"push": {"endpoint": "…", "types": [...], "last_sent": null, "last_error": null}, "types": [every type that can be pushed]}
+```
+
+- **`endpoint`:** the address the UnifiedPush distributor (the ntfy app) gave the app. The
+  coordinator has to reach it, so the ntfy server must be one it can reach (ntfy.sh, or your
+  own).
+- **`p256dh` and `auth`:** the public key (uncompressed P-256, base64url) and the 16-byte auth
+  secret (base64url) the app's UnifiedPush connector made for the registration. UnifiedPush
+  (Android spec AND_3) requires messages encrypted as Web Push messages are (RFC 8291,
+  `aes128gcm`); the connector decrypts them.
+- **`types`:** which events to push, of `video_found`, `video_downloaded`, `video_failed`,
+  `ta_blocked`, `channel_subscribed`, `channel_unsubscribed` and `jellyfin_item_added`. Left out,
+  `video_downloaded`, `video_failed`, `ta_blocked` and `jellyfin_item_added`.
+- **One endpoint per device** (per token). A new `PUT` replaces it; `DELETE /api/push` takes it
+  away, and so does taking back the device's token.
+- **Each message** is one event, as `GET /api/events` gives it, as JSON, encrypted: one HTTP
+  `POST` to the endpoint, with no token (the endpoint is the secret), `TTL` a day, and `Urgency`
+  `high` for `ta_blocked`, else `normal`. A message holds at most 3,993 bytes of JSON; a longer
+  event has its text cut to 200 characters and `"cut": true`, and past that is only `id`,
+  `type`, `at` and `cut`. The app reads `GET /api/events?after=` for the rest when it opens.
+- **Gone:** a `404` or `410` from the endpoint drops the registration; the app registers again
+  when its distributor gives it a new endpoint. Other errors are tried three times and shown
+  in `last_error`.
+- **`POST /api/push/test`:** pushes `{"id": null, "type": "push_test", …}` now and answers
+  `{"sent": true}`, or `502` with code `push_failed` and the push server's answer.
+- **No VAPID** yet: ntfy doesn't ask for it. A push server that does would refuse the
+  registration in the connector.
+
 ## Notifications
 
 Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
 Settings page), so the phone hears of them while no app runs. Apps that show their own
 notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
 
-## Not in v0.2
+## Not in v0.3
 
-Planned, each behind a feature name of its own when it comes: links between
-the servers (phase 2), progress and watched (phase 3), lists (phase 4), the account's settings
+Planned, each behind a feature name of its own when it comes: progress and watched (phase 3), lists (phase 4), the account's settings
 and places (phase 5), downloads across devices (phase 6).

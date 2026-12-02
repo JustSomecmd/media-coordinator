@@ -387,6 +387,18 @@ class FakeArchiver(_JsonFake):
         self.token = token
         self.features = features if features is not None else ["event_ids", "coordinator_token"]
         self.events: list[dict] = []
+        self.archive: dict[int, dict] = {}       # post ID -> Post, as GET /api/posts/{id} gives it
+
+    def add_post(self, post_id: int, item_id: int, version: str, *, youtube_id: str | None = None,
+                 archived: bool = False, handed_over: dict | None = None, show: str = "riptide",
+                 title: str = "Episode") -> None:
+        video = None
+        if archived:
+            video = {"post_id": post_id, "jellyfin_path": f"/media/jrwi/Show/E [jrwi-{post_id}].mp4"}
+        elif youtube_id and not handed_over:
+            video = {"post_id": post_id, "youtube_id": youtube_id}
+        self.archive[post_id] = {"id": post_id, "item_id": item_id, "version": version, "video": video,
+                               "handed_over": handed_over, "show": show, "title": title}
 
     def route(self, method, path, query, body, headers):
         if path == "/api/ping":
@@ -395,13 +407,35 @@ class FakeArchiver(_JsonFake):
             return 401, {"error": "Sign in again", "code": "bad_token"}
         if path == "/api/status":
             return 200, {"ok": True}
+        parts = [p for p in path.split("/") if p]
+        if path == "/api/posts":
+            posts = sorted(self.archive.values(), key=lambda p: p["id"])
+            if query.get("youtube_id"):
+                wanted = query["youtube_id"]
+                posts = [p for p in posts if (p["video"] or {}).get("youtube_id") == wanted
+                         or (p["handed_over"] or {}).get("youtube_id") == wanted]
+            size = int(query.get("page_size") or 50)
+            page = int(query.get("page") or 1)
+            return 200, {"items": posts[(page - 1) * size:page * size], "page": page, "page_size": size,
+                         "total": len(posts)}
+        if parts[:2] == ["api", "posts"] and len(parts) == 3:
+            post = self.archive.get(int(parts[2]))
+            return (200, post) if post else (404, {"error": "not found"})
+        if parts[:2] == ["api", "items"] and len(parts) == 3:
+            post = self.archive.get(int(parts[2]))
+            if not post:
+                return 404, {"error": "not found"}
+            versions = [{"post_id": p["id"], "version": p["version"]} for p in self.archive.values()
+                        if p["item_id"] == post["item_id"]]
+            return 200, {"id": post["item_id"], "versions": versions}
         if path == "/api/events":
             after = int(query.get("after") or 0)
             return 200, {"events": [e for e in self.events if e["id"] > after][:1000]}
         if path == "/api/tubearchivist/seen" and method == "POST":
-            if "tubearchivist_seen" not in self.features:
+            if "ta_seen" not in self.features:
                 return 404, {"error": "not found"}
-            return 200, {"ok": True}
+            videos = (body or {}).get("videos") or []
+            return 202, {"queued": len(videos), "check_running": False}
         return 404, {"error": "not found"}
 
 
@@ -450,9 +484,10 @@ class FakeJellyfin(_JsonFake):
     def socket_port(self) -> int:
         return self.ws_server.socket.getsockname()[1]
 
-    def add_item(self, item_id: str, name: str, created: str, kind: str = "Episode", **extra) -> None:
+    def add_item(self, item_id: str, name: str, created: str = "2026-11-01T00:00:00Z", kind: str = "Episode",
+                 **extra) -> None:
         self.items[item_id] = {"Id": item_id, "Name": name, "Type": kind, "DateCreated": created,
-                               "IsFolder": False, "Path": f"/media/{name}.mkv", **extra}
+                               "IsFolder": kind == "Series", "Path": f"/media/{name}.mkv", **extra}
 
     def push(self, message: dict) -> None:
         with self.lock:
@@ -480,8 +515,14 @@ class FakeJellyfin(_JsonFake):
             if query.get("ids"):
                 wanted = query["ids"].split(",")
                 return 200, {"Items": [self.items[i] for i in wanted if i in self.items]}
-            items = sorted(self.items.values(), key=lambda i: i["DateCreated"], reverse=True)
-            return 200, {"Items": items[:int(query.get("limit") or 100)]}
+            types = (query.get("includeItemTypes") or "").split(",")
+            items = [i for i in self.items.values() if not types[0] or i["Type"] in types]
+            if query.get("sortBy") == "DateCreated":
+                items.sort(key=lambda i: i["DateCreated"], reverse=True)
+            else:
+                items.sort(key=lambda i: (i["Name"], i["Id"]))
+            start = int(query.get("startIndex") or 0)
+            return 200, {"Items": items[start:start + int(query.get("limit") or 100)], "TotalRecordCount": len(items)}
         if path == "/Library/Media/Updated" and method == "POST":
             return 204, None
         return 404, None

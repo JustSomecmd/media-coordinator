@@ -220,14 +220,19 @@ def flash_html(flash: tuple[str, str] | None) -> str:
 class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
-    def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None):
+    def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
+                 push=None):
         self.connections = connections
+        self.push = push
         self.jellyfin = jellyfin
         self.archiver = archiver
         self.ntfy = ntfy
+        self.links = links
 
     def features(self, ta_ready: bool) -> list[str]:
-        extra = []
+        extra = ["links"] if self.links is not None else []
+        if self.push is not None:
+            extra.append("unified_push")
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
         if self.jellyfin is not None and self.connections.jellyfin():
@@ -418,6 +423,37 @@ class Page:
             "</div></section>")
         return self.document("Settings · Media coordinator", body, self.subnav())
 
+    def links_panel(self) -> str:
+        linker = self.services.links
+        if linker is None:
+            return ""
+        counts = linker.index.counts()
+
+        def line(name, part, read, error, reading, connected, text):
+            if not connected:
+                return f"<li>{name}: not connected</li>"
+            if reading:
+                return f"<li>{name}: reading now…</li>"
+            when = f"read {esc(ago(read, self.watcher.now()))}" if read else "not read yet"
+            bad = f" <span class=\"bad\">{esc(error)}</span>" if error else ""
+            return f"<li>{name}: {text}, {when}.{bad}</li>"
+
+        jf, jr = counts["jellyfin"], counts["jrwi"]
+        jf_state, jr_state = linker.state["jellyfin"], linker.state["jrwi"]
+        items = (
+            line("Jellyfin", jf, jf["read"], jf_state["error"], jf_state["reading"],
+                 bool(self.services.connections.jellyfin()),
+                 f"{plural(jf['tubearchivist'], 'TubeArchivist video')} and {plural(jf['jrwi'], 'archived JRWI video')}")
+            + line("The archiver", jr, jr["read"], jr_state["error"], jr_state["reading"],
+                   bool(self.services.connections.archiver()),
+                   f"{plural(jr['posts'], 'post')}, {jr['youtube']:,} of them with a YouTube video"))
+        return ("<div class=\"panel\"><h2>Links</h2>"
+                "<p>What each video is on the other servers, for the apps (<code>/api/links</code>).</p>"
+                f"<ul class=\"plain\">{items}</ul>"
+                "<form method=\"post\" action=\"settings/links\"><button class=\"quiet\">Read both again"
+                "</button></form><p class=\"hint\">Read whole every 6 hours, and kept up to date between "
+                "from Jellyfin's live connection and the archiver's events.</p></div>")
+
     def connection_panels(self) -> str:
         services = self.services
         conns = services.connections
@@ -453,7 +489,7 @@ class Page:
         if ar:
             if astate.get("ok"):
                 features = astate.get("features") or []
-                missing = [f for f in ("tubearchivist_seen", "event_ids") if f not in features]
+                missing = [f for f in ("ta_seen", "event_ids", "files_changed") if f not in features]
                 status = (f"<span class=\"ok\">archiver {esc(astate.get('version') or '')} takes the token</span>"
                           + (f"; it doesn't have {esc(', '.join(missing))} yet" if missing else ""))
             elif astate.get("error"):
@@ -505,6 +541,7 @@ class Page:
             "<button>Save</button></form>"
             "<p class=\"hint\">Anyone who knows a topic on ntfy.sh can read it, so pick a long random name, "
             "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p></div>")
+        parts.append(self.links_panel())
         return "".join(parts)
 
     def subnav(self) -> str:
@@ -537,10 +574,12 @@ class Page:
                 "</div></li>" for row in waiting)
             parts.append(f"<div class=\"panel\"><h2>Waiting to be allowed</h2><ul class=\"plain\">{rows}</ul></div>")
         listed = self.devices.listed()
+        pushed = self.services.push.registrations.devices_with_push() if self.services.push else set()
         if listed:
             rows = "".join(
                 "<li class=\"device\"><div><b>" + esc(row["name"]) + "</b>"
                 f"<span class=\"chip\">{'Feed reader' if row['kind'] == 'feeds' else 'App'}</span>"
+                + ("<span class=\"chip\">Push</span>" if row["id"] in pushed else "") +
                 f"<span class=\"muted\">made {esc(ago(row['created'], now))}; "
                 + (f"last used {esc(ago(row['last_used'], now))} from {esc(row['last_address'] or '?')}"
                    if row["last_used"] else "not used yet") + "</span></div>"
@@ -1027,6 +1066,23 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         finally:
             self.streams.leave()
 
+    def do_PUT(self):
+        self.api_write("PUT")
+
+    def do_DELETE(self):
+        self.api_write("DELETE")
+
+    def api_write(self, method: str) -> None:
+        path = urlparse(self.path).path
+        if not path.startswith("/api/"):
+            self.send_text(405, "Not allowed")
+        elif not self.same_origin():
+            self.api_error(403, "other_site", "Refused: sent from another site")
+        elif path == "/api/push":
+            self.api_push(method)
+        else:
+            self.api_error(404, "not_found", "No such endpoint")
+
     def do_POST(self):
         path = urlparse(self.path).path
         if not self.same_origin():
@@ -1059,7 +1115,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if path == "/settings/password":
             self.post_password(form, session_id)
             return
-        if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy"):
+        if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
+                                                                                     "links"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
@@ -1204,6 +1261,12 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 flash = ("ok", "Saved." if url else "Notifications are off.")
             except NtfyError as err:
                 flash = ("bad", str(err).capitalize() + ".")
+        elif what == "links":
+            if services.links is None:
+                flash = ("bad", "The link table isn't running.")
+            else:
+                services.links.rebuild()
+                flash = ("ok", "Reading Jellyfin and the archiver again; it takes a minute or so.")
         elif what == "ntfy/test":
             config = conns.ntfy()
             if not config:

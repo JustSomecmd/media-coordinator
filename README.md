@@ -75,7 +75,7 @@ Both:
 
 ## The API
 
-The contract is [docs/contract.md](docs/contract.md) (v0.2): `GET /api/ping` with `features`; device tokens in `Authorization: Bearer`; errors as `{"error", "code"}`; events (`video_found`, `video_downloaded`, `video_failed`, `ta_blocked`, `channel_subscribed`, `channel_unsubscribed`, `jellyfin_item_added`) through `GET /api/events?after=<id>` and the live stream `GET /api/stream`, which resumes with `Last-Event-ID`; and the feed reader's pairing and its two calls.
+The contract is [docs/contract.md](docs/contract.md) (v0.3): `GET /api/ping` with `features`; device tokens in `Authorization: Bearer`; errors as `{"error", "code"}`; events (`video_found`, `video_downloaded`, `video_failed`, `ta_blocked`, `channel_subscribed`, `channel_unsubscribed`, `jellyfin_item_added`) through `GET /api/events?after=<id>` and the live stream `GET /api/stream`, which resumes with `Last-Event-ID`; and the feed reader's pairing and its two calls.
 
 ## The web app
 
@@ -84,6 +84,8 @@ The contract is [docs/contract.md](docs/contract.md) (v0.2): `GET /api/ping` wit
   - **Jellyfin:** its address and a user's name and password. The coordinator signs in as that user and keeps only the session's token; Jellyfin lists it under Devices as *media-coordinator*. It then holds Jellyfin's live connection and tells the apps of each new movie, episode or video (`jellyfin_item_added`). A user's session is needed because Jellyfin sends news of new items only to users' sessions, not to API keys. Any user works; one that sees every library is best.
   - **JRWI archiver:** its address and a token made for the coordinator on the archiver's Settings page, and where Jellyfin's container sees the archiver's Jellyfin folder. The coordinator tells the archiver of each video TubeArchivist downloads, and asks Jellyfin to rescan the files the archiver changes, once the archiver has those parts (its phase 1); until then the page says what it lacks.
   - **Notifications (ntfy):** a topic address, an optional access token, and which events to send. *Send a test* checks it.
+- **Links:** the coordinator keeps a table of what each video is on the other servers (TubeArchivist, Jellyfin, the archiver), read from Jellyfin's library and the archiver's posts every 6 hours and kept up to date between. Apps ask `GET /api/links`. Settings shows what's in it, with *Read both again*.
+- **Push:** apps can register a UnifiedPush endpoint (`PUT /api/push`), and get chosen events pushed, encrypted, while they're closed. The Devices page marks devices that are pushed to.
 - **Bot detection:** once a minute the coordinator reads TubeArchivist's task results, and when YouTube's bot detection stopped one, the log and the apps hear of it (`ta_blocked`).
 - **Devices:** feed readers waiting to be allowed, with their codes; every app and feed reader with a token, when it was last used and from where, and *Take back*; and *Make a token* for a new app. A new token is shown once.
 
@@ -111,7 +113,7 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 ## Development
 
 ```sh
-pip install -r requirements.txt   # websockets, the one package beyond the standard library
+pip install -r requirements.txt   # websockets and cryptography, the two packages beyond the standard library
 python -m unittest discover -s tests -t .
 ```
 

@@ -19,6 +19,8 @@ from .archiver import ArchiverLink
 from .connections import Connections
 from .devices import Devices
 from .jellyfin import JellyfinFollower
+from .links import LinkIndex, Linker
+from .push import Pusher, Registrations
 from .notify import Ntfy
 from .events import Events
 from .reader import CoordinatorClient, FeedReader, healthy
@@ -98,7 +100,13 @@ def run_coordinator(cfg: config.Config) -> int:
     follower = JellyfinFollower(connections, events, watcher.stopping, say=watcher.say)
     archiver = ArchiverLink(connections, events, watcher.stopping, say=watcher.say)
     ntfy = Ntfy(connections, events, watcher.stopping, ta_public_url=cfg.ta_public_url, say=watcher.say)
-    services = web.Services(connections, follower, archiver, ntfy)
+    links = Linker(LinkIndex(db), connections, watcher.stopping, ta=watcher.ta, say=watcher.say)
+    follower.on_library = links.jellyfin_changed
+    follower.on_connect = links.jellyfin_connected
+    archiver.on_item = links.jrwi_item
+    events.listen(links.on_event)
+    pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
+    services = web.Services(connections, follower, archiver, ntfy, links, pusher)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
                       watcher.stopping)
@@ -114,7 +122,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker = threading.Thread(target=watcher.run, name="watcher", daemon=True)
     worker.start()
     backups.start()
-    for thread in (follower, archiver, ntfy):
+    for thread in (follower, archiver, ntfy, links, pusher):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)

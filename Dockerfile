@@ -16,7 +16,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WEB_PORT=8095
 
 WORKDIR /app
-# One package beyond Python's standard library: websockets, for Jellyfin's live connection.
+# Two packages beyond Python's standard library: websockets (Jellyfin's live connection) and
+# cryptography (encrypting UnifiedPush messages).
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY media_coordinator ./media_coordinator

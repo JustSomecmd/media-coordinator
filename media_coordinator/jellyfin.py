@@ -37,6 +37,7 @@ log = logging.getLogger("media_coordinator")
 
 ITEM_TYPES = "Movie,Episode,Video,MusicVideo"
 ITEM_FIELDS = "Path,ProviderIds,DateCreated"
+LINK_FIELDS = "Path,ProviderIds"
 KEEPALIVE_EVERY = 30
 ANNOUNCED_KEPT = 500
 MAX_BODY = 8 * 1024 * 1024
@@ -144,6 +145,14 @@ class Jellyfin:
             "includeItemTypes": ITEM_TYPES, "limit": str(limit), "fields": ITEM_FIELDS, "enableImages": "false"})
         return (answer or {}).get("Items") or []
 
+    def library_page(self, start: int, limit: int = 500) -> tuple[list[dict], int]:
+        """One page of every movie, episode, video and series, with what the link table needs."""
+        answer = self._request("GET", "/Items", {
+            "userId": self.user_id or "", "recursive": "true", "includeItemTypes": ITEM_TYPES + ",Series",
+            "fields": LINK_FIELDS, "enableImages": "false", "enableUserData": "false",
+            "sortBy": "SortName", "sortOrder": "Ascending", "startIndex": str(start), "limit": str(limit)}) or {}
+        return answer.get("Items") or [], int(answer.get("TotalRecordCount") or 0)
+
     def media_updated(self, updates: list[tuple[str, str]]) -> None:
         self._request("POST", "/Library/Media/Updated",
                       body={"Updates": [{"Path": path, "UpdateType": kind} for path, kind in updates]})
@@ -187,6 +196,8 @@ class JellyfinFollower(threading.Thread):
         self.stopping = stopping
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.state: dict = {"connected": False, "since": None, "error": None, "server": None}
+        self.on_library = None   # the link table's: (items added or changed, IDs removed)
+        self.on_connect = None   # the link table's: called after each (re)connection
 
     def client(self) -> Jellyfin | None:
         config = self.connections.jellyfin()
@@ -236,9 +247,17 @@ class JellyfinFollower(threading.Thread):
         if kind == "ForceKeepAlive":
             return True
         if kind == "LibraryChanged":
-            added = [i for i in ((message.get("Data") or {}).get("ItemsAdded") or []) if isinstance(i, str)]
+            data = message.get("Data") or {}
+
+            def ids(key):
+                return [i for i in (data.get(key) or []) if isinstance(i, str)]
+
+            added, updated, removed = ids("ItemsAdded"), ids("ItemsUpdated"), ids("ItemsRemoved")
+            items = client.items(added + [i for i in updated if i not in added]) if (added or updated) else []
             if added:
-                self.announce(client.items(added))
+                self.announce([item for item in items if item.get("Id") in added])
+            if self.on_library and (items or removed):
+                self.on_library(items, removed)
         return False
 
     # the connection
@@ -251,6 +270,8 @@ class JellyfinFollower(threading.Thread):
                      user_agent_header=f"media-coordinator/{VERSION}", proxy=None, open_timeout=15,
                      ping_interval=None, max_size=MAX_BODY) as ws:
             self.catch_up(client)
+            if self.on_connect:
+                self.on_connect()
             if not self.state["connected"]:
                 self.say("info", "Connected to Jellyfin's live connection")
             self.state.update(connected=True, since=time.time(), error=None)
