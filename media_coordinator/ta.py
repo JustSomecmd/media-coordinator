@@ -82,7 +82,7 @@ class TubeArchivist:
         headers = {
             "Authorization": f"Token {token}",
             "Accept": accept,
-            "User-Agent": f"ta-feedwatch/{VERSION}",
+            "User-Agent": f"media-coordinator/{VERSION}",
         }
         data = None
         if body is not None:

@@ -1,7 +1,10 @@
-"""The watcher: keeps a feed per subscribed channel, polls them in turn, and queues new uploads.
+"""The coordinator's TubeArchivist side: keeps a feed per subscribed channel, hands each to the
+feed reader when it's due, and queues new uploads in TubeArchivist.
 
-One thread does all the work, one step at a time, so TubeArchivist and YouTube are never asked
-two things at once. The web app only reads the records and leaves requests for this thread.
+The feed reader (ROLE=feeds, reader.py) asks for the next due feed and reports what it found;
+it never talks to TubeArchivist. One thread here does all of TubeArchivist's work, one step at a
+time, so TubeArchivist is never asked two things at once. A feed reader's report only records the
+new videos and wakes that thread; the web app only reads the records and leaves requests for it.
 
 A video's way through (its status):
   new        just found in a feed
@@ -31,9 +34,10 @@ from datetime import datetime
 from . import youtube
 from .config import Config
 from .db import DB
+from .events import Events, iso
 from .ta import NO_TOKEN, TAError, TAUnreachable, TubeArchivist
 
-log = logging.getLogger("ta_feedwatch")
+log = logging.getLogger("media_coordinator")
 
 TYPES = ("videos", "shorts", "streams")
 SIZE_KEYS = {
@@ -51,6 +55,8 @@ QUEUE_FAST_FOR = 2 * 3600
 QUEUE_CHECK_SLOW = 15 * 60
 QUEUE_WATCH_FOR = 3 * 86400
 TA_DOWN_WAIT = 120
+FEED_LEASE = 120             # a feed handed to the reader is booked this long
+READER_QUIET = 120           # seconds without a word from the feed reader before the page says so
 
 STATUS_LABELS = {
     "new": "Found",
@@ -111,11 +117,13 @@ def parse_time(text: str | None) -> float | None:
 
 
 class Watcher:
-    def __init__(self, cfg: Config, db: DB, ta: TubeArchivist | None = None, clock=time.time):
+    def __init__(self, cfg: Config, db: DB, ta: TubeArchivist | None = None, clock=time.time,
+                 events: Events | None = None):
         self.cfg = cfg
         self.db = db
         self.ta = ta or TubeArchivist(cfg.ta_url, cfg.ta_token)
         self.clock = clock
+        self.events = events or Events(db, clock)
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.sync_requested = True
@@ -126,7 +134,12 @@ class Watcher:
         self.ta_state: dict = {"ok": None, "version": None, "error": None, "checked": None}
         self.ta_autostart: bool | None = None
         self.ta_down_until = 0.0
-        self._last_youtube = 0.0
+        # The feed reader: the feed it's reading now, when it last asked, and whether it can use the Data API.
+        self.reading: dict | None = None
+        self.reader_seen: float | None = None
+        self.reader_has_api = False
+        self.feeds_changed = threading.Condition()
+        self.claim_lock = threading.Lock()
         # For the bar at the top of the page: what's being done now, and how the last feed read went.
         # `version` goes up whenever either changes; `revision` when something the page lists changes.
         self.activity: dict = {"what": "start"}
@@ -216,6 +229,12 @@ class Watcher:
         self.stopping.set()
         self.wake.set()
         self.notify()
+        self.feeds_wake()
+        self.events.wake()  # the apps' streams end too
+
+    def feeds_wake(self) -> None:
+        with self.feeds_changed:
+            self.feeds_changed.notify_all()
 
     def step(self) -> bool:
         """Do the next thing that's due; False when nothing was."""
@@ -231,17 +250,6 @@ class Watcher:
             return True
         if self.check_due_videos():
             return True
-        feed = self.db.one(
-            "SELECT f.*, c.name FROM feeds f JOIN channels c USING(channel_id) "
-            "WHERE f.next_poll <= ? ORDER BY f.next_poll LIMIT 1", (now,))
-        if feed:
-            self.set_activity("feed", channel=feed["name"] or feed["channel_id"],
-                              channel_id=feed["channel_id"], kind=feed["kind"])
-            self.wait_gap()
-            if self.stopping.is_set():
-                return False
-            self.poll_feed(feed)
-            return True
         self.set_activity("idle")
         return False
 
@@ -250,18 +258,10 @@ class Watcher:
             return 30.0
         now = self.now()
         times = [self.next_sync]
-        row = self.db.one("SELECT MIN(next_poll) AS t FROM feeds")
-        if row and row["t"] is not None:
-            times.append(row["t"])
         row = self.db.one("SELECT MIN(next_check) AS t FROM videos WHERE next_check IS NOT NULL")
         if row and row["t"] is not None:
             times.append(max(row["t"], self.ta_down_until))
         return max(0.2, min(30.0, min(times) - now))
-
-    def wait_gap(self) -> None:
-        elapsed = time.monotonic() - self._last_youtube
-        if elapsed < self.cfg.request_gap:
-            self.stopping.wait(self.cfg.request_gap - elapsed)
 
     def respread_overdue(self) -> None:
         """After a restart, spread feeds that came due meanwhile, rather than reading them all at once."""
@@ -279,6 +279,7 @@ class Watcher:
         cursor = self.db.execute("UPDATE feeds SET next_poll=?", (now,))
         self.say("info", "Reading every feed now, as asked")
         self.wake.set()
+        self.feeds_wake()
         return cursor.rowcount
 
     def request_sync(self) -> None:
@@ -384,6 +385,7 @@ class Watcher:
         if removed:
             self.say("info", "No longer subscribed in TubeArchivist, so no longer watched: " + _names(removed))
         if added or removed or changed_feeds:
+            self.feeds_wake()
             feeds = self.db.one("SELECT COUNT(*) AS n FROM feeds")["n"]
             watched = self.db.one("SELECT COUNT(*) AS n FROM channels WHERE subscribed=1")["n"]
             self.say("info", f"Watching {watched} channel{'' if watched == 1 else 's'} "
@@ -400,72 +402,111 @@ class Watcher:
             return 0
         return int(self.db.get_meta("api_calls", "0") or 0)
 
-    def api_allowed(self) -> bool:
-        return bool(self.cfg.youtube_api_key) and self.api_calls_today() < self.cfg.api_daily_limit
-
-    def count_api_call(self) -> None:
-        calls = self.api_calls_today() + 1
-        self.db.set_meta("api_day", self.api_day())
-        self.db.set_meta("api_calls", str(calls))
-
     def error_delay(self, errors: int) -> float:
         if errors < 6:
             return self.cfg.poll_seconds
         return min(self.cfg.poll_seconds * 2 ** (errors - 5), max(3600.0, self.cfg.poll_seconds))
 
-    def poll_feed(self, feed) -> None:
-        channel_id, kind = feed["channel_id"], feed["kind"]
+    # -- the feed reader's two calls (contract: GET /api/feeds/next, POST /api/feeds/read) ---------
+
+    def claim_feed(self, has_api_key: bool = False) -> dict | None:
+        """The next due feed for the reader, booked for FEED_LEASE seconds; None when none is due."""
+        now = self.now()
+        self.reader_seen = now
+        self.reader_has_api = has_api_key
+        if not self.ta.has_token():  # nothing could be done with what it finds
+            return None
+        with self.claim_lock:
+            feed = self.db.one(
+                "SELECT f.*, c.name FROM feeds f JOIN channels c USING(channel_id) "
+                "WHERE f.next_poll <= ? ORDER BY f.next_poll LIMIT 1", (now,))
+            if feed is None:
+                return None
+            self.db.execute("UPDATE feeds SET next_poll=? WHERE channel_id=? AND kind=?",
+                            (now + FEED_LEASE, feed["channel_id"], feed["kind"]))
+        self.reading = {"channel": feed["name"] or feed["channel_id"], "channel_id": feed["channel_id"],
+                        "kind": feed["kind"], "since": now}
+        self.notify()
+        return {"channel_id": feed["channel_id"], "kind": feed["kind"], "etag": feed["etag"],
+                "last_modified": feed["last_modified"],
+                "api_allowed": has_api_key and self.api_calls_today() < self.cfg.api_daily_limit}
+
+    def wait_for_feed(self, wait: float, has_api_key: bool = False) -> dict | None:
+        """claim_feed(), waiting up to `wait` seconds for a feed to come due."""
+        deadline = time.monotonic() + max(0.0, wait)
+        while True:
+            feed = self.claim_feed(has_api_key)
+            if feed is not None or self.stopping.is_set():
+                return feed
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            row = self.db.one("SELECT MIN(next_poll) AS t FROM feeds")
+            until_due = (row["t"] - self.now()) if row and row["t"] is not None else left
+            with self.feeds_changed:
+                self.feeds_changed.wait(max(0.05, min(left, until_due, 5.0)))
+
+    def count_api_calls(self, calls: int) -> None:
+        if calls > 0:
+            self.db.set_meta("api_calls", str(self.api_calls_today() + calls))
+            self.db.set_meta("api_day", self.api_day())
+
+    def report_read(self, report: dict) -> int:
+        """What the reader found in a feed. Returns how many new uploads it held."""
+        channel_id, kind = report.get("channel_id"), report.get("kind")
+        self.reader_seen = self.now()
+        self.count_api_calls(int(report.get("api_calls") or 0))
+        feed = self.db.one("SELECT f.*, c.name FROM feeds f JOIN channels c USING(channel_id) "
+                           "WHERE f.channel_id=? AND f.kind=?", (channel_id, kind))
+        if self.reading and (self.reading["channel_id"], self.reading["kind"]) == (channel_id, kind):
+            self.reading = None
+        if feed is None:  # unsubscribed meanwhile
+            self.notify()
+            return 0
         name = feed["name"] or channel_id
         label = youtube.KIND_LABELS[kind]
-        url = youtube.feed_url(self.cfg.feed_base, channel_id, kind)
-        self._last_youtube = time.monotonic()
-        source = "feed"
-        etag, modified = feed["etag"], feed["last_modified"]
-        try:
-            result = youtube.fetch_feed(url, etag, modified)
-            entries, etag, modified = result.entries, result.etag, result.last_modified
-            not_modified = entries is None
-        except youtube.FeedError as err:
-            entries, not_modified, error = None, False, str(err)
-            if self.api_allowed():
-                try:
-                    entries = youtube.fetch_api(self.cfg.api_base, self.cfg.youtube_api_key,
-                                                youtube.playlist_id(channel_id, kind))
-                    source = "api"
-                except youtube.FeedError as api_err:
-                    error = f"{err}; {api_err}"
-                finally:
-                    self.count_api_call()
-            if entries is None:
-                now = self.now()
-                errors = feed["errors"] + 1
-                self.db.execute(
-                    "UPDATE feeds SET last_poll=?, last_error=?, errors=?, next_poll=? WHERE channel_id=? AND kind=?",
-                    (now, error, errors, now + self.error_delay(errors), channel_id, kind))
-                if errors in (3, 12, 48):
-                    self.say("warning", f"{name}'s feed ({label}) has failed {errors} times in a row: {error}")
-                self.read_done(feed, error=error)
-                return
-
         now = self.now()
+        status = report.get("status")
+        source = "api" if report.get("source") == "api" else "feed"
+        if status == "error":
+            error = str(report.get("error") or "the feed couldn't be read")[:500]
+            errors = feed["errors"] + 1
+            self.db.execute(
+                "UPDATE feeds SET last_poll=?, last_error=?, errors=?, next_poll=? WHERE channel_id=? AND kind=?",
+                (now, error, errors, now + self.error_delay(errors), channel_id, kind))
+            if errors in (3, 12, 48):
+                self.say("warning", f"{name}'s feed ({label}) has failed {errors} times in a row: {error}")
+            self.read_done(feed, error=error)
+            return 0
+
+        entries = []
+        if status == "ok":
+            for item in report.get("entries") or []:
+                video_id = str((item or {}).get("video_id") or "")
+                if youtube.VIDEO_ID.fullmatch(video_id):
+                    entries.append(youtube.Entry(video_id, channel_id, str(item.get("title") or video_id)[:500],
+                                                 str(item.get("published") or "")[:40] or None))
         if feed["errors"] >= 3:
             self.say("info", f"{name}'s feed ({label}) works again")
+        etag = report.get("etag") if status == "ok" else feed["etag"]
+        modified = report.get("last_modified") if status == "ok" else feed["last_modified"]
         self.db.execute(
             "UPDATE feeds SET last_poll=?, last_ok=?, last_error=NULL, errors=0, etag=?, last_modified=?, "
             "last_source=?, next_poll=? WHERE channel_id=? AND kind=?",
             (now, now, etag, modified, source, now + self.cfg.poll_seconds * random.uniform(0.9, 1.1),
              channel_id, kind))
-        if not_modified or entries is None:
+        if status != "ok":
             self.read_done(feed, unchanged=True)
-            return
+            return 0
         first = not feed["baseline"]
         found = self.take_entries(feed, entries, source)
         self.read_done(feed, new=found, first=first, source=source)
+        return found
 
     def read_done(self, feed, **result) -> None:
-        # No notify here: the next step names what comes next, and the page hears of both at once.
         self.last_read = {"channel": feed["name"] or feed["channel_id"], "channel_id": feed["channel_id"],
                           "kind": feed["kind"], "at": self.now(), **result}
+        self.notify()
 
     def take_entries(self, feed, entries: list[youtube.Entry], source: str) -> int:
         """Note the feed's videos; queue the new ones. Returns how many new ones were found."""
@@ -506,10 +547,23 @@ class Watcher:
                                  f"{entry.title} ({name})")
                 continue
             self.db.execute("UPDATE channels SET last_new=? WHERE channel_id=?", (now, channel_id))
+            # Handed to TubeArchivist by the watcher's own thread, which does all of TubeArchivist's work.
+            self.db.execute("UPDATE videos SET next_check=? WHERE video_id=?", (now, entry.video_id))
             self.say("info", f"New from {name}: {entry.title}" + (" (read through the Data API)" if source == "api" else ""))
+            self.video_event("video_found", entry.video_id)
             found += 1
-            self.handle_video(entry.video_id)
+        if found:
+            self.wake.set()
         return found
+
+    def video_event(self, type_: str, video_id: str, **extra) -> None:
+        row = self.video_row(video_id)
+        if row is None:
+            return
+        self.events.add(type_, {
+            "youtube_id": video_id, "title": row["title"], "channel_id": row["channel_id"],
+            "channel": self.channel_name(row["channel_id"]), "kind": row["kind"],
+            "published": iso(parse_time(row["published"])), "found_at": iso(row["first_seen"]), **extra})
 
     # -- videos ----------------------------------------------------------------------------
 
@@ -662,6 +716,7 @@ class Watcher:
             took = now - row["first_seen"]
             self.set_video(row["video_id"], status="downloaded", next_check=None, done_at=now, message=None)
             self.say("info", f"Downloaded, {_duration(took)} after it was found: {row['title']}")
+            self.video_event("video_downloaded", row["video_id"])
         else:
             self.set_video(row["video_id"], status="already", next_check=None, done_at=now, message=None)
 
@@ -671,6 +726,7 @@ class Watcher:
                        message=(reason or "TubeArchivist didn't add it") +
                        f". Gave up after {hours:g} hours; TubeArchivist's own scan of the channel can still find it.")
         self.say("warning", f"Gave up after {hours:g} hours: {row['title']}")
+        self.video_event("video_failed", row["video_id"], message=self.video_row(row["video_id"])["message"])
 
     # -- for the web app -------------------------------------------------------------------
 
@@ -702,14 +758,26 @@ class Watcher:
             "last_sync_error": self.last_sync_error,
             "next_sync": self.next_sync,
             "counts": counts,
-            "api": {"enabled": bool(self.cfg.youtube_api_key), "calls_today": self.api_calls_today(),
+            "api": {"enabled": self.reader_has_api, "calls_today": self.api_calls_today(),
                     "limit": self.cfg.api_daily_limit},
+            "reader": self.reader_state(),
         }
+
+    def reader_state(self) -> dict:
+        now = self.now()
+        quiet = None if self.reader_seen is None else now - self.reader_seen
+        return {"seen": self.reader_seen, "quiet": quiet,
+                "ok": quiet is not None and quiet < READER_QUIET}
 
     def now_state(self) -> dict:
         """For the bar at the top of the page: what's being done, how the last read went, what's next."""
         now = self.now()
         activity = dict(self.activity)
+        reading = dict(self.reading) if self.reading else None
+        if reading and now - reading["since"] > FEED_LEASE:  # the reader went quiet mid-read
+            self.reading = reading = None
+        if reading and activity["what"] in ("idle", "start"):
+            activity = {"what": "feed", **reading}
         last = dict(self.last_read) if self.last_read else None
         if last is None:  # nothing read since starting: the last read before that, from the records
             row = self.db.one("SELECT f.channel_id, f.kind, f.last_poll, f.last_error, c.name FROM feeds f "
@@ -718,7 +786,7 @@ class Watcher:
             if row:
                 last = {"channel": row["name"] or row["channel_id"], "channel_id": row["channel_id"],
                         "kind": row["kind"], "at": row["last_poll"], "error": row["last_error"], "earlier": True}
-        reading = (activity.get("channel_id"), activity.get("kind")) if activity["what"] == "feed" else None
+        reading = (reading["channel_id"], reading["kind"]) if reading else None
         upcoming = None
         for row in self.db.all("SELECT f.channel_id, f.kind, f.next_poll, c.name FROM feeds f "
                                "JOIN channels c USING(channel_id) ORDER BY f.next_poll LIMIT 2"):
@@ -729,7 +797,9 @@ class Watcher:
         due = self.db.one("SELECT COUNT(*) AS n FROM feeds WHERE next_poll <= ? AND NOT (channel_id IS ? AND kind IS ?)",
                           (now, *(reading or (None, None))))["n"]
         return {"now": now, "alive": now - self.last_loop < 300, "activity": activity, "last": last,
-                "next": upcoming, "due": due, "version": self.version, "revision": self.revision}
+                "next": upcoming, "due": due, "version": self.version, "revision": self.revision,
+                "reader": self.reader_state(),
+                "feeds": self.db.one("SELECT COUNT(*) AS n FROM feeds")["n"]}
 
 
 def _names(names: list[str]) -> str:

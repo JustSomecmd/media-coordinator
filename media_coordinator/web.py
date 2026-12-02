@@ -1,4 +1,5 @@
-"""A small status page: what's watched, what was found, and what happened to it."""
+"""The coordinator's web app: what's watched, what was found and what happened to it, Settings,
+and the Devices page. The API for the apps and the feed reader is in api.py."""
 
 from __future__ import annotations
 
@@ -16,13 +17,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import VERSION, youtube
+from .api import APP_STREAM_LIMIT, ApiMixin
 from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
+from .devices import KINDS, Devices
+from .events import Events
 from .ta import TAError, TAUnreachable, TubeArchivist
 from .watcher import STATUS_LABELS, Watcher, parse_time
 
-log = logging.getLogger("ta_feedwatch.web")
+log = logging.getLogger("media_coordinator.web")
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -174,7 +178,7 @@ def check_token(cfg: Config, token: str) -> tuple[str, str, bool]:
 # -- the page -------------------------------------------------------------------------------
 
 BRAND = ("<div class=\"brand\"><img src=\"static/icon.svg\" alt=\"\" width=\"28\" height=\"28\">"
-         f"<span>TA feed watcher</span><small>{esc(VERSION)}</small></div>")
+         f"<span>Media coordinator</span><small>{esc(VERSION)}</small></div>")
 
 
 def channel_ref(item: dict, bold: bool = True) -> str:
@@ -209,8 +213,8 @@ def flash_html(flash: tuple[str, str] | None) -> str:
 
 
 class Page:
-    def __init__(self, cfg: Config, db: DB, watcher: Watcher, auth: Auth):
-        self.cfg, self.db, self.watcher, self.auth = cfg, db, watcher, auth
+    def __init__(self, cfg: Config, db: DB, watcher: Watcher, auth: Auth, devices: Devices):
+        self.cfg, self.db, self.watcher, self.auth, self.devices = cfg, db, watcher, auth, devices
 
     def ta_link(self, path: str) -> str | None:
         return f"{self.cfg.ta_public_url}{path}" if self.cfg.ta_public_url else None
@@ -231,11 +235,12 @@ class Page:
     def dashboard(self, flash: tuple[str, str] | None = None) -> str:
         nav = ("<form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
                "<form method=\"post\" action=\"actions/sync\"><button class=\"quiet\">Read channels again</button></form>"
+               "<a class=\"button quiet\" href=\"devices\">Devices</a>"
                "<a class=\"button quiet\" href=\"settings\">Settings</a>")
         state = self.now_payload()
         bar = (f"<div id=\"now\" class=\"now {esc(state['tone'])}\" data-now=\"{state['now']:.3f}\" "
                f"data-revision=\"{state['revision']}\">{state['html']}</div>")
-        return self.document("TA feed watcher", flash_html(flash) + bar + f"<div id=\"live\">{self.main()}</div>", nav)
+        return self.document("Media coordinator", flash_html(flash) + bar + f"<div id=\"live\">{self.main()}</div>", nav)
 
     # the bar at the top: what the watcher is doing this moment
 
@@ -254,6 +259,12 @@ class Page:
             tone, head = "bad", "Stopped: the watcher hasn't moved for 5 minutes. See the container's log."
         elif what == "no_token":
             tone, head = "warn", "Waiting for a TubeArchivist token. Add it in <a href=\"settings\">Settings</a>."
+        elif n["feeds"] and n["reader"]["seen"] is None and what in ("idle", "start"):
+            tone, head = "warn", ("No feed reader has asked for feeds yet. Start one with <code>ROLE=feeds</code> "
+                                  "and allow it on the <a href=\"devices\">Devices</a> page.")
+        elif n["feeds"] and not n["reader"]["ok"] and what in ("idle", "start"):
+            tone, head = "warn", ("The feed reader hasn't asked for feeds since "
+                                  f"{since_span(n['reader']['seen'], now)}. See its container's log.")
         elif what == "feed":
             tone, head = "busy", f"Checking {channel_ref(act)}"
         elif what == "sync":
@@ -307,12 +318,12 @@ class Page:
             "<label>Password<input type=\"password\" name=\"password\" autocomplete=\"current-password\" "
             "required autofocus></label>"
             "<button>Log in</button></form></div>")
-        return self.document("Log in · TA feed watcher", body, nav=None, main_class="center")
+        return self.document("Log in · Media coordinator", body, nav=None, main_class="center")
 
     def setup(self, error: str | None = None) -> str:
         body = (
             f"<div class=\"panel lone\">{BRAND}"
-            "<h1>Set up the watcher</h1>"
+            "<h1>Set up the coordinator</h1>"
             "<p>Choose a password for this page, and paste TubeArchivist's API token. "
             "Whoever opens this page first sets the password, so do it now.</p>"
             f"{flash_html(('bad', error)) if error else ''}"
@@ -327,7 +338,7 @@ class Page:
             "has to be an admin's. It's checked with TubeArchivist before it's saved. You can also add it later "
             "in Settings.</p>"
             "<button>Save and start</button></form></div>")
-        return self.document("Set up · TA feed watcher", body, nav=None, main_class="center")
+        return self.document("Set up · Media coordinator", body, nav=None, main_class="center")
 
     def settings(self, flash: tuple[str, str] | None = None) -> str:
         auth = self.auth
@@ -379,8 +390,64 @@ class Page:
             "<div class=\"panel\"><h2>Log out</h2>"
             "<form method=\"post\" action=\"logout\"><button class=\"quiet\">Log out of this browser</button></form>"
             "</div></section>")
-        nav = "<a class=\"button quiet\" href=\"./\">Back to the watcher</a>"
-        return self.document("Settings · TA feed watcher", body, nav)
+        return self.document("Settings · Media coordinator", body, self.subnav())
+
+    def subnav(self) -> str:
+        return ("<a class=\"button quiet\" href=\"./\">Back to the coordinator</a>"
+                "<a class=\"button quiet\" href=\"devices\">Devices</a>"
+                "<a class=\"button quiet\" href=\"settings\">Settings</a>")
+
+    # the Devices page
+
+    def devices_page(self, flash: tuple[str, str] | None = None, new_token: tuple[str, str, str] | None = None) -> str:
+        now = time.time()
+        parts = ["<section class=\"narrow\">", flash_html(flash)]
+        if new_token:
+            name, kind, token = new_token
+            where = ("Put it in the app's Settings, under Coordinator." if kind == "app" else
+                     "Give it to the feed reader as <code>FEEDS_TOKEN</code>.")
+            parts.append(
+                "<div class=\"panel token-once\"><h2>Token for " + esc(name) + "</h2>"
+                "<p>Shown only now: it isn't kept, so copy it before leaving this page. " + where + "</p>"
+                f"<p><code class=\"token\">{esc(token)}</code></p></div>")
+        waiting = self.devices.waiting_requests()
+        if waiting:
+            rows = "".join(
+                "<li class=\"pair\"><div><span><b>" + esc(row["name"]) + "</b> asks to be allowed</span>"
+                f"<span class=\"muted\">from {esc(row['address'] or 'an unknown address')}, {esc(ago(row['created'], now))}</span>"
+                f"<span>Code <code class=\"code\">{esc(row['code'])}</code>. Allow it only if its log shows the same code.</span></div>"
+                "<div class=\"actions\">"
+                f"<form method=\"post\" action=\"devices/allow/{esc(row['code'])}\"><button>Allow</button></form>"
+                f"<form method=\"post\" action=\"devices/deny/{esc(row['code'])}\"><button class=\"quiet\">Turn down</button></form>"
+                "</div></li>" for row in waiting)
+            parts.append(f"<div class=\"panel\"><h2>Waiting to be allowed</h2><ul class=\"plain\">{rows}</ul></div>")
+        listed = self.devices.listed()
+        if listed:
+            rows = "".join(
+                "<li class=\"device\"><div><b>" + esc(row["name"]) + "</b>"
+                f"<span class=\"chip\">{'Feed reader' if row['kind'] == 'feeds' else 'App'}</span>"
+                f"<span class=\"muted\">made {esc(ago(row['created'], now))}; "
+                + (f"last used {esc(ago(row['last_used'], now))} from {esc(row['last_address'] or '?')}"
+                   if row["last_used"] else "not used yet") + "</span></div>"
+                "<details class=\"take-back\"><summary class=\"button quiet\">Take back</summary>"
+                f"<form method=\"post\" action=\"devices/revoke/{row['id']}\">"
+                "<p>Its token stops working at once, and can't be given back.</p>"
+                "<button class=\"danger\">Take back its token</button></form></details></li>"
+                for row in listed)
+            parts.append(f"<div class=\"panel\"><h2>Devices</h2><ul class=\"plain\">{rows}</ul></div>")
+        else:
+            parts.append("<div class=\"panel\"><h2>Devices</h2><p>None yet.</p></div>")
+        kinds = "".join(f"<option value=\"{kind}\">{'App' if kind == 'app' else 'Feed reader'}</option>" for kind in KINDS)
+        parts.append(
+            "<div class=\"panel\"><h2>Add a device</h2>"
+            "<form method=\"post\" action=\"devices/add\" class=\"stack\">"
+            "<label>Name<input type=\"text\" name=\"name\" maxlength=\"40\" required placeholder=\"Pixel, Desktop\"></label>"
+            f"<label>Kind<select name=\"kind\">{kinds}</select></label>"
+            "<button>Make a token</button></form>"
+            "<p class=\"hint\">Apps (Tubedroid, Winchivist) use an App token. The feed reader needs no token "
+            "made here: started with <code>ROLE=feeds</code>, it asks to be allowed above.</p></div>"
+            "</section>")
+        return self.document("Devices · Media coordinator", "".join(parts), self.subnav())
 
     def main(self) -> str:
         s = self.watcher.summary()
@@ -419,18 +486,27 @@ class Page:
         else:
             auto = "<b>Queue only</b><span>TubeArchivist starts them when it's told to</span>"
 
-        api = s["api"]
-        if api["enabled"]:
-            api_body = f"<b>{api['calls_today']} calls today</b><span>of {api['limit']}, when a feed fails</span>"
+        api, reader = s["api"], s["reader"]
+        if reader["seen"] is None:
+            reader_body = "<b class=\"warn\">Not yet</b><span><a href=\"devices\">Devices</a></span>"
+        elif reader["ok"]:
+            reader_body = "<b class=\"ok\">In touch</b><span>"
+            reader_body += (f"Data API: {api['calls_today']} of {api['limit']} calls today" if api["enabled"]
+                            else "no Data API key") + "</span>"
         else:
-            api_body = "<b>Off</b><span>no YOUTUBE_API_KEY</span>"
+            reader_body = f"<b class=\"bad\">Quiet</b><span>last asked {esc(ago(reader['seen'], now))}</span>"
 
         cards = [("TubeArchivist", ta_body), ("Watching", watching), ("Feeds", poll),
-                 ("Downloads", auto), ("Data API fallback", api_body)]
+                 ("Downloads", auto), ("Feed reader", reader_body)]
         html = "<section class=\"cards\">" + "".join(
             f"<div class=\"card\"><h3>{esc(title)}</h3>{body}</div>" for title, body in cards) + "</section>"
 
         notes = []
+        waiting = self.devices.waiting_requests()
+        if waiting:
+            codes = ", ".join(row["code"] for row in waiting)
+            notes.append(f"<p class=\"note warn\">A feed reader asks to be allowed (code {esc(codes)}): "
+                         "see the <a href=\"devices\">Devices</a> page.</p>")
         if s["too_many_feeds"]:
             notes.append("<p class=\"note warn\">There are more feeds than fit in one round at a second apart, "
                          "so each is read less often than POLL_MINUTES says. Raise POLL_MINUTES to match.</p>")
@@ -568,8 +644,8 @@ class Page:
 
 # -- the server -----------------------------------------------------------------------------
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = f"ta-feedwatch/{VERSION}"
+class Handler(ApiMixin, BaseHTTPRequestHandler):
+    server_version = f"media-coordinator/{VERSION}"
     sys_version = ""
     page: Page
     cfg: Config
@@ -579,6 +655,16 @@ class Handler(BaseHTTPRequestHandler):
     flashes: dict = {}
     lock = threading.Lock()
     streams: "Streams"
+    app_streams: "Streams"
+    devices: Devices
+    events: Events
+    new_tokens: dict = {}
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):  # the browser went away mid-answer
+            pass
 
     def log_message(self, format, *args):  # noqa: A002 - the base class's name
         log.debug("%s %s", self.address_string(), format % args)
@@ -709,6 +795,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_text(404, "Not found")
             return
+        if path.startswith("/api/") and path != "/api/status":
+            self.api_get(path)
+            return
         if path == "/setup":
             if self.auth.needs_setup():
                 self.send_html(self.page.setup())
@@ -741,6 +830,11 @@ class Handler(BaseHTTPRequestHandler):
             self.stream_now()
         elif path == "/settings":
             self.send_html(self.page.settings(self.take_flash()))
+        elif path == "/devices":
+            session_id = self.session_id()
+            with self.lock:
+                new_token = self.new_tokens.pop(session_id, None)
+            self.send_html(self.page.devices_page(self.take_flash(), new_token))
         elif path == "/api/status":
             self.send(200, json.dumps(self.page.status_json()).encode(), "application/json")
         else:
@@ -803,7 +897,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         if not self.same_origin():
-            self.send_text(403, "Refused: sent from another site")
+            if path.startswith("/api/"):
+                self.api_error(403, "other_site", "Refused: sent from another site")
+            else:
+                self.send_text(403, "Refused: sent from another site")
+            return
+        if path.startswith("/api/"):
+            self.api_post(path)
             return
         form = self.read_form()
         if path == "/setup":
@@ -826,6 +926,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/settings/password":
             self.post_password(form, session_id)
             return
+        if path.startswith("/devices/"):
+            self.post_devices(path, form, session_id)
+            return
         if path == "/actions/check":
             self.watcher.request_check()
         elif path == "/actions/sync":
@@ -842,6 +945,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send(202, b'{"ok": true}', "application/json")
         else:
             self.redirect("")
+
+    def post_devices(self, path: str, form: dict, session_id: str | None) -> None:
+        action, _, arg = path[len("/devices/"):].partition("/")
+        if action == "add":
+            kind = form.get("kind") if form.get("kind") in KINDS else "app"
+            device_id, token = self.devices.create(form.get("name", ""), kind)
+            name = self.devices.get(device_id)["name"]
+            with self.lock:
+                self.new_tokens[session_id] = (name, kind, token)
+            self.watcher.say("info", f"New device token made on the Devices page: {name}")
+        elif action == "revoke" and arg.isdigit():
+            row = self.devices.get(int(arg))
+            if row and self.devices.revoke(int(arg)):
+                self.set_flash(session_id, "ok", f"{row['name']}'s token is taken back.")
+                self.watcher.say("info", f"Device token taken back: {row['name']}")
+        elif action in ("allow", "deny"):
+            name = self.devices.answer_pairing(arg, allow=action == "allow")
+            if action == "allow" and name:
+                self.set_flash(session_id, "ok", f"{name} is allowed. It picks up its token within a few seconds.")
+                self.watcher.say("info", f"Feed reader allowed on the Devices page: {name}")
+            elif action == "allow":
+                self.set_flash(session_id, "bad", "That request ran out. The feed reader asks again with a new code.")
+        else:
+            self.send_text(404, "Not found")
+            return
+        self.redirect("devices")
 
     def post_setup(self, form: dict) -> None:
         if not self.auth.needs_setup():
@@ -935,11 +1064,14 @@ class Streams:
             self.open -= 1
 
 
-def make_server(cfg: Config, db: DB, watcher: Watcher, auth: Auth) -> ThreadingHTTPServer:
+def make_server(cfg: Config, db: DB, watcher: Watcher, auth: Auth,
+                devices: Devices | None = None) -> ThreadingHTTPServer:
+    devices = devices or Devices(db, watcher.clock)
     handler = type("BoundHandler", (Handler,), {
-        "page": Page(cfg, db, watcher, auth), "cfg": cfg, "watcher": watcher, "auth": auth,
+        "page": Page(cfg, db, watcher, auth, devices), "cfg": cfg, "watcher": watcher, "auth": auth,
         "failures": defaultdict(deque), "flashes": {}, "lock": threading.Lock(),
-        "streams": Streams(STREAM_LIMIT),
+        "streams": Streams(STREAM_LIMIT), "app_streams": Streams(APP_STREAM_LIMIT),
+        "devices": devices, "events": watcher.events, "new_tokens": {},
     })
     server = ThreadingHTTPServer((cfg.web_host, cfg.web_port), handler)
     server.daemon_threads = True

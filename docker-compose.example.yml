@@ -1,58 +1,56 @@
-# Add the feedwatch service to the compose file TubeArchivist is in.
-# The TubeArchivist token and the web app's password are set on the web app's own pages:
-# the first visit to port 8095 asks for both.
+# The coordinator and its feed reader, from one image, added to the compose file TubeArchivist
+# is in. The TubeArchivist token and the web app's password are set on the coordinator's own
+# pages: the first visit to port 8095 asks for both. The feed reader is allowed on its Devices page.
 #
-# Two ways to set it up, depending on how TubeArchivist is attached to gluetun.
-# `docker compose config` shows `network_mode: service:gluetun` under tubearchivist if it is.
+# Here TubeArchivist runs inside gluetun (network_mode: service:gluetun) on TA_PORT 7000, and the
+# feed reader has a gluetun of its own, so its YouTube requests leave through another VPN exit.
+# Gluetun's firewall lets traffic in from, and out to, its local Docker subnet, so the coordinator
+# reaches TubeArchivist at gluetun:7000 and the feed reader reaches the coordinator by name.
 
 services:
 
-  # --- A: TubeArchivist is on the compose network by its own name -------------------------
-  feedwatch:
-    image: ghcr.io/justsomecmd/ta-feedwatch:latest
-    container_name: ta-feedwatch
+  media-coordinator:
+    image: ghcr.io/justsomecmd/media-coordinator:latest
+    container_name: media-coordinator
     restart: unless-stopped
-    depends_on:
-      - tubearchivist
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8095:8095"                       # the web app; leave out to reach it only through a proxy
+      - "8095:8095"                       # the web app and the apps' API: LAN and tailnet only
     environment:
-      - TA_URL=http://tubearchivist:8000  # TubeArchivist always accepts "tubearchivist" and "localhost"
+      - ROLE=coordinator
+      - TA_URL=http://gluetun:7000        # add http://gluetun:7000 to TubeArchivist's TA_HOST
       - TA_PUBLIC_URL=http://box:8000     # optional: where your browser opens TubeArchivist, for links
-      - POLL_MINUTES=5
+      - POLL_MINUTES=7
       - TZ=Europe/Amsterdam
       - PUID=99                           # Unraid's nobody:users; the data folder is handed to them
       - PGID=100
     volumes:
-      - /mnt/user/appdata/ta-feedwatch:/data
+      - /mnt/user/appdata/ta-feedwatch:/data   # ta-feedwatch's folder: its records are taken over
+    depends_on:
+      - tubearchivist
 
-  # --- B: TubeArchivist runs inside gluetun (network_mode: service:gluetun) ----------------
-  # Put the watcher inside gluetun too: its YouTube requests then leave through the VPN like
-  # TubeArchivist's downloads, and it reaches TubeArchivist on localhost.
-  #
-  # feedwatch:
-  #   image: ghcr.io/justsomecmd/ta-feedwatch:latest
-  #   container_name: ta-feedwatch
-  #   restart: unless-stopped
-  #   network_mode: service:gluetun
-  #   depends_on:
-  #     - gluetun
-  #     - tubearchivist
-  #   environment:
-  #     - TA_URL=http://localhost:8000      # TubeArchivist's TA_PORT, 8000 unless set; no TA_HOST change needed
-  #     - TA_PUBLIC_URL=http://box:8000
-  #     - TZ=Europe/Amsterdam
-  #     - PUID=99
-  #     - PGID=100
-  #   volumes:
-  #     - /mnt/user/appdata/ta-feedwatch:/data
-  #
-  # and publish the web app's port on gluetun, next to TubeArchivist's:
-  #
-  # gluetun:
-  #   ports:
-  #     - "8095:8095"
-  #
-  # Leaving the watcher outside gluetun while TubeArchivist is inside also works:
-  # TA_URL=http://gluetun:8000 with "gluetun" added to TA_HOST, or the server's own address and
-  # TubeArchivist's published port, if that address is in TA_HOST already.
+  ta-feedwatch:
+    image: ghcr.io/justsomecmd/media-coordinator:latest
+    container_name: ta-feedwatch
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    network_mode: service:gluetun-feedwatch   # its own VPN exit; no ports of its own
+    environment:
+      - ROLE=feeds
+      - COORDINATOR_URL=http://media-coordinator:8095
+      # - YOUTUBE_API_KEY=...               # optional fallback when a feed fails
+      - TZ=Europe/Amsterdam
+      - PUID=99
+      - PGID=100
+    volumes:
+      - /mnt/user/appdata/ta-feedwatch-reader:/data   # only its token, once allowed
+    depends_on:
+      gluetun-feedwatch:
+        condition: service_healthy
+      media-coordinator:
+        condition: service_started
+
+  # gluetun-feedwatch: a second gluetun with a Mullvad key of its own (its own WIREGUARD_PRIVATE_KEY
+  # and WIREGUARD_ADDRESSES), another city than TubeArchivist's, and BLOCK_MALICIOUS=off.

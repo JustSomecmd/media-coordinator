@@ -1,0 +1,167 @@
+"""python -m media_coordinator: the coordinator (ROLE=coordinator, the default) or its feed reader
+(ROLE=feeds). `python -m media_coordinator health` is the container's health check for either."""
+
+from __future__ import annotations
+
+import logging
+import os
+import signal
+import sqlite3
+import sys
+import threading
+import urllib.request
+
+from . import VERSION, config, web
+from .auth import Auth
+from .backup import Backups
+from .db import DB
+from .devices import Devices
+from .events import Events
+from .reader import CoordinatorClient, FeedReader, healthy
+from .ta import TubeArchivist
+from .watcher import Watcher
+
+log = logging.getLogger("media_coordinator")
+
+DB_NAME = "coordinator.db"
+OLD_DB_NAME = "feedwatch.db"   # ta-feedwatch's, up to 0.4.0
+SCHEMA_VERSION = "2"
+
+
+def drop_privileges(data_dir: str) -> None:
+    """Started as root with PUID set (Unraid: 99, PGID 100): own the data folder, then run as them."""
+    puid = os.environ.get("PUID")
+    if os.getuid() != 0 or not puid:
+        return
+    uid, gid = int(puid), int(os.environ.get("PGID") or puid)
+    if uid == 0:
+        return
+    os.makedirs(data_dir, exist_ok=True)
+    for root, dirs, files in os.walk(data_dir):
+        for name in [root, *(os.path.join(root, item) for item in dirs + files)]:
+            os.lchown(name, uid, gid)
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def take_over_old_database(data_dir: str) -> bool:
+    """ta-feedwatch's feedwatch.db becomes coordinator.db, with everything in it: the password, the
+    TubeArchivist token, every feed's schedule, ETag and health, and every followed video."""
+    new, old = os.path.join(data_dir, DB_NAME), os.path.join(data_dir, OLD_DB_NAME)
+    if os.path.exists(new) or not os.path.exists(old):
+        return False
+    conn = sqlite3.connect(old, timeout=30)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # everything into the main file first
+    finally:
+        conn.close()
+    os.replace(old, new)
+    for suffix in ("-wal", "-shm"):
+        try:
+            os.remove(old + suffix)
+        except OSError:
+            pass
+    return True
+
+
+def open_database(data_dir: str) -> tuple[DB, str]:
+    moved = take_over_old_database(data_dir)
+    path = os.path.join(data_dir, DB_NAME)
+    db = DB(path)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.chmod(path + suffix, 0o600)
+    if moved:
+        log.info("Took over ta-feedwatch's records (%s is now %s)", OLD_DB_NAME, DB_NAME)
+        db.log("info", "Took over ta-feedwatch's records: password, token, feeds and videos")
+    db.set_meta("schema", SCHEMA_VERSION)
+    return db, path
+
+
+def run_coordinator(cfg: config.Config) -> int:
+    db, db_path = open_database(cfg.data_dir)
+    auth = Auth(cfg, db)
+    if cfg.reset_password:
+        auth.reset_password()
+        log.warning("RESET_PASSWORD is set: the password is cleared, so the web app asks for a new one. "
+                    "Take RESET_PASSWORD out again once it's chosen.")
+    events = Events(db)
+    events.prune()
+    watcher = Watcher(cfg, db, ta=TubeArchivist(cfg.ta_url, auth.token), events=events)
+    devices = Devices(db)
+    server = web.make_server(cfg, db, watcher, auth, devices)
+    backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
+                      watcher.stopping)
+
+    def shut_down(signum, frame):
+        log.info("Stopping")
+        watcher.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shut_down)
+    signal.signal(signal.SIGINT, shut_down)
+
+    worker = threading.Thread(target=watcher.run, name="watcher", daemon=True)
+    worker.start()
+    backups.start()
+    log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
+             VERSION, cfg.web_port, cfg.ta_url)
+    try:
+        server.serve_forever()
+    finally:
+        watcher.stop()
+        worker.join(10)
+        server.server_close()
+    return 0
+
+
+def run_feeds(cfg: config.Config) -> int:
+    reader = FeedReader(cfg, CoordinatorClient(cfg.coordinator_url), token=cfg.feeds_token,
+                        token_path=os.path.join(cfg.data_dir, "feeds-token"))
+
+    def shut_down(signum, frame):
+        log.info("Stopping")
+        reader.stop()
+
+    signal.signal(signal.SIGTERM, shut_down)
+    signal.signal(signal.SIGINT, shut_down)
+    reader.run()
+    return 0
+
+
+def health() -> int:
+    if (os.environ.get("ROLE") or "coordinator").lower() in ("feeds", "feedwatch"):
+        return 0 if healthy() else 1
+    port = os.environ.get("WEB_PORT", "8095")
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=4)
+        return 0
+    except OSError:
+        return 1
+
+
+def main() -> int:
+    if sys.argv[1:] == ["health"]:
+        return health()
+    logging.basicConfig(
+        level=(os.environ.get("LOG_LEVEL") or "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    try:
+        cfg = config.load()
+        drop_privileges(cfg.data_dir)
+    except config.ConfigError as err:
+        print(f"media-coordinator: {err}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as err:
+        print(f"media-coordinator: can't switch to PUID/PGID: {err}", file=sys.stderr)
+        return 2
+    os.umask(0o077)  # the database holds tokens: for the service's own user only
+    if cfg.role == "feeds":
+        return run_feeds(cfg)
+    return run_coordinator(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
