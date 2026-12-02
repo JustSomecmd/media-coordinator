@@ -1,0 +1,552 @@
+"""Progress and watched (phase 3).
+
+Three ways a place reaches the coordinator:
+
+- **Apps' saves** (`PUT /api/progress`): a TubeArchivist video by its YouTube ID, or a Jellyfin
+  item of Jellyfin's own (a movie or episode) by its ID. Kept with the time, device and player,
+  and passed on to the stream (not kept as events: apps save every few seconds).
+- **The archiver** (`GET /api/progress?since=`, archiver feature `progress_since`): JRWI saves,
+  read every 15 seconds, each with every version's place.
+- **Jellyfin's own clients** (`UserDataChanged` on Jellyfin's live connection): plays outside
+  the apps, as Jellyfin saves them when a play starts and stops (not while it plays).
+
+and where it's written, through the link table:
+
+- **TubeArchivist** (`POST /api/video/<id>/progress/`, `POST /api/watched/`): the place, held
+  just short of TubeArchivist's own watched rule so it doesn't mark early, and the watched mark
+  from the archive's rule (`watched_left` in the archiver's ping), on and off.
+- **Jellyfin** (`POST /UserItems/{id}/UserData`): the place and played mark as given, which
+  Jellyfin saves without its own 90% rule.
+- **The archiver** (`PUT /api/progress/{post}`): plays of archived episodes in Jellyfin's own
+  clients, with `device` "media-coordinator", `updated_at` from Jellyfin, and `finished` left
+  out so the archive decides.
+
+What the coordinator writes is set on its Settings page: **off**, **log only** (the default:
+every write it would make is logged and not made, to compare with what the apps write now), or
+**on**. Apps keep writing themselves until the ping says `progress_writes: "on"`.
+
+No loops: the coordinator's own saves to the archiver carry its device name and are skipped when
+they come back; its writes to Jellyfin are remembered for two minutes and skipped when Jellyfin
+tells of them.
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import queue
+import threading
+import time
+from datetime import datetime
+
+from .archiver import Archiver, ArchiverError
+from .connections import Connections
+from .db import DB
+from .events import Events, iso
+from .jellyfin import Jellyfin, JellyfinError
+from .links import LinkIndex, YOUTUBE_ID
+
+log = logging.getLogger("media_coordinator")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS progress (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    position REAL,
+    duration REAL,
+    finished INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    device TEXT,
+    player TEXT,
+    source TEXT,
+    PRIMARY KEY (kind, key)
+);
+CREATE INDEX IF NOT EXISTS progress_updated ON progress(updated_at);
+CREATE TABLE IF NOT EXISTS progress_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    target TEXT NOT NULL,
+    key TEXT NOT NULL,
+    what TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    result TEXT
+);
+"""
+
+MODES = ("off", "log", "on")
+DEFAULT_MODE = "log"
+DEVICE = "media-coordinator"       # the device name on the coordinator's saves to the archiver
+WATCHED_LEFT_DEFAULT = 120.0       # the archive's default, used until its ping has been read
+ARCHIVER_EVERY = 15
+ECHO_SECONDS = 120
+WRITES_KEPT = 1000
+MIN_MOVE = 10.0                    # a place that moved less than this isn't written again...
+MIN_GAP = 60.0                     # ...unless this long has passed since the last write
+KINDS = {"youtube_id": "youtube", "jellyfin_id": "jellyfin"}
+
+
+def parse_time(value) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    if "." in text:  # Jellyfin writes 7 decimals
+        head, _, tail = text.partition(".")
+        digits = "".join(itertools.takewhile(str.isdigit, tail))
+        rest = tail[len(digits):]
+        text = f"{head}.{digits[:6]}{rest}"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.timestamp()
+
+
+def clock_text(seconds: float) -> str:
+    seconds = int(round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def is_watched(position: float | None, duration: float | None, watched_left: float) -> bool | None:
+    """The archive's rule (its contract v0.22): watched when what's left is at most `watched_left`
+    seconds, or 5% of the length when that's shorter; at most a second when `watched_left` is 0.
+    None when there's no length to go by."""
+    if position is None or not duration or duration <= 0:
+        return None
+    window = 1.0 if watched_left <= 0 else min(watched_left, 0.05 * duration)
+    return duration - position <= window
+
+
+def ta_hold(position: float, duration: float | None) -> float:
+    """A place TubeArchivist keeps without marking the video watched by its own rule
+    (calc_is_watched: half of a video under a minute, 90% up to 15 minutes, else 3 minutes
+    before the end)."""
+    if not duration or duration <= 0:
+        return position
+    if duration < 60:
+        threshold = 0.5
+    elif duration > 900:
+        threshold = 1 - 180 / duration
+    else:
+        threshold = 0.9
+    limit = duration * threshold - 1.0
+    return min(position, max(limit, 0.0))
+
+
+class ProgressStore:
+    def __init__(self, db: DB, events: Events | None = None, clock=time.time):
+        self.db = db
+        self.events = events
+        self.clock = clock
+        db.connect().executescript(SCHEMA)
+
+    @staticmethod
+    def shape(row) -> dict:
+        key_name = "youtube_id" if row["kind"] == "youtube" else "jellyfin_id"
+        return {key_name: row["key"], "position": row["position"], "duration": row["duration"],
+                "finished": bool(row["finished"]), "updated_at": iso(row["updated_at"]),
+                "device": row["device"], "player": row["player"], "source": row["source"]}
+
+    def get(self, kind: str, key: str) -> dict | None:
+        row = self.db.one("SELECT * FROM progress WHERE kind=? AND key=?", (kind, key))
+        return self.shape(row) if row else None
+
+    def row(self, kind: str, key: str):
+        return self.db.one("SELECT * FROM progress WHERE kind=? AND key=?", (kind, key))
+
+    def save(self, kind: str, key: str, position, duration, finished: bool, updated_at: float | None,
+             device: str | None, player: str | None, source: str) -> tuple[dict, bool]:
+        """Keeps the save unless what's kept is newer. Answers what's kept, and whether it changed."""
+        now = self.clock()
+        stamp = min(updated_at, now) if updated_at else now
+        old = self.row(kind, key)
+        if old is not None and old["updated_at"] > stamp:
+            return self.shape(old), False
+        if duration is None and old is not None:
+            duration = old["duration"]
+        self.db.execute(
+            "INSERT INTO progress(kind, key, position, duration, finished, updated_at, device, player, source) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE SET position=excluded.position, "
+            "duration=excluded.duration, finished=excluded.finished, updated_at=excluded.updated_at, "
+            "device=excluded.device, player=excluded.player, source=excluded.source",
+            (kind, key, position, duration, 1 if finished else 0, stamp, device, player, source))
+        record = self.get(kind, key)
+        if self.events is not None:
+            self.events.flash("progress", record)
+        return record, True
+
+    def since(self, since: float, limit: int) -> tuple[list[dict], bool]:
+        rows = self.db.all("SELECT * FROM progress WHERE updated_at >= ? ORDER BY updated_at, kind, key LIMIT ?",
+                           (since, limit + 1))
+        return [self.shape(r) for r in rows[:limit]], len(rows) > limit
+
+    def continue_watching(self, limit: int) -> list[dict]:
+        rows = self.db.all("SELECT * FROM progress WHERE kind='youtube' AND finished=0 AND position >= 10 "
+                           "AND (duration IS NULL OR position < duration - 1) ORDER BY updated_at DESC LIMIT ?",
+                           (limit,))
+        return [self.shape(r) for r in rows]
+
+    # what the coordinator wrote, or would have
+
+    def note_write(self, target: str, key: str, what: str, mode: str, result: str | None) -> None:
+        self.db.execute("INSERT INTO progress_writes(at, target, key, what, mode, result) VALUES(?, ?, ?, ?, ?, ?)",
+                        (self.clock(), target, key, what, mode, result))
+        self.db.execute("DELETE FROM progress_writes WHERE id <= (SELECT MAX(id) FROM progress_writes) - ?",
+                        (WRITES_KEPT,))
+
+    def writes(self, limit: int = 50) -> list:
+        return self.db.all("SELECT * FROM progress_writes ORDER BY id DESC LIMIT ?", (limit,))
+
+
+class Progress(threading.Thread):
+    """Takes saves in, decides watched, and writes them to the other servers (or logs that it would)."""
+
+    def __init__(self, store: ProgressStore, links: LinkIndex, connections: Connections, ta,
+                 stopping: threading.Event, say=None, clock=time.time):
+        super().__init__(name="progress", daemon=True)
+        self.store = store
+        self.db = store.db
+        self.links = links
+        self.connections = connections
+        self.ta = ta
+        self.stopping = stopping
+        self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
+        self.clock = clock
+        self.work: queue.Queue = queue.Queue(maxsize=5000)
+        self.pending: dict[tuple, dict] = {}       # (target, key) -> the latest write wanted
+        self.pending_lock = threading.Lock()
+        self.last_written: dict[tuple, tuple] = {}  # (target, key) -> (position, finished, monotonic time)
+        self.echoes: dict[str, tuple] = {}          # Jellyfin item -> (ticks, played, monotonic time)
+        self.jf_seen: dict[str, tuple] = {}         # Jellyfin item -> (ticks, played) last told
+        self.archiver_items_seen: dict[int, str] = {}
+        self.next_archiver = 0.0
+        self.state = {"archiver": {"error": None, "read": None}}
+        self.archiver_features = lambda: []   # the archiver link's ping features, set where it's started
+
+    # -- settings ---------------------------------------------------------------------------
+
+    def mode(self) -> str:
+        value = self.db.get_meta("progress_mode")
+        return value if value in MODES else DEFAULT_MODE
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(mode)
+        self.db.set_meta("progress_mode", mode)
+        if mode != "off" and not self.db.get_meta("archiver_progress_since"):
+            self.db.set_meta("archiver_progress_since", iso(self.clock()))
+
+    def watched_left(self) -> float:
+        value = self.db.get_meta("archiver_watched_left")
+        try:
+            return float(value) if value is not None else WATCHED_LEFT_DEFAULT
+        except ValueError:
+            return WATCHED_LEFT_DEFAULT
+
+    # -- saves from the apps ---------------------------------------------------------------
+
+    def app_save(self, kind: str, key: str, body: dict, device: dict) -> dict:
+        """PUT /api/progress. `kind` is youtube or jellyfin. Raises ValueError for a bad save."""
+        position = body.get("position")
+        if not isinstance(position, (int, float)) or isinstance(position, bool) or position < 0:
+            raise ValueError("position should be a number of seconds, 0 or more")
+        duration = body.get("duration")
+        if duration is not None and (not isinstance(duration, (int, float)) or isinstance(duration, bool) or duration <= 0):
+            raise ValueError("duration should be a number of seconds above 0")
+        finished = body.get("finished")
+        if finished is not None and not isinstance(finished, bool):
+            raise ValueError("finished should be true, false or left out")
+        player = body.get("player")
+        if player is not None:
+            if not isinstance(player, (str, int)):
+                raise ValueError("player should be text")
+            player = str(player)[:64]
+        updated_at = None
+        if body.get("updated_at") is not None:
+            updated_at = parse_time(body.get("updated_at"))
+            if updated_at is None:
+                raise ValueError("updated_at should be a time with a UTC offset")
+        if kind == "youtube" and not YOUTUBE_ID.match(key):
+            raise ValueError("youtube_id should be a YouTube video ID")
+        if kind == "jellyfin":
+            row = self.links.db.one("SELECT youtube_id, jrwi_post FROM jf_items WHERE id=?", (key,))
+            if row is not None and row["youtube_id"]:
+                kind, key = "youtube", row["youtube_id"]   # TubeArchivist's copy: the video is the thing
+        if duration is None:
+            old = self.store.row(kind, key)
+            duration = old["duration"] if old is not None else None
+        if finished is None:
+            finished = bool(is_watched(float(position), duration, self.watched_left()))
+        record, changed = self.store.save(kind, key, float(position), duration, finished, updated_at,
+                                          device["name"], player, "app")
+        if changed and kind == "youtube":
+            self.plan_youtube(key, record)
+        return record
+
+    # -- deciding the writes ---------------------------------------------------------------
+
+    def want(self, target: str, key: str, job: dict) -> None:
+        with self.pending_lock:
+            self.pending[(target, key)] = job
+        try:
+            self.work.put_nowait(("write", target, key))
+        except queue.Full:
+            pass
+
+    def plan_youtube(self, youtube_id: str, record: dict, skip_jellyfin: str | None = None) -> None:
+        """A TubeArchivist video's place: to TubeArchivist and to its copies in Jellyfin."""
+        if self.mode() == "off":
+            return
+        job = {"position": record["position"], "duration": record["duration"], "finished": record["finished"],
+               "updated_at": record["updated_at"]}
+        self.want("tubearchivist", youtube_id, job)
+        for entry in self.links.db.all("SELECT id FROM jf_items WHERE youtube_id=?", (youtube_id,)):
+            if entry["id"] != skip_jellyfin:
+                self.want("jellyfin", entry["id"], job)
+
+    # -- JRWI, from the archiver -----------------------------------------------------------
+
+    def archiver(self) -> Archiver | None:
+        config = self.connections.archiver()
+        return Archiver(config["url"], config["token"]) if config else None
+
+    def read_archiver(self, features: list[str]) -> None:
+        if self.mode() == "off" or "progress_since" not in features:
+            return
+        client = self.archiver()
+        if client is None:
+            return
+        since = self.db.get_meta("archiver_progress_since")
+        if not since:  # the first time: what's already there isn't news
+            self.db.set_meta("archiver_progress_since", iso(self.clock()))
+            return
+        for _ in range(20):
+            answer = client.progress_since(since)
+            for item in answer.get("items") or []:
+                self.jrwi_saved(item)
+            since = answer.get("next_since") or since
+            self.db.set_meta("archiver_progress_since", since)
+            if not answer.get("more"):
+                break
+        self.state["archiver"].update(error=None, read=self.clock())
+
+    def jrwi_saved(self, item: dict) -> None:
+        item_id = item.get("item_id")
+        stamp = item.get("updated_at")
+        if not isinstance(item_id, int) or self.archiver_items_seen.get(item_id) == stamp:
+            return  # asked again with next_since: already handled
+        self.archiver_items_seen[item_id] = stamp
+        if len(self.archiver_items_seen) > 5000:
+            self.archiver_items_seen.clear()
+        if item.get("device") == DEVICE:
+            return  # the coordinator's own save, back again
+        finished = bool(item.get("finished"))
+        done_youtube: set[str] = set()
+        for version in item.get("versions") or []:
+            post_id = version.get("post_id")
+            if not isinstance(post_id, int) or version.get("position") is None:
+                continue
+            job = {"position": float(version["position"]), "duration": version.get("duration"),
+                   "finished": finished, "updated_at": stamp}
+            kind = version.get("version")
+            row = self.links.db.one("SELECT youtube_id FROM jrwi_posts WHERE post_id=?", (post_id,))
+            youtube_id = row["youtube_id"] if row else None
+            if kind == "video" and not version.get("handed_over"):
+                for entry in self.links.db.all("SELECT id FROM jf_items WHERE jrwi_post=?", (post_id,)):
+                    self.want("jellyfin", entry["id"], job)
+            elif kind in ("youtube", "video") and youtube_id and youtube_id not in done_youtube:
+                # the YouTube version, or a video handed over to TubeArchivist's copy
+                if kind == "video" and any(v.get("version") == "youtube" for v in item.get("versions") or []):
+                    continue
+                done_youtube.add(youtube_id)
+                self.want("tubearchivist", youtube_id, job)
+                for entry in self.links.db.all("SELECT id FROM jf_items WHERE youtube_id=?", (youtube_id,)):
+                    self.want("jellyfin", entry["id"], job)
+
+    # -- Jellyfin's own clients ------------------------------------------------------------
+
+    def user_data(self, entries: list[dict]) -> None:
+        """From the Jellyfin follower's thread: queued, so it never waits on a write."""
+        try:
+            self.work.put_nowait(("user_data", entries, None))
+        except queue.Full:
+            pass
+
+    def jellyfin_told(self, entries: list[dict]) -> None:
+        mode = self.mode()
+        for entry in entries:
+            item_id = str(entry.get("ItemId") or "")
+            if len(item_id) == 36 and item_id.count("-") == 4:  # a GUID written with dashes; Jellyfin's IDs have none
+                item_id = item_id.replace("-", "")
+            if not item_id:
+                continue
+            ticks = int(entry.get("PlaybackPositionTicks") or 0)
+            played = bool(entry.get("Played"))
+            before = self.jf_seen.get(item_id)
+            self.jf_seen[item_id] = (ticks, played)
+            echo = self.echoes.get(item_id)
+            if echo and echo[1] == played and abs(echo[0] - ticks) <= 20_000_000 \
+                    and time.monotonic() - echo[2] < ECHO_SECONDS:
+                continue  # the coordinator's own write
+            if before is None or before == (ticks, played):
+                # Nothing moved, or first heard of since the coordinator started: a play starting
+                # tells the old place again with a new time, which isn't news.
+                continue
+            row = self.links.db.one("SELECT * FROM jf_items WHERE id=?", (item_id,))
+            if row is not None and row["type"] == "Series":
+                continue
+            stamp = parse_time(entry.get("LastPlayedDate")) or self.clock()
+            position = ticks / 10_000_000
+            if row is not None and row["jrwi_post"] is not None:
+                if mode == "off":
+                    continue
+                if played:
+                    continue  # Jellyfin's 90% mark isn't the archive's; mark watched in the apps
+                body = {"position": position, "updated_at": iso(stamp), "device": DEVICE}
+                if before[1] and not played and ticks == 0:
+                    body["finished"] = False  # marked unplayed in Jellyfin
+                self.want("archiver", str(row["jrwi_post"]), {"body": body})
+                continue
+            duration = self.item_duration(item_id)
+            kind, key = ("youtube", row["youtube_id"]) if row is not None and row["youtube_id"] else ("jellyfin", item_id)
+            finished = played or bool(is_watched(position, duration, self.watched_left()))
+            if played:
+                position = duration or position
+            record, changed = self.store.save(kind, key, position, duration, finished, stamp, "Jellyfin", None,
+                                              "jellyfin")
+            if changed and kind == "youtube":
+                self.plan_youtube(key, record, skip_jellyfin=item_id)
+
+    def item_duration(self, item_id: str) -> float | None:
+        config = self.connections.jellyfin()
+        if not config:
+            return None
+        try:
+            items = Jellyfin(config["url"], config["token"], config["device_id"], config["user_id"]).items([item_id])
+        except JellyfinError:
+            return None
+        ticks = (items[0].get("RunTimeTicks") if items else None) or 0
+        return ticks / 10_000_000 if ticks else None
+
+    # -- writing ---------------------------------------------------------------------------
+
+    def write(self, target: str, key: str) -> None:
+        with self.pending_lock:
+            job = self.pending.pop((target, key), None)
+        if job is None:
+            return
+        mode = self.mode()
+        if mode == "off":
+            return
+        if target != "archiver":
+            last = self.last_written.get((target, key))
+            position = job["position"]
+            if last and last[1] == job["finished"] and abs(last[0] - position) < MIN_MOVE \
+                    and time.monotonic() - last[2] < MIN_GAP:
+                return
+        what = self.describe(target, job)
+        if mode == "log":
+            self.store.note_write(target, key, what, mode, None)
+            if target != "archiver":
+                self.last_written[(target, key)] = (job["position"], job["finished"], time.monotonic())
+            return
+        try:
+            if target == "tubearchivist":
+                self.write_ta(key, job)
+            elif target == "jellyfin":
+                self.write_jellyfin(key, job)
+            else:
+                self.write_archiver(int(key), job)
+            self.store.note_write(target, key, what, mode, "ok")
+            if target != "archiver":
+                self.last_written[(target, key)] = (job["position"], job["finished"], time.monotonic())
+        except Exception as err:  # noqa: BLE001 - one failed write doesn't stop the others
+            self.store.note_write(target, key, what, mode, f"failed: {err}")
+            log.info("Progress: writing to %s failed: %s", target, err)
+
+    @staticmethod
+    def describe(target: str, job: dict) -> str:
+        if target == "archiver":
+            body = job["body"]
+            text = f"place {clock_text(body['position'])}"
+            if "finished" in body:
+                text += ", not watched"
+            return text
+        if job["finished"]:
+            return "watched"
+        text = f"place {clock_text(job['position'])}"
+        if target == "tubearchivist":
+            held = ta_hold(job["position"], job["duration"])
+            if held < job["position"]:
+                text += f" (held at {clock_text(held)}, short of TubeArchivist's own rule)"
+        return text + ", not watched"
+
+    def write_ta(self, youtube_id: str, job: dict) -> None:
+        if self.ta is None or not self.ta.has_token():
+            raise RuntimeError("no TubeArchivist token")
+        last = self.last_written.get(("tubearchivist", youtube_id))
+        if job["finished"]:
+            self.ta.set_watched(youtube_id, True)
+            return
+        if last is None or last[1]:
+            # Taking the mark off (a rewatch), or not knowing: TubeArchivist keeps a watched
+            # video's mark whatever place it's sent.
+            self.ta.set_watched(youtube_id, False)
+        self.ta.set_progress(youtube_id, ta_hold(job["position"], job["duration"]))
+
+    def write_jellyfin(self, item_id: str, job: dict) -> None:
+        config = self.connections.jellyfin()
+        if not config:
+            raise RuntimeError("not signed in to Jellyfin")
+        client = Jellyfin(config["url"], config["token"], config["device_id"], config["user_id"])
+        when = job.get("updated_at") or iso(self.clock())
+        ticks = 0 if job["finished"] else int(round(job["position"] * 10_000_000))
+        self.echoes[item_id] = (ticks, bool(job["finished"]), time.monotonic())
+        client.set_user_data(item_id, job["position"], bool(job["finished"]), when)
+
+    def write_archiver(self, post_id: int, job: dict) -> None:
+        client = self.archiver()
+        if client is None:
+            raise RuntimeError("the archiver isn't set up")
+        client.save_progress(post_id, job["body"])
+
+    # -- the thread ------------------------------------------------------------------------
+
+    def run(self) -> None:
+        while not self.stopping.is_set():
+            now = time.monotonic()
+            if now >= self.next_archiver:
+                self.next_archiver = now + ARCHIVER_EVERY
+                try:
+                    self.read_archiver(self.archiver_features())
+                except ArchiverError as err:
+                    if self.state["archiver"]["error"] != str(err):
+                        log.info("Progress: reading the archiver's saves: %s", err)
+                    self.state["archiver"]["error"] = str(err)
+                except Exception:  # noqa: BLE001
+                    log.exception("Progress: reading the archiver's saves went wrong")
+            try:
+                kind, a, b = self.work.get(timeout=max(0.1, self.next_archiver - time.monotonic()))
+            except queue.Empty:
+                continue
+            try:
+                if kind == "write":
+                    self.write(a, b)
+                elif kind == "user_data":
+                    self.jellyfin_told(a)
+            except Exception:  # noqa: BLE001
+                log.exception("Progress: a change went wrong")
+
+    def drain(self) -> None:
+        """For tests: do what's queued now."""
+        while True:
+            try:
+                kind, a, b = self.work.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "write":
+                self.write(a, b)
+            elif kind == "user_data":
+                self.jellyfin_told(a)

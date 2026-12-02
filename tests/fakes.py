@@ -77,6 +77,8 @@ class FakeTA:
                                          "shorts_channel_size": 50, "auto_start": False}}
         self.channels: list[dict] = []
         self.videos: dict[str, dict] = {}
+        self.progress_posts: list[tuple[str, float]] = []
+        self.watched_posts: list[tuple[str, bool]] = []
         self.queue: dict[str, dict] = {}
         self.tasks: dict[str, dict] = {}
         self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
@@ -180,6 +182,28 @@ class FakeTA:
             return 404, {"error": "file not found"}
         if path == "/api/task/by-name/" and method == "GET":
             return 200, list(self.task_results)
+        if len(parts) == 4 and parts[:2] == ["api", "video"] and parts[3] == "progress" and method == "POST":
+            # VideoProgressView: a place over 5 seconds is kept; past calc_is_watched it's marked watched
+            video = self.videos.get(parts[2])
+            if video is None:
+                return 404, {"error": "video not found"}
+            position = float((body or {}).get("position") or 0)
+            self.progress_posts.append((parts[2], position))
+            player = video.setdefault("player", {"watched": False, "duration": video.get("duration", 0)})
+            if not player["watched"] and ta_watched(player.get("duration") or 0, position):
+                player["watched"] = True
+            if position > 5:
+                player["position"] = position
+            return 200, {"youtube_id": parts[2], "position": position, "watched": player["watched"]}
+        if path == "/api/watched/" and method == "POST":
+            video = self.videos.get((body or {}).get("id"))
+            if video is None:
+                return 400, {"error": "not found"}
+            self.watched_posts.append((body["id"], body["is_watched"]))
+            player = video.setdefault("player", {"watched": False, "duration": video.get("duration", 0)})
+            player["watched"] = bool(body["is_watched"])
+            player.pop("position", None)
+            return 200, body
         if path == "/api/ping/":
             return 200, {"response": "pong", "user": 1, "version": "v0.6.0", "ta_update": None}
         if path == "/api/appsettings/config/":
@@ -314,6 +338,14 @@ class FakeYouTube:
 JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(64) + b"\xff\xd9"   # enough of a JPEG to pass as one
 
 
+def ta_watched(duration: float, position: float) -> bool:
+    """TubeArchivist's calc_is_watched (common/src/helper.py)."""
+    if not duration or duration <= 0:
+        return False
+    threshold = 0.5 if duration < 60 else (1 - 180 / duration if duration > 900 else 0.9)
+    return position >= duration * threshold
+
+
 class _JsonFake:
     """A small JSON server: subclasses answer route(method, path, query, body, headers)."""
 
@@ -356,6 +388,12 @@ class _JsonFake:
             def do_POST(self):
                 self._go("POST")
 
+            def do_PUT(self):
+                self._go("PUT")
+
+            def do_DELETE(self):
+                self._go("DELETE")
+
         self.server = _Server(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -387,7 +425,9 @@ class FakeArchiver(_JsonFake):
         self.token = token
         self.features = features if features is not None else ["event_ids", "coordinator_token"]
         self.events: list[dict] = []
-        self.archive: dict[int, dict] = {}       # post ID -> Post, as GET /api/posts/{id} gives it
+        self.archive: dict[int, dict] = {}
+        self.progress_items: list[dict] = []     # what GET /api/progress?since= gives, oldest first
+        self.saves: list[tuple[int, dict]] = []  # PUT /api/progress/{post}       # post ID -> Post, as GET /api/posts/{id} gives it
 
     def add_post(self, post_id: int, item_id: int, version: str, *, youtube_id: str | None = None,
                  archived: bool = False, handed_over: dict | None = None, show: str = "riptide",
@@ -408,6 +448,15 @@ class FakeArchiver(_JsonFake):
         if path == "/api/status":
             return 200, {"ok": True}
         parts = [p for p in path.split("/") if p]
+        if path == "/api/progress" and method == "GET":
+            since = query.get("since") or ""
+            items = [i for i in self.progress_items if i["updated_at"] >= since]
+            limit = int(query.get("limit") or 200)
+            return 200, {"items": items[:limit], "more": len(items) > limit,
+                         "next_since": items[:limit][-1]["updated_at"] if items else since}
+        if parts[:2] == ["api", "progress"] and len(parts) == 3 and method == "PUT":
+            self.saves.append((int(parts[2]), dict(body or {})))
+            return 200, {"post_id": int(parts[2]), **(body or {})}
         if path == "/api/posts":
             posts = sorted(self.archive.values(), key=lambda p: p["id"])
             if query.get("youtube_id"):
@@ -451,6 +500,7 @@ class FakeJellyfin(_JsonFake):
         self.sockets: list = []
         self.socket_headers: list[dict] = []
         self.received: list[dict] = []
+        self.user_data: dict[str, dict] = {}
         self.ws_server = None
 
     def start(self) -> "FakeJellyfin":
@@ -525,4 +575,10 @@ class FakeJellyfin(_JsonFake):
             return 200, {"Items": items[start:start + int(query.get("limit") or 100)], "TotalRecordCount": len(items)}
         if path == "/Library/Media/Updated" and method == "POST":
             return 204, None
+        if path.startswith("/UserItems/") and path.endswith("/UserData") and method == "POST":
+            item_id = path.split("/")[2]
+            if item_id not in self.items:
+                return 404, None
+            self.user_data[item_id] = dict(body or {})
+            return 200, {**(body or {}), "ItemId": item_id}
         return 404, None

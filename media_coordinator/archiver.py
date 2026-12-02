@@ -132,6 +132,14 @@ class Archiver:
             raise
         return answer if isinstance(answer, dict) else None
 
+    def progress_since(self, since: str, limit: int = 200) -> dict:
+        """GET /api/progress?since= (v0.35): episodes saved at or after a time, each with every version's place."""
+        answer = self._request("GET", "/api/progress", {"since": since, "limit": str(limit)})
+        return answer if isinstance(answer, dict) else {"items": [], "more": False, "next_since": since}
+
+    def save_progress(self, post_id: int, body: dict) -> dict:
+        return self._request("PUT", f"/api/progress/{int(post_id)}", body=body) or {}
+
     def seen(self, youtube_ids: list[str]) -> None:
         self._request("POST", "/api/tubearchivist/seen",
                       body={"videos": [{"youtube_id": video_id, "change": "new"} for video_id in youtube_ids]})
@@ -177,6 +185,9 @@ class ArchiverLink(threading.Thread):
             self.say("info", "The archiver answers again")
         self.state.update(ok=True, version=ping.get("version"), features=list(ping.get("features") or []),
                           error=None, checked=time.time())
+        left = ping.get("watched_left")
+        if isinstance(left, (int, float)) and left >= 0:  # kept, so the rule holds while the archiver is down
+            self.db.set_meta("archiver_watched_left", str(float(left)))
         self._ping_at = time.monotonic()
 
     def send_seen(self, client: Archiver) -> None:

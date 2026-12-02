@@ -158,6 +158,17 @@ class TubeArchivist:
             return None
         return self._expect(status, body, "looking up a video")
 
+    def set_progress(self, video_id: str, position: float) -> dict:
+        """POST /api/video/<id>/progress/: TubeArchivist keeps a place over 5 seconds, and marks the
+        video watched itself once the place passes its own rule (calc_is_watched)."""
+        status, body = self._request("POST", f"/api/video/{quote(video_id)}/progress/", body={"position": position})
+        return self._expect(status, body, "saving a place") or {}
+
+    def set_watched(self, video_id: str, watched: bool) -> None:
+        """POST /api/watched/: marks a video watched or not; either way its kept place is dropped."""
+        status, body = self._request("POST", "/api/watched/", body={"id": video_id, "is_watched": watched})
+        self._expect(status, body, "marking a video watched" if watched else "taking a watched mark off")
+
     def thumbnail(self, video_id: str) -> tuple[bytes, str] | None:
         """The thumbnail TubeArchivist keeps for a video in its library, with its type; None if it has none."""
         status, raw, content_type = self._exchange("GET", f"/media/thumb/video/{quote(video_id)}.jpg",

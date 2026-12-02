@@ -221,9 +221,10 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None):
+                 push=None, progress=None):
         self.connections = connections
         self.push = push
+        self.progress = progress
         self.jellyfin = jellyfin
         self.archiver = archiver
         self.ntfy = ntfy
@@ -233,6 +234,8 @@ class Services:
         extra = ["links"] if self.links is not None else []
         if self.push is not None:
             extra.append("unified_push")
+        if self.progress is not None:
+            extra.append("progress")
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
         if self.jellyfin is not None and self.connections.jellyfin():
@@ -423,6 +426,41 @@ class Page:
             "</div></section>")
         return self.document("Settings · Media coordinator", body, self.subnav())
 
+    def progress_panel(self) -> str:
+        hub = self.services.progress
+        if hub is None:
+            return ""
+        mode = hub.mode()
+        labels = {"off": ("Off", "Saves from the apps are kept, and nothing is written anywhere."),
+                  "log": ("Log only", "Every write the coordinator would make is listed below, and none is made. "
+                                      "The apps keep writing themselves."),
+                  "on": ("On", "The coordinator writes places and watched marks to TubeArchivist, Jellyfin and "
+                               "the archiver, and the apps stop writing them themselves.")}
+        choices = "".join(
+            f"<label class=\"check\"><input type=\"radio\" name=\"mode\" value=\"{key}\" "
+            f"{'checked' if key == mode else ''}> <span><b>{label}</b>: {esc(text)}</span></label>"
+            for key, (label, text) in labels.items())
+        now = self.watcher.now()
+        rows = hub.store.writes(30)
+        targets = {"tubearchivist": "TubeArchivist", "jellyfin": "Jellyfin", "archiver": "The archiver"}
+        if rows:
+            listed = "".join(
+                f"<li><span class=\"muted\">{esc(ago(r['at'], now))}</span> "
+                f"{esc(targets.get(r['target'], r['target']))} <code>{esc(r['key'])}</code>: {esc(r['what'])}"
+                + (" <em class=\"muted\">(not made: log only)</em>" if r["mode"] == "log" else "")
+                + (f" <span class=\"bad\">{esc(r['result'])}</span>" if r["result"] and r["result"] != "ok" else "")
+                + "</li>" for r in rows)
+            written = f"<h3>Latest writes</h3><ul class=\"plain writes\">{listed}</ul>"
+        else:
+            written = "<p class=\"hint\">No writes yet.</p>"
+        rule = hub.watched_left()
+        return ("<div class=\"panel\"><h2>Progress</h2>"
+                "<form method=\"post\" action=\"settings/progress\" class=\"stack\">"
+                f"<fieldset><legend>Writing to the other servers</legend>{choices}</fieldset>"
+                "<button>Save</button></form>"
+                f"<p class=\"hint\">Watched when {rule:.0f} seconds or less are left (or the last 5% of something "
+                "shorter), the archive's rule from its Settings.</p>" + written + "</div>")
+
     def links_panel(self) -> str:
         linker = self.services.links
         if linker is None:
@@ -541,6 +579,7 @@ class Page:
             "<button>Save</button></form>"
             "<p class=\"hint\">Anyone who knows a topic on ntfy.sh can read it, so pick a long random name, "
             "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p></div>")
+        parts.append(self.progress_panel())
         parts.append(self.links_panel())
         return "".join(parts)
 
@@ -1080,6 +1119,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.api_error(403, "other_site", "Refused: sent from another site")
         elif path == "/api/push":
             self.api_push(method)
+        elif path == "/api/progress" and method == "PUT":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_progress_put(device)
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -1116,7 +1159,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.post_password(form, session_id)
             return
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
-                                                                                     "links"):
+                                                                                     "links", "progress"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
@@ -1261,6 +1304,16 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 flash = ("ok", "Saved." if url else "Notifications are off.")
             except NtfyError as err:
                 flash = ("bad", str(err).capitalize() + ".")
+        elif what == "progress":
+            if services.progress is None:
+                flash = ("bad", "Progress isn't running.")
+            elif form.get("mode") not in ("off", "log", "on"):
+                flash = ("bad", "Choose one.")
+            else:
+                services.progress.set_mode(form["mode"])
+                self.watcher.say("info", f"Progress writes set to {form['mode']} on the Settings page")
+                flash = ("ok", {"off": "Progress writes are off.", "log": "Writes are listed, not made.",
+                                "on": "The coordinator now writes progress."}[form["mode"]])
         elif what == "links":
             if services.links is None:
                 flash = ("bad", "The link table isn't running.")

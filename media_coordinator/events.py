@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import threading
@@ -35,6 +36,8 @@ class Events:
         self.changed = threading.Condition()
         self.added = 0
         self.listeners: list = []   # called with each new event (ntfy, the archiver link); must not block
+        self.flashes: collections.deque = collections.deque(maxlen=500)
+        self.flash_seq = 0
         db.connect().executescript(SCHEMA)
 
     def listen(self, callback) -> None:
@@ -96,6 +99,22 @@ class Events:
         """Block until an event is added after counter() gave `counter` (or `timeout` seconds pass)."""
         with self.changed:
             self.changed.wait_for(lambda: self.added != counter, timeout)
+
+    def flash(self, kind: str, data: dict) -> None:
+        """A message for the streams that isn't kept and has no ID (progress saves come every few seconds)."""
+        with self.changed:
+            self.flash_seq += 1
+            self.flashes.append((self.flash_seq, kind, data))
+            self.added += 1
+            self.changed.notify_all()
+
+    def flashes_after(self, seq: int) -> list[tuple[int, str, dict]]:
+        with self.changed:
+            return [f for f in self.flashes if f[0] > seq]
+
+    def flash_cursor(self) -> int:
+        with self.changed:
+            return self.flash_seq
 
     def wake(self) -> None:
         with self.changed:
