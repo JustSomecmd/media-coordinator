@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timezone
@@ -33,7 +34,11 @@ class Events:
         self.clock = clock
         self.changed = threading.Condition()
         self.added = 0
+        self.listeners: list = []   # called with each new event (ntfy, the archiver link); must not block
         db.connect().executescript(SCHEMA)
+
+    def listen(self, callback) -> None:
+        self.listeners.append(callback)
 
     def add(self, type_: str, data: dict) -> int:
         cursor = self.db.execute("INSERT INTO events(at, type, data) VALUES(?, ?, ?)",
@@ -44,6 +49,13 @@ class Events:
             self.changed.notify_all()
         if prune:
             self.prune()
+        if self.listeners:
+            event = self.shape(self.db.one("SELECT * FROM events WHERE id=?", (cursor.lastrowid,)))
+            for callback in self.listeners:
+                try:
+                    callback(event)
+                except Exception:  # one listener's trouble mustn't lose the event for the others
+                    logging.getLogger("media_coordinator").exception("event listener failed")
         return cursor.lastrowid
 
     def prune(self) -> None:

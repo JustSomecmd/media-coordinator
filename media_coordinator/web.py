@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -21,7 +22,11 @@ from .api import APP_STREAM_LIMIT, ApiMixin
 from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
+from .archiver import Archiver, ArchiverError, ArchiverUnauthorized
+from .connections import NTFY_TYPES, Connections
 from .devices import KINDS, Devices
+from .jellyfin import Jellyfin, JellyfinError
+from .notify import NtfyError, send as ntfy_send, split_topic
 from .events import Events
 from .ta import TAError, TAUnreachable, TubeArchivist
 from .watcher import STATUS_LABELS, Watcher, parse_time
@@ -212,9 +217,29 @@ def flash_html(flash: tuple[str, str] | None) -> str:
     return f"<p class=\"note {esc(tone)}\" role=\"status\">{esc(text)}</p>"
 
 
+class Services:
+    """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
+
+    def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None):
+        self.connections = connections
+        self.jellyfin = jellyfin
+        self.archiver = archiver
+        self.ntfy = ntfy
+
+    def features(self, ta_ready: bool) -> list[str]:
+        extra = []
+        if ta_ready:
+            extra += ["ta_blocked", "subscription_events"]
+        if self.jellyfin is not None and self.connections.jellyfin():
+            extra.append("jellyfin_events")
+        return extra
+
+
 class Page:
-    def __init__(self, cfg: Config, db: DB, watcher: Watcher, auth: Auth, devices: Devices):
+    def __init__(self, cfg: Config, db: DB, watcher: Watcher, auth: Auth, devices: Devices,
+                 services: Services | None = None):
         self.cfg, self.db, self.watcher, self.auth, self.devices = cfg, db, watcher, auth, devices
+        self.services = services or Services(Connections(db))
 
     def ta_link(self, path: str) -> str | None:
         return f"{self.cfg.ta_public_url}{path}" if self.cfg.ta_public_url else None
@@ -386,11 +411,101 @@ class Page:
             "<p class=\"hint\">On TubeArchivist's Settings → Application page, under Integrations. It has to be an "
             "admin's, as only admins may add to the download queue. "
             f"The watcher reaches TubeArchivist at <code>{esc(self.cfg.ta_url)}</code> (<code>TA_URL</code>).</p></div>"
+            + self.connection_panels() +
             f"<div class=\"panel\"><h2>Password</h2>{password}</div>"
             "<div class=\"panel\"><h2>Log out</h2>"
             "<form method=\"post\" action=\"logout\"><button class=\"quiet\">Log out of this browser</button></form>"
             "</div></section>")
         return self.document("Settings · Media coordinator", body, self.subnav())
+
+    def connection_panels(self) -> str:
+        services = self.services
+        conns = services.connections
+        parts = []
+
+        # Jellyfin
+        jf = conns.jellyfin()
+        state = services.jellyfin.state if services.jellyfin else {}
+        if jf:
+            live = ("<span class=\"ok\">live connection open</span>" if state.get("connected") else
+                    f"<span class=\"bad\">{esc(state.get('error') or 'connecting…')}</span>")
+            now_text = (f"<p>Signed in as <b>{esc(jf['user_name'] or '?')}</b> at <code>{esc(jf['url'])}</code>"
+                        f"{' (Jellyfin ' + esc(state['server']) + ')' if state.get('server') else ''}: {live}.</p>"
+                        "<form method=\"post\" action=\"settings/jellyfin/signout\"><button class=\"quiet\">"
+                        "Sign out</button></form>")
+        else:
+            now_text = "<p>Not signed in. New items in Jellyfin aren't followed.</p>"
+        parts.append(
+            "<div class=\"panel\"><h2>Jellyfin</h2>" + now_text +
+            "<form method=\"post\" action=\"settings/jellyfin\" class=\"stack\">"
+            f"<label>Address<input type=\"text\" name=\"url\" value=\"{esc(conns.jellyfin_url() or '')}\" "
+            "placeholder=\"http://jellyfin:8096\" spellcheck=\"false\" required></label>"
+            "<label>User name<input type=\"text\" name=\"username\" autocomplete=\"off\" required></label>"
+            "<label>Password<input type=\"password\" name=\"password\" autocomplete=\"off\"></label>"
+            "<button>Sign in</button></form>"
+            "<p class=\"hint\">The coordinator signs in as this user and keeps only the session's token, not the "
+            "password; Jellyfin lists it under Devices as <i>media-coordinator</i>. A user's session is needed, "
+            "as Jellyfin tells only users' sessions about new items.</p></div>")
+
+        # the archiver
+        ar = conns.archiver()
+        astate = services.archiver.state if services.archiver else {}
+        if ar:
+            if astate.get("ok"):
+                features = astate.get("features") or []
+                missing = [f for f in ("tubearchivist_seen", "event_ids") if f not in features]
+                status = (f"<span class=\"ok\">archiver {esc(astate.get('version') or '')} takes the token</span>"
+                          + (f"; it doesn't have {esc(', '.join(missing))} yet" if missing else ""))
+            elif astate.get("error"):
+                status = f"<span class=\"bad\">{esc(astate['error'])}</span>"
+            else:
+                status = "checking…"
+            now_text = (f"<p>At <code>{esc(ar['url'])}</code>: {status}.</p>"
+                        "<form method=\"post\" action=\"settings/archiver/forget\"><button class=\"quiet\">"
+                        "Forget the token</button></form>")
+        else:
+            now_text = "<p>Not set. The archiver isn't told of TubeArchivist downloads.</p>"
+        parts.append(
+            "<div class=\"panel\"><h2>JRWI archiver</h2>" + now_text +
+            "<form method=\"post\" action=\"settings/archiver\" class=\"stack\">"
+            f"<label>Address<input type=\"text\" name=\"url\" value=\"{esc(conns.archiver_url() or '')}\" "
+            "placeholder=\"http://jrwi-archiver:8090\" spellcheck=\"false\" required></label>"
+            "<label>The coordinator's token<input type=\"password\" name=\"token\" autocomplete=\"off\" "
+            "spellcheck=\"false\" placeholder=\"leave empty to keep the saved one\"></label>"
+            "<label>Where Jellyfin sees the archiver's Jellyfin folder<input type=\"text\" name=\"media_path\" "
+            f"value=\"{esc(conns.media_path() or '')}\" placeholder=\"/media/jrwi/videos\" spellcheck=\"false\"></label>"
+            "<button>Check and save</button></form>"
+            "<p class=\"hint\">Make the token on the archiver's Settings page, as its second token, for the "
+            "coordinator. The folder is the archiver's <code>JRWI_MEDIA</code> as Jellyfin's container mounts it; "
+            "with it, files the archiver changes are rescanned in Jellyfin at once.</p></div>")
+
+        # ntfy
+        nt = conns.ntfy()
+        nstate = services.ntfy.state if services.ntfy else {}
+        types = conns.ntfy_types()
+        checks = "".join(
+            f"<label class=\"check\"><input type=\"checkbox\" name=\"type_{key}\" "
+            f"{'checked' if key in types else ''}> {esc(label)}</label>" for key, label in NTFY_TYPES.items())
+        if nt:
+            sent = (f" <span class=\"bad\">{esc(nstate['error'])}</span>" if nstate.get("error") else "")
+            now_text = (f"<p>Sending to <code>{esc(nt['url'])}</code>"
+                        f"{' with an access token' if nt['token'] else ''}.{sent}</p>"
+                        "<form method=\"post\" action=\"settings/ntfy/test\"><button class=\"quiet\">"
+                        "Send a test</button></form>")
+        else:
+            now_text = "<p>Off. Apps hear of events on the stream while they run; ntfy reaches the phone when its app is closed.</p>"
+        parts.append(
+            "<div class=\"panel\"><h2>Notifications (ntfy)</h2>" + now_text +
+            "<form method=\"post\" action=\"settings/ntfy\" class=\"stack\">"
+            f"<label>Topic address<input type=\"text\" name=\"url\" value=\"{esc(nt['url'] if nt else '')}\" "
+            "placeholder=\"https://ntfy.sh/a-long-random-topic\" spellcheck=\"false\"></label>"
+            "<label>Access token<input type=\"password\" name=\"token\" autocomplete=\"off\" "
+            "placeholder=\"optional; leave empty to keep the saved one\"></label>"
+            f"<fieldset><legend>Send when</legend>{checks}</fieldset>"
+            "<button>Save</button></form>"
+            "<p class=\"hint\">Anyone who knows a topic on ntfy.sh can read it, so pick a long random name, "
+            "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p></div>")
+        return "".join(parts)
 
     def subnav(self) -> str:
         return ("<a class=\"button quiet\" href=\"./\">Back to the coordinator</a>"
@@ -496,8 +611,26 @@ class Page:
         else:
             reader_body = f"<b class=\"bad\">Quiet</b><span>last asked {esc(ago(reader['seen'], now))}</span>"
 
+        conns = self.services.connections
+        if not conns.jellyfin():
+            jf_body = "<b>Not signed in</b><span><a href=\"settings\">Settings</a></span>"
+        elif self.services.jellyfin and self.services.jellyfin.state.get("connected"):
+            jf_body = "<b class=\"ok\">Live</b><span>new items are announced</span>"
+        else:
+            error = (self.services.jellyfin.state.get("error") if self.services.jellyfin else None) or "connecting"
+            jf_body = f"<b class=\"bad\">Not connected</b><span>{esc(_short(error, 60))}</span>"
+        astate = self.services.archiver.state if self.services.archiver else {}
+        if not conns.archiver():
+            ar_body = "<b>Not set</b><span><a href=\"settings\">Settings</a></span>"
+        elif astate.get("ok"):
+            ar_body = f"<b class=\"ok\">Connected</b><span>archiver {esc(astate.get('version') or '')}</span>"
+        elif astate.get("ok") is False:
+            ar_body = f"<b class=\"bad\">Unreachable</b><span>{esc(_short(astate.get('error') or '', 60))}</span>"
+        else:
+            ar_body = "<b>Checking</b><span></span>"
+
         cards = [("TubeArchivist", ta_body), ("Watching", watching), ("Feeds", poll),
-                 ("Downloads", auto), ("Feed reader", reader_body)]
+                 ("Downloads", auto), ("Feed reader", reader_body), ("Jellyfin", jf_body), ("Archiver", ar_body)]
         html = "<section class=\"cards\">" + "".join(
             f"<div class=\"card\"><h3>{esc(title)}</h3>{body}</div>" for title, body in cards) + "</section>"
 
@@ -926,6 +1059,9 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if path == "/settings/password":
             self.post_password(form, session_id)
             return
+        if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy"):
+            self.post_connection(path[len("/settings/"):], form, session_id)
+            return
         if path.startswith("/devices/"):
             self.post_devices(path, form, session_id)
             return
@@ -1012,6 +1148,81 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             return
         self.redirect("", self.cookie(self.auth.new_session()))
 
+    def post_connection(self, what: str, form: dict, session_id: str | None) -> None:
+        conns = self.page.services.connections
+        services = self.page.services
+        flash = None
+        if what == "jellyfin":
+            url = form.get("url", "").strip().rstrip("/")
+            if not re.match(r"^https?://[^\s/]+", url):
+                flash = ("bad", "The address should start with http:// or https://")
+            else:
+                try:
+                    answer = Jellyfin(url, None, conns.device_id()).sign_in(form.get("username", "").strip(),
+                                                                           form.get("password", ""))
+                    conns.set_jellyfin(url, answer["token"], answer["user_id"], answer["user_name"])
+                    flash = ("ok", f"Signed in to Jellyfin as {answer['user_name']}.")
+                    self.watcher.say("info", f"Signed in to Jellyfin as {answer['user_name']} on the Settings page")
+                except JellyfinError as err:
+                    flash = ("bad", str(err))
+        elif what == "jellyfin/signout":
+            conns.clear_jellyfin()
+            flash = ("ok", "Signed out of Jellyfin. Its session stays listed under Devices in Jellyfin until removed there.")
+        elif what == "archiver":
+            url = form.get("url", "").strip().rstrip("/")
+            token = form.get("token", "").strip() or (conns.archiver() or {}).get("token")
+            media_path = form.get("media_path", "").strip()
+            if not re.match(r"^https?://[^\s/]+", url):
+                flash = ("bad", "The address should start with http:// or https://")
+            elif not token:
+                flash = ("bad", "Paste the token made for the coordinator on the archiver's Settings page.")
+            elif media_path and not media_path.startswith("/"):
+                flash = ("bad", "The folder should be a full path, starting with /")
+            else:
+                try:
+                    ping = Archiver(url, token).check_token()
+                    conns.set_archiver(url, token)
+                    conns.set_media_path(media_path or None)
+                    if services.archiver:
+                        services.archiver.poke()
+                    flash = ("ok", f"Saved: archiver {ping.get('version') or ''} takes the token.")
+                except ArchiverUnauthorized:
+                    flash = ("bad", "The archiver doesn't accept that token. Make one for the coordinator on its Settings page.")
+                except ArchiverError as err:
+                    flash = ("bad", str(err))
+        elif what == "archiver/forget":
+            conns.clear_archiver()
+            flash = ("ok", "The archiver's token is forgotten. Take it back on the archiver's Settings page too.")
+        elif what == "ntfy":
+            url = form.get("url", "").strip()
+            types = [key for key in NTFY_TYPES if form.get(f"type_{key}")]
+            token = form.get("token", "").strip()
+            try:
+                if url:
+                    split_topic(url)
+                conns.set_ntfy(url or None, token or None, types, keep_token=not token and bool(url))
+                flash = ("ok", "Saved." if url else "Notifications are off.")
+            except NtfyError as err:
+                flash = ("bad", str(err).capitalize() + ".")
+        elif what == "ntfy/test":
+            config = conns.ntfy()
+            if not config:
+                flash = ("bad", "Set a topic address first.")
+            else:
+                try:
+                    ntfy_send(config["url"], config["token"], {"title": "Media coordinator",
+                                                               "message": "A test notification from the Settings page.",
+                                                               "tags": ["white_check_mark"]})
+                    flash = ("ok", "Sent. It should be on the phone in a moment.")
+                except NtfyError as err:
+                    flash = ("bad", str(err).capitalize() + ".")
+        else:
+            self.send_text(404, "Not found")
+            return
+        if flash:
+            self.set_flash(session_id, *flash)
+        self.redirect("settings")
+
     def post_token(self, form: dict, session_id: str | None) -> None:
         token = form.get("token", "").strip()
         if not token:
@@ -1065,10 +1276,10 @@ class Streams:
 
 
 def make_server(cfg: Config, db: DB, watcher: Watcher, auth: Auth,
-                devices: Devices | None = None) -> ThreadingHTTPServer:
+                devices: Devices | None = None, services: Services | None = None) -> ThreadingHTTPServer:
     devices = devices or Devices(db, watcher.clock)
     handler = type("BoundHandler", (Handler,), {
-        "page": Page(cfg, db, watcher, auth, devices), "cfg": cfg, "watcher": watcher, "auth": auth,
+        "page": Page(cfg, db, watcher, auth, devices, services), "cfg": cfg, "watcher": watcher, "auth": auth,
         "failures": defaultdict(deque), "flashes": {}, "lock": threading.Lock(),
         "streams": Streams(STREAM_LIMIT), "app_streams": Streams(APP_STREAM_LIMIT),
         "devices": devices, "events": watcher.events, "new_tokens": {},

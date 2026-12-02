@@ -314,3 +314,9 @@ select {
   .take-back { text-align: left; }
   .pair .actions { align-items: flex-start; }
 }
+
+/* Settings: ntfy's choice of events */
+fieldset { border: 1px solid var(--line, #2a4a55); border-radius: 8px; padding: 8px 12px 10px; margin: 4px 0 12px; }
+legend { padding: 0 4px; }
+label.check { display: flex; flex-direction: row; align-items: center; gap: 10px; margin: 6px 0; }
+label.check input { width: auto; margin: 0; flex: none; }

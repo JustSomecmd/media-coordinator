@@ -12,7 +12,7 @@ import itertools
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 from xml.sax.saxutils import escape
 
 
@@ -81,6 +81,7 @@ class FakeTA:
         self.tasks: dict[str, dict] = {}
         self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
         self.no_thumb: set[str] = set()      # in the library without a thumbnail file
+        self.task_results: list[dict] = []  # /api/task/by-name/ (stored task results)
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
@@ -177,6 +178,8 @@ class FakeTA:
             if video_id in self.videos and video_id not in self.no_thumb:
                 return 200, JPEG
             return 404, {"error": "file not found"}
+        if path == "/api/task/by-name/" and method == "GET":
+            return 200, list(self.task_results)
         if path == "/api/ping/":
             return 200, {"response": "pong", "user": 1, "version": "v0.6.0", "ta_update": None}
         if path == "/api/appsettings/config/":
@@ -309,3 +312,176 @@ class FakeYouTube:
 
 
 JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(64) + b"\xff\xd9"   # enough of a JPEG to pass as one
+
+
+class _JsonFake:
+    """A small JSON server: subclasses answer route(method, path, query, body, headers)."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, dict, object, dict]] = []
+        self.lock = threading.Lock()
+        self.server: _Server | None = None
+        self.port: int | None = None
+
+    def start(self) -> "_JsonFake":
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _go(self, method):
+                parsed = urlsplit(self.path)
+                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw) if raw else None
+                except ValueError:
+                    body = raw
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                with fake.lock:
+                    fake.calls.append((method, parsed.path, query, body, headers))
+                status, answer = fake.route(method, parsed.path, query, body, headers)
+                data = b"" if answer is None else json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._go("GET")
+
+            def do_POST(self):
+                self._go("POST")
+
+        self.server = _Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def posts(self, path: str) -> list:
+        with self.lock:
+            return [call for call in self.calls if call[0] == "POST" and call[1] == path]
+
+    def route(self, method, path, query, body, headers):
+        return 404, {"error": "not found"}
+
+
+class FakeArchiver(_JsonFake):
+    """The archiver's parts the coordinator uses: ping, status, events after an ID, and seen."""
+
+    def __init__(self, token: str = "arch-token", features: list[str] | None = None):
+        super().__init__()
+        self.token = token
+        self.features = features if features is not None else ["event_ids", "coordinator_token"]
+        self.events: list[dict] = []
+
+    def route(self, method, path, query, body, headers):
+        if path == "/api/ping":
+            return 200, {"name": "jrwi-archiver", "version": "0.16.0", "contract": "0.34", "features": self.features}
+        if headers.get("authorization") != f"Token {self.token}":
+            return 401, {"error": "Sign in again", "code": "bad_token"}
+        if path == "/api/status":
+            return 200, {"ok": True}
+        if path == "/api/events":
+            after = int(query.get("after") or 0)
+            return 200, {"events": [e for e in self.events if e["id"] > after][:1000]}
+        if path == "/api/tubearchivist/seen" and method == "POST":
+            if "tubearchivist_seen" not in self.features:
+                return 404, {"error": "not found"}
+            return 200, {"ok": True}
+        return 404, {"error": "not found"}
+
+
+class FakeJellyfin(_JsonFake):
+    """Jellyfin's sign-in, items and Media/Updated over HTTP, and its live connection (a
+    WebSocket on /socket, on a second port) that sends what push() is given."""
+
+    def __init__(self, username: str = "coord", password: str = "pw"):
+        super().__init__()
+        self.username, self.password = username, password
+        self.tokens: set[str] = set()
+        self.items: dict[str, dict] = {}
+        self.sockets: list = []
+        self.socket_headers: list[dict] = []
+        self.received: list[dict] = []
+        self.ws_server = None
+
+    def start(self) -> "FakeJellyfin":
+        super().start()
+        from websockets.sync.server import serve
+
+        def handler(ws):
+            auth = ws.request.headers.get("Authorization") or ""
+            self.socket_headers.append({"Authorization": auth})
+            if not any(f'Token="{t}"' in auth for t in self.tokens):
+                ws.close(4401, "unauthorized")
+                return
+            with self.lock:
+                self.sockets.append(ws)
+            try:
+                for raw in ws:
+                    self.received.append(json.loads(raw))
+            except Exception:  # noqa: BLE001
+                pass
+
+        self.ws_server = serve(handler, "127.0.0.1", 0)
+        threading.Thread(target=self.ws_server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        if self.ws_server:
+            self.ws_server.shutdown()
+        super().stop()
+
+    @property
+    def socket_port(self) -> int:
+        return self.ws_server.socket.getsockname()[1]
+
+    def add_item(self, item_id: str, name: str, created: str, kind: str = "Episode", **extra) -> None:
+        self.items[item_id] = {"Id": item_id, "Name": name, "Type": kind, "DateCreated": created,
+                               "IsFolder": False, "Path": f"/media/{name}.mkv", **extra}
+
+    def push(self, message: dict) -> None:
+        with self.lock:
+            sockets = list(self.sockets)
+        for ws in sockets:
+            try:
+                ws.send(json.dumps(message))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def route(self, method, path, query, body, headers):
+        if path == "/System/Info/Public":
+            return 200, {"Version": "10.11.4", "ServerName": "box"}
+        if path == "/Users/AuthenticateByName" and method == "POST":
+            if (body or {}).get("Username") == self.username and (body or {}).get("Pw") == self.password:
+                token = f"jf-token-{len(self.tokens) + 1}"
+                self.tokens.add(token)
+                return 200, {"AccessToken": token, "User": {"Id": "user-1", "Name": self.username,
+                                                            "Policy": {"IsAdministrator": False}}}
+            return 401, None
+        auth = headers.get("authorization") or ""
+        if not any(f'Token="{t}"' in auth for t in self.tokens):
+            return 401, None
+        if path == "/Items":
+            if query.get("ids"):
+                wanted = query["ids"].split(",")
+                return 200, {"Items": [self.items[i] for i in wanted if i in self.items]}
+            items = sorted(self.items.values(), key=lambda i: i["DateCreated"], reverse=True)
+            return 200, {"Items": items[:int(query.get("limit") or 100)]}
+        if path == "/Library/Media/Updated" and method == "POST":
+            return 204, None
+        return 404, None

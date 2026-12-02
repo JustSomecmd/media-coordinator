@@ -75,12 +75,16 @@ Both:
 
 ## The API
 
-The contract is [docs/contract.md](docs/contract.md) (v0.1): `GET /api/ping` with `features`; device tokens in `Authorization: Bearer`; errors as `{"error", "code"}`; events (`video_found`, `video_downloaded`, `video_failed`) through `GET /api/events?after=<id>` and the live stream `GET /api/stream`, which resumes with `Last-Event-ID`; and the feed reader's pairing and its two calls.
+The contract is [docs/contract.md](docs/contract.md) (v0.2): `GET /api/ping` with `features`; device tokens in `Authorization: Bearer`; errors as `{"error", "code"}`; events (`video_found`, `video_downloaded`, `video_failed`, `ta_blocked`, `channel_subscribed`, `channel_unsubscribed`, `jellyfin_item_added`) through `GET /api/events?after=<id>` and the live stream `GET /api/stream`, which resumes with `Last-Event-ID`; and the feed reader's pairing and its two calls.
 
 ## The web app
 
 - **Logging in:** with the password chosen on the first visit. A log-in lasts 30 days from its last use. *Log out* is on the Settings page.
-- **Settings:** a new TubeArchivist token (checked before it's saved), and a new password (which logs out every other browser).
+- **Settings:** a new TubeArchivist token (checked before it's saved), and a new password (which logs out every other browser). Also:
+  - **Jellyfin:** its address and a user's name and password. The coordinator signs in as that user and keeps only the session's token; Jellyfin lists it under Devices as *media-coordinator*. It then holds Jellyfin's live connection and tells the apps of each new movie, episode or video (`jellyfin_item_added`). A user's session is needed because Jellyfin sends news of new items only to users' sessions, not to API keys. Any user works; one that sees every library is best.
+  - **JRWI archiver:** its address and a token made for the coordinator on the archiver's Settings page, and where Jellyfin's container sees the archiver's Jellyfin folder. The coordinator tells the archiver of each video TubeArchivist downloads, and asks Jellyfin to rescan the files the archiver changes, once the archiver has those parts (its phase 1); until then the page says what it lacks.
+  - **Notifications (ntfy):** a topic address, an optional access token, and which events to send. *Send a test* checks it.
+- **Bot detection:** once a minute the coordinator reads TubeArchivist's task results, and when YouTube's bot detection stopped one, the log and the apps hear of it (`ta_blocked`).
 - **Devices:** feed readers waiting to be allowed, with their codes; every app and feed reader with a token, when it was last used and from where, and *Take back*; and *Make a token* for a new app. A new token is shown once.
 
 - **The bar at the top:** what the coordinator is doing this moment: which channel's feed it's checking (with a pulsing dot), or that it's waiting and which channel is next, with a countdown. Below that, how the last read went (nothing new, new videos, or the error) and how many feeds are still due. It changes as the coordinator moves on, without reloading the page. If the page stops hearing from the coordinator for 40 seconds, the bar says so, and if the feed reader hasn't asked for a feed for 2 minutes, the bar says that.
@@ -95,9 +99,9 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 
 ## Things to know
 
-- **What's kept where:** everything is in `coordinator.db` in the coordinator's data folder, which only its own user can read. The password is kept only as an scrypt hash. The TubeArchivist token has to be sent to TubeArchivist, so it's kept as it is. Device tokens are kept only as SHA-256 hashes. The feed reader's data folder holds its own token and nothing else.
+- **What's kept where:** everything is in `coordinator.db` in the coordinator's data folder, which only its own user can read. The password is kept only as an scrypt hash. The TubeArchivist, Jellyfin, archiver and ntfy tokens have to be sent, so they're kept as they are; the Jellyfin password isn't kept at all. Device tokens are kept only as SHA-256 hashes. The feed reader's data folder holds its own token and nothing else.
 - **Nightly copies:** at `BACKUP_HOUR` the coordinator copies its database into `backups/` in its data folder, through SQLite's own backup, keeping `BACKUP_KEEP`. A plain file backup of the data folder (Unraid's appdata backup) then always has a whole copy, which a copy of the live file in WAL mode doesn't promise.
-- **Only on the LAN and the tailnet.** The coordinator holds TubeArchivist's admin token, and will hold Jellyfin's and the archiver's. Don't publish its port to the internet.
+- **Only on the LAN and the tailnet.** The coordinator holds TubeArchivist's admin token, a Jellyfin session's token and the archiver's token. Don't publish its port to the internet.
 
 - **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail. With `YOUTUBE_API_KEY` set, a failed feed is read from the Data API instead, which uses the same playlists.
 - **A feed holds the newest 15 uploads.** If a channel posts more than 15 between two reads, the extra ones are left to TubeArchivist's own scan.
@@ -107,6 +111,7 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 ## Development
 
 ```sh
+pip install -r requirements.txt   # websockets, the one package beyond the standard library
 python -m unittest discover -s tests -t .
 ```
 
