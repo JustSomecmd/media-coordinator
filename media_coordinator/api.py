@@ -15,12 +15,15 @@ from urllib.parse import parse_qs
 
 from . import VERSION
 from .events import iso
+from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
+from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.2"
+CONTRACT = "0.3"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
+MAX_ASKED = 100
 STREAM_KEEPALIVE = 15.0
 STREAM_LIFETIME = 600.0
 STREAM_BATCH = 500
@@ -96,6 +99,11 @@ class ApiMixin:
         elif path == "/api/feeds/next":
             if self.api_device("feeds") is not None:
                 self.api_next_feed()
+        elif path == "/api/links":
+            if self.api_device("app") is not None:
+                self.api_links(None)
+        elif path == "/api/push":
+            self.api_push("GET")
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -105,8 +113,126 @@ class ApiMixin:
         elif path == "/api/feeds/read":
             if self.api_device("feeds") is not None:
                 self.api_read()
+        elif path == "/api/push/test":
+            self.api_push("TEST")
+        elif path == "/api/links":
+            if self.api_device("app") is not None:
+                body = self.read_json()
+                if not isinstance(body, dict):
+                    self.api_error(400, "bad_request", "Send JSON: {\"youtube_ids\": [...], \"jellyfin_ids\": [...], "
+                                                       "\"jrwi_posts\": [...]}")
+                else:
+                    self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # links (phase 2)
+
+    def api_links(self, body: dict | None) -> None:
+        linker = self.page.services.links
+        if linker is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        asked: list[tuple[str, object]] = []
+        if body is None:
+            _, _, raw = self.path.partition("?")
+            try:
+                fields = parse_qs(raw, max_num_fields=MAX_ASKED + 10)
+            except ValueError:
+                self.api_error(400, "bad_request", "Ask about at most 100 at once")
+                return
+            lists = {key: [v for value in fields.get(key, []) for v in value.split(",") if v]
+                     for key in ("youtube_id", "jellyfin_id", "jrwi_post")}
+        else:
+            lists = {"youtube_id": body.get("youtube_ids") or [], "jellyfin_id": body.get("jellyfin_ids") or [],
+                     "jrwi_post": body.get("jrwi_posts") or []}
+            if not all(isinstance(v, list) for v in lists.values()):
+                self.api_error(400, "bad_request", "youtube_ids, jellyfin_ids and jrwi_posts are lists")
+                return
+        for key, values in lists.items():
+            for value in values:
+                if key == "jrwi_post":
+                    try:
+                        value = int(value)
+                    except (TypeError, ValueError):
+                        self.api_error(400, "bad_request", f"jrwi_post should be a number: {value!r}")
+                        return
+                elif not isinstance(value, str) or not value or len(value) > 64:
+                    self.api_error(400, "bad_request", f"{key} should be text")
+                    return
+                asked.append((key, value))
+        if not asked:
+            self.api_error(400, "bad_request", "Ask with youtube_id, jellyfin_id or jrwi_post")
+            return
+        if len(asked) > MAX_ASKED:
+            self.api_error(400, "bad_request", f"Ask about at most {MAX_ASKED} at once")
+            return
+        linker.look_up([value for key, value in asked if key == "youtube_id"])
+        links = []
+        for key, value in asked:
+            link = linker.index.resolve(**{key: value})
+            links.append({"for": {key: value}, **link})
+        counts = linker.index.counts()
+        self.api_json(200, {"links": links, "indexed": {
+            "jellyfin": iso(counts["jellyfin"]["read"]) if counts["jellyfin"]["read"] else None,
+            "jrwi": iso(counts["jrwi"]["read"]) if counts["jrwi"]["read"] else None}})
+
+    # UnifiedPush
+
+    def api_push(self, method: str) -> None:
+        pusher = self.page.services.push
+        if pusher is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        device = self.api_device("app")
+        if device is None:
+            return
+        registrations = pusher.registrations
+
+        def shown(reg):
+            return {"endpoint": reg["endpoint"], "types": reg["types"],
+                    "last_sent": iso(reg["last_sent"]) if reg["last_sent"] else None, "last_error": reg["last_error"]}
+
+        if method == "GET":
+            reg = registrations.get(device["id"])
+            self.api_json(200, {"push": shown(reg) if reg else None, "types": PUSH_TYPES})
+        elif method == "DELETE":
+            registrations.remove(device["id"])
+            self.api_json(200, {"push": None})
+        elif method == "PUT":
+            body = self.read_json()
+            if not isinstance(body, dict):
+                self.api_error(400, "bad_request", 'Send JSON: {"endpoint", "p256dh", "auth", "types"}')
+                return
+            types = body.get("types", DEFAULT_TYPES)
+            if not isinstance(types, list) or any(t not in PUSH_TYPES for t in types):
+                self.api_error(400, "bad_request", "types should be a list of: " + ", ".join(PUSH_TYPES))
+                return
+            try:
+                endpoint = check_endpoint(str(body.get("endpoint") or ""))
+                check_keys(str(body.get("p256dh") or ""), str(body.get("auth") or ""))
+            except ValueError as err:
+                self.api_error(400, "bad_request", str(err))
+                return
+            reg = registrations.put(device["id"], endpoint, body["p256dh"], body["auth"], list(dict.fromkeys(types)))
+            log.info("Device %s registered for push (%s)", device["name"], ", ".join(reg["types"]) or "nothing")
+            self.api_json(200, {"push": shown(reg), "types": PUSH_TYPES})
+        else:  # TEST
+            reg = registrations.get(device["id"])
+            if reg is None:
+                self.api_error(404, "not_found", "This device isn't registered for push")
+                return
+            note = {"id": None, "type": "push_test", "at": iso(time.time()),
+                    "data": {"message": "A test from the media coordinator"}}
+            try:
+                push_send(reg["endpoint"], reg["p256dh"], reg["auth"], push_fit(note))
+                registrations.sent(device["id"], None)
+                self.api_json(200, {"sent": True})
+            except (PushError, ValueError) as err:
+                registrations.sent(device["id"], str(err))
+                if getattr(err, "status", None) in (404, 410):
+                    registrations.remove(device["id"])
+                self.api_error(502, "push_failed", f"Couldn't push: {err}")
 
     # ping, events, stream
 
