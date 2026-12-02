@@ -60,9 +60,12 @@ def _url(name: str, value: str | None) -> str | None:
     return value.rstrip("/")
 
 
+ROLES = ("coordinator", "feeds")
+
+
 @dataclass(frozen=True)
 class Config:
-    ta_url: str
+    ta_url: str | None
     ta_token: str | None  # optional: usually set on the web app's Settings page
     ta_public_url: str | None
     poll_minutes: float
@@ -81,6 +84,11 @@ class Config:
     api_base: str
     request_gap: float
     reset_password: bool = False
+    role: str = "coordinator"
+    coordinator_url: str | None = None   # the feed reader's way to the coordinator
+    feeds_token: str | None = None       # the feed reader's token, when not paired on the Devices page
+    backup_hour: int = 4                 # local hour of the nightly copy of the database
+    backup_keep: int = 7                 # nightly copies kept
 
     @property
     def poll_seconds(self) -> float:
@@ -92,10 +100,17 @@ class Config:
 
 
 def load() -> Config:
+    role = (_env("ROLE", "coordinator") or "coordinator").lower()
+    if role == "feedwatch":
+        role = "feeds"
+    if role not in ROLES:
+        raise ConfigError(f"ROLE should be coordinator or feeds, not {role!r}")
     ta_url = _url("TA_URL", _env("TA_URL"))
-    if not ta_url:
+    coordinator_url = _url("COORDINATOR_URL", _env("COORDINATOR_URL"))
+    if role == "coordinator" and not ta_url:
         raise ConfigError("TA_URL is required, such as http://tubearchivist:8000")
-    token = _env("TA_TOKEN")
+    if role == "feeds" and not coordinator_url:
+        raise ConfigError("COORDINATOR_URL is required for ROLE=feeds, such as http://media-coordinator:8095")
 
     autostart = (_env("AUTOSTART", "true") or "true").lower()
     if autostart in ("1", "yes", "on"):
@@ -107,7 +122,7 @@ def load() -> Config:
 
     return Config(
         ta_url=ta_url,
-        ta_token=token,
+        ta_token=_env("TA_TOKEN"),
         ta_public_url=_url("TA_PUBLIC_URL", _env("TA_PUBLIC_URL")),
         poll_minutes=_number("POLL_MINUTES", 5, 1, 1440),
         sync_minutes=_number("SYNC_MINUTES", 15, 1, 1440),
@@ -125,4 +140,9 @@ def load() -> Config:
         api_base=_url("YOUTUBE_API_BASE", _env("YOUTUBE_API_BASE", "https://www.googleapis.com")),
         request_gap=_number("REQUEST_GAP_SECONDS", 1.0, 0, 60),
         reset_password=_bool("RESET_PASSWORD", False),
+        role=role,
+        coordinator_url=coordinator_url,
+        feeds_token=_env("FEEDS_TOKEN"),
+        backup_hour=int(_number("BACKUP_HOUR", 4, 0, 23)),
+        backup_keep=int(_number("BACKUP_KEEP", 7, 0, 365)),
     )

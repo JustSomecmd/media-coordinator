@@ -12,12 +12,13 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ta_feedwatch import web, youtube  # noqa: E402
-from ta_feedwatch.auth import Auth, hash_password, verify_password  # noqa: E402
-from ta_feedwatch.config import Config  # noqa: E402
-from ta_feedwatch.db import DB  # noqa: E402
-from ta_feedwatch.ta import TAError, TAUnreachable, TubeArchivist  # noqa: E402
-from ta_feedwatch.watcher import Watcher, feed_kinds, wanted_types  # noqa: E402
+from media_coordinator import web, youtube  # noqa: E402
+from media_coordinator.auth import Auth, hash_password, verify_password  # noqa: E402
+from media_coordinator.config import Config  # noqa: E402
+from media_coordinator.db import DB  # noqa: E402
+from media_coordinator.ta import TAError, TAUnreachable, TubeArchivist  # noqa: E402
+from media_coordinator.reader import FeedReader, LocalClient  # noqa: E402
+from media_coordinator.watcher import Watcher, feed_kinds, wanted_types  # noqa: E402
 
 from tests.fakes import JPEG, Clock, FakeTA, FakeYouTube, make_feed  # noqa: E402
 
@@ -117,7 +118,16 @@ class TAClientTest(unittest.TestCase):
             TubeArchivist(url, "secret-token", timeout=2).ping()
 
 
-class WatcherTest(unittest.TestCase):
+class Steps:
+    """The coordinator's loop and its feed reader, run in turn in this process, one step at a time."""
+
+    def step(self) -> bool:
+        if self.watcher.step():
+            return True
+        return FeedReader(self.watcher.cfg, LocalClient(self.watcher)).read_one(wait=0)
+
+
+class WatcherTest(Steps, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ta = FakeTA().start()
@@ -146,7 +156,7 @@ class WatcherTest(unittest.TestCase):
 
     def run_idle(self, limit: int = 200) -> None:
         for _ in range(limit):
-            if not self.watcher.step():
+            if not self.step():
                 return
         self.fail("the watcher never ran out of things to do")
 
@@ -313,7 +323,7 @@ class WatcherTest(unittest.TestCase):
         token = {"value": None}
         self.watcher = Watcher(self.cfg, self.db, ta=TubeArchivist(self.ta.url, lambda: token["value"]),
                                clock=self.clock)
-        self.assertFalse(self.watcher.step())
+        self.assertFalse(self.step())
         self.assertTrue(self.watcher.summary()["no_token"])
         self.assertEqual(self.watcher.seconds_until_next(), 30.0)
         self.assertEqual(self.ta.calls, [])
@@ -327,7 +337,7 @@ class WatcherTest(unittest.TestCase):
         fetch = youtube.fetch_feed
 
         def watched_fetch(*args, **kwargs):
-            seen.append(dict(self.watcher.activity))
+            seen.append(self.watcher.now_state()["activity"])
             return fetch(*args, **kwargs)
 
         with mock.patch.object(youtube, "fetch_feed", watched_fetch):
@@ -352,18 +362,18 @@ class WatcherTest(unittest.TestCase):
                 handle(video_id)
                 sent.append(dict(self.watcher.activity))
 
+            reads = {}
             with mock.patch.object(self.watcher, "handle_video", watched_handle):
-                for _ in range(3):
-                    self.watcher.step()
+                for _ in range(10):
+                    if not self.step():
+                        break
                     last = self.watcher.last_read
-                    if last["channel_id"] == CH_A:
-                        self.assertEqual(last["new"], 1)
-                    elif last["channel_id"] == CH_B:
-                        self.assertIn("500", last["error"])
-                    else:
-                        self.assertEqual((last["new"], last["first"]), (0, False))
+                    reads[last["channel_id"]] = last
+            self.assertEqual(reads[CH_A]["new"], 1)
+            self.assertIn("500", reads[CH_B]["error"])
+            self.assertEqual((reads[CH_D]["new"], reads[CH_D]["first"]), (0, False))
+            # The reader only reports it; the coordinator's own loop hands it to TubeArchivist.
             self.assertEqual([(a["what"], a["action"], a["title"]) for a in sent], [("video", "send", "Fresh")])
-            self.assertFalse(self.watcher.step())
             self.assertEqual(self.watcher.activity["what"], "idle")
 
     def test_change_wakes_a_waiting_page(self):
@@ -418,7 +428,7 @@ class Browser:
         return self.request("POST", path, form=form or {}, **kwargs)
 
 
-class WebTest(unittest.TestCase):
+class WebTest(Steps, unittest.TestCase):
     password = "correct horse"
 
     def setUp(self, **config):
@@ -454,7 +464,7 @@ class WebTest(unittest.TestCase):
         self.assertIsNotNone(self.browser.cookie)
 
     def run_watcher(self):
-        while self.watcher.step():
+        while self.step():
             pass
 
     def test_first_visit_asks_for_setup(self):
@@ -494,7 +504,7 @@ class WebTest(unittest.TestCase):
 
     def test_setup_without_a_token_waits_for_one(self):
         self.set_up(token="")
-        self.assertFalse(self.watcher.step())
+        self.assertFalse(self.step())
         self.assertEqual(self.ta.calls, [])
         self.assertIn("No token yet", self.browser.get("/")[2])
         self.browser.post("/settings/token", {"token": "secret-token"})

@@ -267,3 +267,50 @@ code { font-size: 13px; background: var(--panel-2); padding: 1px 5px; border-rad
   .now { min-height: 74px; margin-bottom: 12px; padding: 9px 12px; }
   .now-head { font-size: 15px; }
 }
+
+/* The Devices page */
+.plain { list-style: none; margin: 0; padding: 0; }
+.device, .pair {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.plain li:first-child { border-top: 0; padding-top: 0; }
+.device > div, .pair > div:first-child { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.device .chip { align-self: flex-start; }
+.device .muted, .pair .muted { font-size: 13px; overflow-wrap: anywhere; }
+.pair .actions { flex-direction: row; }
+.code { font-size: 15px; font-weight: 600; letter-spacing: 0.08em; color: var(--warn); }
+.token-once { border-left: 3px solid var(--warn); }
+.token {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.take-back { flex: none; text-align: right; }
+.take-back summary { list-style: none; cursor: pointer; }
+.take-back summary::-webkit-details-marker { display: none; }
+.take-back form { margin-top: 8px; max-width: 220px; }
+.take-back p { color: var(--muted); font-size: 13px; margin: 0 0 6px; text-align: left; }
+button.danger { background: var(--bad); color: #1b0b0b; }
+button.danger:hover { background: #f19a9a; }
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+@media (max-width: 560px) {
+  .device, .pair { flex-direction: column; }
+  .take-back { text-align: left; }
+  .pair .actions { align-items: flex-start; }
+}
