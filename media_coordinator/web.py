@@ -441,23 +441,46 @@ class Page:
             f"{'checked' if key == mode else ''}> <span><b>{label}</b>: {esc(text)}</span></label>"
             for key, (label, text) in labels.items())
         now = self.watcher.now()
-        rows = hub.store.writes(30)
+        rows = hub.store.writes(40)
         targets = {"tubearchivist": "TubeArchivist", "jellyfin": "Jellyfin", "archiver": "The archiver"}
+
+        def row_html(r) -> str:
+            when = f"<span class=\"muted\">{esc(ago(r['at'], now))}</span> "
+            if r["target"] == "save":
+                return (f"<li class=\"save\">{when}<b>Save</b> <code>{esc(r['key'])}</code> from "
+                        f"{esc(r['what'])}</li>")
+            return (f"<li class=\"write\">{when}→ {esc(targets.get(r['target'], r['target']))} "
+                    f"<code>{esc(r['key'])}</code>: {esc(r['what'])}"
+                    + (" <em class=\"muted\">(not made: log only)</em>" if r["mode"] == "log" else "")
+                    + (f" <span class=\"bad\">{esc(r['result'])}</span>" if r["result"] and r["result"] != "ok" else "")
+                    + "</li>")
+
         if rows:
-            listed = "".join(
-                f"<li><span class=\"muted\">{esc(ago(r['at'], now))}</span> "
-                f"{esc(targets.get(r['target'], r['target']))} <code>{esc(r['key'])}</code>: {esc(r['what'])}"
-                + (" <em class=\"muted\">(not made: log only)</em>" if r["mode"] == "log" else "")
-                + (f" <span class=\"bad\">{esc(r['result'])}</span>" if r["result"] and r["result"] != "ok" else "")
-                + "</li>" for r in rows)
-            written = f"<h3>Latest writes</h3><ul class=\"plain writes\">{listed}</ul>"
+            written = ("<h3>Latest saves and writes</h3><p class=\"hint\">Each save that came in, and under it "
+                       "(→) what the coordinator wrote, or would have, from it. Saves that moved less than 10 "
+                       "seconds within a minute aren't listed. Newest last.</p>"
+                       f"<ul class=\"plain writes\">{''.join(row_html(r) for r in reversed(rows))}</ul>")
         else:
-            written = "<p class=\"hint\">No writes yet.</p>"
+            written = "<p class=\"hint\">No saves yet.</p>"
+        plugin = hub.plugin_sync()
+        if plugin["state"] == "on":
+            plugin_html = ("<p class=\"warn\"><b>The TubeArchivist plugin in Jellyfin still copies progress</b> ("
+                           + esc(", ".join(plugin["directions"])) + "). Turn its playback sync off before switching "
+                           "to On (Jellyfin's Dashboard, Plugins, TubeArchivistMetadata), or the two will race and "
+                           "Jellyfin's 90% rule comes back through it.</p>")
+        elif plugin["state"] == "off":
+            plugin_html = "<p class=\"hint\">The TubeArchivist plugin in Jellyfin doesn't copy progress: ready for On.</p>"
+        elif plugin["state"] == "absent":
+            plugin_html = ""
+        else:
+            plugin_html = ("<p class=\"hint\">When switching to On, also turn off the TubeArchivist plugin's playback "
+                           "sync in Jellyfin (Dashboard, Plugins, TubeArchivistMetadata), so the two don't race. "
+                           f"The coordinator can't check it: {esc(plugin.get('why') or 'unknown')}.</p>")
         rule = hub.watched_left()
         return ("<div class=\"panel\"><h2>Progress</h2>"
                 "<form method=\"post\" action=\"settings/progress\" class=\"stack\">"
                 f"<fieldset><legend>Writing to the other servers</legend>{choices}</fieldset>"
-                "<button>Save</button></form>"
+                "<button>Save</button></form>" + plugin_html +
                 f"<p class=\"hint\">Watched when {rule:.0f} seconds or less are left (or the last 5% of something "
                 "shorter), the archive's rule from its Settings.</p>" + written + "</div>")
 
@@ -1314,6 +1337,15 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 self.watcher.say("info", f"Progress writes set to {form['mode']} on the Settings page")
                 flash = ("ok", {"off": "Progress writes are off.", "log": "Writes are listed, not made.",
                                 "on": "The coordinator now writes progress."}[form["mode"]])
+                if form["mode"] == "on":
+                    plugin = services.progress.plugin_sync(fresh=True)
+                    if plugin["state"] == "on":
+                        flash = ("bad", "The coordinator now writes progress, and the TubeArchivist plugin in "
+                                        "Jellyfin still copies it too. Turn the plugin's playback sync off now "
+                                        "(Jellyfin's Dashboard, Plugins, TubeArchivistMetadata).")
+                    elif plugin["state"] == "unknown":
+                        flash = ("ok", "The coordinator now writes progress. Turn off the TubeArchivist plugin's "
+                                       "playback sync in Jellyfin too (Dashboard, Plugins, TubeArchivistMetadata).")
         elif what == "links":
             if services.links is None:
                 flash = ("bad", "The link table isn't running.")

@@ -501,6 +501,8 @@ class FakeJellyfin(_JsonFake):
         self.socket_headers: list[dict] = []
         self.received: list[dict] = []
         self.user_data: dict[str, dict] = {}
+        self.plugins: dict[str, dict] = {}   # plugin GUID -> its configuration
+        self.admin = False                   # whether the signed-in user is an administrator
         self.ws_server = None
 
     def start(self) -> "FakeJellyfin":
@@ -575,6 +577,12 @@ class FakeJellyfin(_JsonFake):
             return 200, {"Items": items[start:start + int(query.get("limit") or 100)], "TotalRecordCount": len(items)}
         if path == "/Library/Media/Updated" and method == "POST":
             return 204, None
+        if path.startswith("/Plugins/") and path.endswith("/Configuration") and method == "GET":
+            # PluginsController is RequiresElevation: plugin settings are for administrators only
+            if not self.admin:
+                return 403, None
+            plugin = self.plugins.get(path.split("/")[2])
+            return (200, plugin) if plugin is not None else (404, None)
         if path.startswith("/UserItems/") and path.endswith("/UserData") and method == "POST":
             item_id = path.split("/")[2]
             if item_id not in self.items:
