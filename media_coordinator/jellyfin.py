@@ -44,7 +44,9 @@ MAX_BODY = 8 * 1024 * 1024
 
 
 class JellyfinError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class JellyfinUnauthorized(JellyfinError):
@@ -105,7 +107,7 @@ class Jellyfin:
         if status == 401:
             raise JellyfinUnauthorized("Jellyfin no longer accepts the coordinator's sign-in: sign in again in Settings")
         if status >= 400:
-            raise JellyfinError(f"Jellyfin answered {status} to {path}")
+            raise JellyfinError(f"Jellyfin answered {status} to {path}", status)
         try:
             return json.loads(raw) if raw else None
         except ValueError:
@@ -151,6 +153,18 @@ class Jellyfin:
         return self._request("POST", f"/UserItems/{item_id}/UserData", {"userId": self.user_id or ""}, {
             "PlaybackPositionTicks": 0 if played else int(round(position * 10_000_000)),
             "Played": bool(played), "LastPlayedDate": last_played}) or {}
+
+    def plugin_configuration(self, plugin_id: str) -> dict | None:
+        """GET /Plugins/{id}/Configuration. Jellyfin keeps the plugins' pages to admins
+        (PluginsController is RequiresElevation), so a user who isn't gets 403; None when the
+        plugin isn't installed."""
+        try:
+            answer = self._request("GET", f"/Plugins/{plugin_id}/Configuration")
+        except JellyfinError as err:
+            if err.status == 404:
+                return None
+            raise
+        return answer if isinstance(answer, dict) else {}
 
     def library_page(self, start: int, limit: int = 500) -> tuple[list[dict], int]:
         """One page of every movie, episode, video and series, with what the link table needs."""

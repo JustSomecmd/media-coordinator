@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.4)
+# media-coordinator API contract (v0.5)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -13,13 +13,16 @@ v0.2 is phase 1: more event types (TubeArchivist's bot-detection stops, subscrip
 in Jellyfin), each behind a feature name. No new endpoints: they come through the same events
 call and stream.
 
-v0.4 is phase 3, progress and watched (`/api/progress`, `/api/continue`).
+v0.4 is phase 3, progress and watched (`/api/progress`, `/api/continue`), and v0.5 adds the
+event that tells apps when the coordinator starts or stops writing progress.
 
 v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
 (`/api/push`).
 
 ## Changes
 
+- **v0.5 (coordinator 0.8.1):** event type `progress_writes_changed` (with feature `progress`),
+  asked for by the Tubedroid chat for the switch-over. Nothing in v0.4 changed.
 - **v0.4 (coordinator 0.8.0):** `PUT` and `GET /api/progress`, `GET /api/continue`, the stream's
   `progress` messages, and `progress_writes` in the ping (feature `progress`). Nothing in v0.3
   changed.
@@ -111,7 +114,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     to Jellyfin;
   - `links` (v0.3): `/api/links`;
   - `unified_push` (v0.3): `/api/push`;
-  - `progress` (v0.4): `/api/progress`, `/api/continue` and the stream's `progress` messages.
+  - `progress` (v0.4): `/api/progress`, `/api/continue`, the stream's `progress` messages, and
+    since v0.5 the `progress_writes_changed` event.
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
@@ -421,6 +425,20 @@ PUT /api/progress
     kept only. The first word about an item after the coordinator starts is only noted, as a
     play starting repeats the old place with a new time.
 - **`off`:** saves are kept and answered; nothing is written or listed.
+- **When it changes (v0.5):** a kept, numbered event `progress_writes_changed` with
+  `data: {"from": "log", "to": "on"}`, on the stream and in `GET /api/events`. An app holding
+  the stream switches within seconds (stopping its own writes for `on`, taking them up again
+  for anything else); an app that was closed sees it in `GET /api/events?after=` when it opens.
+  Apps also read `progress_writes` fresh from the ping each time a player opens.
+- **The switch-over** (the Tubedroid chat's order, 2026-12-03): the apps' phase 3 versions go in
+  while the coordinator is in `log`, writing as before and also sending every save here, so
+  the log covers them; they stop their own writes when `progress_writes` turns `on`. At the
+  same time the user turns off the TubeArchivist Jellyfin plugin's playback sync. The
+  coordinator's Settings page says whether that sync is still on when its Jellyfin user is an
+  administrator (Jellyfin shows plugin settings only to administrators), and reminds the user
+  otherwise.
+- **The log** on the Settings page lists each save that came in (device, player, place) with
+  the writes it led to under it, so the two can be compared on one page.
 - **Small moves:** a place less than 10 seconds from the last one written, with the same mark,
   isn't written again within a minute.
 - **No loops:** writes to Jellyfin are remembered for two minutes and skipped when Jellyfin tells

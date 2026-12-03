@@ -19,7 +19,7 @@ from media_coordinator.devices import Devices  # noqa: E402
 from media_coordinator.events import Events  # noqa: E402
 from media_coordinator.jellyfin import Jellyfin  # noqa: E402
 from media_coordinator.links import LinkIndex, Linker  # noqa: E402
-from media_coordinator.progress import DEVICE, Progress, ProgressStore, is_watched, parse_time, ta_hold  # noqa: E402
+from media_coordinator.progress import DEVICE, TA_PLUGIN, Progress, ProgressStore, is_watched, parse_time, ta_hold  # noqa: E402
 from media_coordinator.ta import TubeArchivist  # noqa: E402
 from media_coordinator.watcher import Watcher  # noqa: E402
 from tests.fakes import FakeArchiver, FakeJellyfin, FakeTA, FakeYouTube  # noqa: E402
@@ -105,6 +105,7 @@ class AppSaveTest(Fixture):
         self.assertEqual((record["device"], record["player"], record["finished"]), ("Pixel", "p1", False))
         self.hub.drain()
         self.assertEqual(self.writes(), [
+            ("save", Y2, "Pixel (player p1): place 2:00", "log", None),
             ("tubearchivist", Y2, "place 2:00, not watched", "log", None),
             ("jellyfin", "jf-ta2", "place 2:00, not watched", "log", None)])
         self.assertEqual((self.ta.progress_posts, self.ta.watched_posts, self.jf.user_data), ([], [], {}))
@@ -137,7 +138,7 @@ class AppSaveTest(Fixture):
         self.hub.drain()
         self.assertEqual(self.ta.watched_posts[-1], (Y2, False))
         self.assertEqual(self.ta.progress_posts[-1], (Y2, 30.0))
-        self.assertTrue(all(r[4] == "ok" for r in self.writes()))
+        self.assertTrue(all(r[4] == "ok" for r in self.writes() if r[0] != "save"))
 
     def test_small_moves_wait(self):
         self.hub.set_mode("on")
@@ -167,7 +168,8 @@ class AppSaveTest(Fixture):
         film = self.save(jellyfin_id="jf-film", position=60.0)
         self.assertEqual(film["jellyfin_id"], "jf-film")
         self.hub.drain()
-        self.assertEqual([w[1] for w in self.writes()], [Y2, "jf-ta2"])   # Jellyfin's own film: kept only
+        self.assertEqual([(w[0], w[1]) for w in self.writes()],   # Jellyfin's own film: kept only
+                         [("save", Y2), ("save", "jf-film"), ("tubearchivist", Y2), ("jellyfin", "jf-ta2")])
 
     def test_continue_watching(self):
         self.save(youtube_id=Y1, position=600.0, duration=10800.0, updated_at="2026-12-02T15:00:00+00:00")
@@ -222,6 +224,13 @@ class JrwiTest(Fixture):
         self.assertEqual(self.writes(), [])
         self.assertIsNotNone(self.db.get_meta("archiver_progress_since"))
 
+    def test_archive_saves_are_listed(self):
+        self.db.set_meta("archiver_progress_since", "2026-12-02T16:00:00+00:00")
+        self.archiver.progress_items = [self.item("2026-12-02T16:01:00+00:00")]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertEqual(self.writes()[0][:3], ("save", "archive 300", "Pixel, in the archive (player x): place 16:40"))
+
 
 class JellyfinClientsTest(Fixture):
     def told(self, item_id, seconds, played=False, when="2026-12-02T16:30:00.0000000Z"):
@@ -268,7 +277,7 @@ class JellyfinClientsTest(Fixture):
         self.told("jf-film", 10)
         self.told("jf-film", 3000)
         self.assertEqual(self.hub.store.get("jellyfin", "jf-film")["position"], 3000.0)
-        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.writes(), [("save", "jf-film", "Jellyfin: place 50:00", "log", None)])
 
 
 class ApiTest(Fixture):
@@ -355,6 +364,36 @@ class ApiTest(Fixture):
         self.assertIn("place 2:00, not watched", self.browser.get("/settings")[2])
         self.browser.post("/settings/progress", {"mode": "nonsense"})
         self.assertEqual(self.hub.mode(), "on")
+
+
+class SwitchOverTest(Fixture):
+    def test_an_event_when_the_mode_changes(self):
+        self.hub.set_mode("log")                  # no change, no event
+        self.hub.set_mode("on")
+        self.hub.set_mode("log")
+        events = [e for e in self.events.after(0, 100) if e["type"] == "progress_writes_changed"]
+        self.assertEqual([e["data"] for e in events], [{"from": "log", "to": "on"}, {"from": "on", "to": "log"}])
+
+    def test_the_plugins_sync(self):
+        self.assertEqual(self.hub.plugin_sync()["state"], "unknown")   # not an administrator
+        self.assertIn("administrator", self.hub.plugin_sync()["why"])
+        self.jf.admin = True
+        self.assertEqual(self.hub.plugin_sync()["state"], "unknown")   # kept for 5 minutes
+        self.assertEqual(self.hub.plugin_sync(fresh=True)["state"], "absent")
+        self.jf.plugins[TA_PLUGIN] = {"JFTAProgressSync": True, "TAJFProgressSync": False}
+        state = self.hub.plugin_sync(fresh=True)
+        self.assertEqual((state["state"], state["directions"]), ("on", ["Jellyfin to TubeArchivist"]))
+        self.jf.plugins[TA_PLUGIN] = {"JFTAProgressSync": False, "TAJFProgressSync": False}
+        self.assertEqual(self.hub.plugin_sync(fresh=True)["state"], "off")
+
+    def test_saves_are_listed_beside_writes(self):
+        self.save(youtube_id=Y2, position=120.0, duration=600.0, player="3f0c9a2b77")
+        self.save(youtube_id=Y2, position=124.0)  # a small move: not listed again
+        self.hub.drain()
+        self.assertEqual([(w[0], w[2]) for w in self.writes()], [
+            ("save", "Pixel (player 3f0c9a2b): place 2:00"),
+            ("tubearchivist", "place 2:04, not watched"),   # the latest place waiting when the write is made
+            ("jellyfin", "place 2:04, not watched")])
 
 
 if __name__ == "__main__":

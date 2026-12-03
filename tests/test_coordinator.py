@@ -205,7 +205,7 @@ class ApiTest(unittest.TestCase):
     def test_ping(self):
         status, ping = self.call("GET", "/api/ping")
         self.assertEqual(status, 200)
-        self.assertEqual((ping["name"], ping["contract"]), ("media-coordinator", "0.4"))
+        self.assertEqual((ping["name"], ping["contract"]), ("media-coordinator", "0.5"))
         self.assertIn("stream", ping["features"])
         self.assertNotIn("device", ping)
         status, ping = self.call("GET", "/api/ping", token=self.app_token)

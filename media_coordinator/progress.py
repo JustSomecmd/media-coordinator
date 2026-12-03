@@ -83,6 +83,8 @@ WRITES_KEPT = 1000
 MIN_MOVE = 10.0                    # a place that moved less than this isn't written again...
 MIN_GAP = 60.0                     # ...unless this long has passed since the last write
 KINDS = {"youtube_id": "youtube", "jellyfin_id": "jellyfin"}
+TA_PLUGIN = "dc97d0c6-28b0-4242-afb4-5833ae1b3715"   # TubeArchivistMetadata's GUID (its Constants.cs)
+PLUGIN_CHECK_EVERY = 300
 
 
 def parse_time(value) -> float | None:
@@ -223,6 +225,8 @@ class Progress(threading.Thread):
         self.archiver_items_seen: dict[int, str] = {}
         self.next_archiver = 0.0
         self.state = {"archiver": {"error": None, "read": None}}
+        self.saves_noted: dict[tuple, tuple] = {}
+        self._plugin: tuple[float, dict] | None = None
         self.archiver_features = lambda: []   # the archiver link's ping features, set where it's started
 
     # -- settings ---------------------------------------------------------------------------
@@ -234,9 +238,55 @@ class Progress(threading.Thread):
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
             raise ValueError(mode)
+        before = self.mode()
         self.db.set_meta("progress_mode", mode)
+        if before != mode and self.store.events is not None:
+            # Kept and numbered, so apps that read progress_writes switch at once, or when they open.
+            self.store.events.add("progress_writes_changed", {"from": before, "to": mode})
         if mode != "off" and not self.db.get_meta("archiver_progress_since"):
             self.db.set_meta("archiver_progress_since", iso(self.clock()))
+
+    def plugin_sync(self, fresh: bool = False) -> dict:
+        """Whether the TubeArchivist Jellyfin plugin (TubeArchivistMetadata) copies progress
+        between the two, which would race the coordinator's writes once they're on.
+        `state`: `on`, `off`, `absent` (not installed), or `unknown` (the coordinator's Jellyfin
+        user isn't an admin, so Jellyfin won't show plugin settings, or Jellyfin can't be asked)."""
+        if not fresh and self._plugin and time.monotonic() - self._plugin[0] < PLUGIN_CHECK_EVERY:
+            return self._plugin[1]
+        config = self.connections.jellyfin()
+        if not config:
+            answer = {"state": "unknown", "why": "not signed in to Jellyfin"}
+        else:
+            client = Jellyfin(config["url"], config["token"], config["device_id"], config["user_id"])
+            try:
+                plugin = client.plugin_configuration(TA_PLUGIN)
+                if plugin is None:
+                    answer = {"state": "absent"}
+                else:
+                    directions = [name for key, name in (("JFTAProgressSync", "Jellyfin to TubeArchivist"),
+                                                         ("TAJFProgressSync", "TubeArchivist to Jellyfin"))
+                                  if plugin.get(key)]
+                    answer = {"state": "on" if directions else "off", "directions": directions}
+            except JellyfinError as err:
+                why = ("the coordinator's Jellyfin user isn't an administrator, and Jellyfin shows plugin "
+                       "settings only to administrators") if err.status == 403 else str(err)
+                answer = {"state": "unknown", "why": why}
+        self._plugin = (time.monotonic(), answer)
+        return answer
+
+    def note_save(self, key: str, who: str, player: str | None, position: float, finished: bool) -> None:
+        """A save that came in, listed beside the writes it led to (log only and on)."""
+        if self.mode() == "off":
+            return
+        last = self.saves_noted.get((who, key))
+        now = time.monotonic()
+        if last and last[1] == finished and abs(last[0] - position) < MIN_MOVE and now - last[2] < MIN_GAP:
+            return
+        self.saves_noted[(who, key)] = (position, finished, now)
+        if len(self.saves_noted) > 5000:
+            self.saves_noted.clear()
+        text = f"{who}{f' (player {player[:8]})' if player else ''}: place {clock_text(position)}"
+        self.store.note_write("save", key, text + (", watched" if finished else ""), self.mode(), None)
 
     def watched_left(self) -> float:
         value = self.db.get_meta("archiver_watched_left")
@@ -281,6 +331,8 @@ class Progress(threading.Thread):
             finished = bool(is_watched(float(position), duration, self.watched_left()))
         record, changed = self.store.save(kind, key, float(position), duration, finished, updated_at,
                                           device["name"], player, "app")
+        if changed:
+            self.note_save(key, device["name"], player, record["position"], record["finished"])
         if changed and kind == "youtube":
             self.plan_youtube(key, record)
         return record
@@ -343,6 +395,9 @@ class Progress(threading.Thread):
         if item.get("device") == DEVICE:
             return  # the coordinator's own save, back again
         finished = bool(item.get("finished"))
+        if isinstance(item.get("position"), (int, float)):
+            self.note_save(f"archive {item_id}", f"{item.get('device') or 'The archive'}, in the archive",
+                           item.get("player"), float(item["position"]), finished)
         done_youtube: set[str] = set()
         for version in item.get("versions") or []:
             post_id = version.get("post_id")
@@ -404,6 +459,7 @@ class Progress(threading.Thread):
                     continue
                 if played:
                     continue  # Jellyfin's 90% mark isn't the archive's; mark watched in the apps
+                self.note_save(f"archive post {row['jrwi_post']}", "Jellyfin", None, position, False)
                 body = {"position": position, "updated_at": iso(stamp), "device": DEVICE}
                 if before[1] and not played and ticks == 0:
                     body["finished"] = False  # marked unplayed in Jellyfin
@@ -416,6 +472,8 @@ class Progress(threading.Thread):
                 position = duration or position
             record, changed = self.store.save(kind, key, position, duration, finished, stamp, "Jellyfin", None,
                                               "jellyfin")
+            if changed:
+                self.note_save(key, "Jellyfin", None, record["position"], record["finished"])
             if changed and kind == "youtube":
                 self.plan_youtube(key, record, skip_jellyfin=item_id)
 
