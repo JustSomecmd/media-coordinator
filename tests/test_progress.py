@@ -396,5 +396,68 @@ class SwitchOverTest(Fixture):
             ("jellyfin", "place 2:04, not watched")])
 
 
+class CompareTest(Fixture):
+    def app_wrote(self, target, key, at, position=None, watched=None, device="Pixel"):
+        self.hub.store.add_client_writes(device, [{"target": target, "id": key, "at": at, "position": position,
+                                                   "watched": watched, "player": "p1", "ok": True}])
+
+    def test_side_by_side(self):
+        from media_coordinator.compare import compare, to_csv
+        now = self.hub.store.clock()
+        self.save(youtube_id=Y2, position=120.0, duration=600.0, player="p1")
+        self.hub.drain()          # the coordinator would write TubeArchivist and Jellyfin
+        self.app_wrote("tubearchivist", Y2, now + 2, 121.0, False)       # the same, by the app
+        self.app_wrote("jellyfin", "jf-ta2", now + 3, 160.0)             # a place 40 s on
+        self.app_wrote("tubearchivist", Y2, now + 9, 125.0)              # a small move
+        self.app_wrote("jellyfin", "jf-film", now + 4, 30.0)             # the coordinator writes nothing here
+        rows, summary = compare(self.db, now - 60, now + 60)
+        finals = {(r["server"], r["id"]): r for r in rows if r["kind"] == "final"}
+        self.assertEqual(finals[("TubeArchivist", Y2)]["verdict"], "same")
+        self.assertEqual(finals[("Jellyfin", "jf-ta2")]["verdict"], "place differs")
+        self.assertEqual(finals[("Jellyfin", "jf-ta2")]["place_difference"], 40.0)
+        self.assertEqual(finals[("Jellyfin", "jf-film")]["verdict"], "only apps")
+        self.assertEqual(summary["pair"], {"same": 1, "place differs": 1})
+        self.assertEqual((summary["small move"], summary["only apps"]), (1, 1))
+        self.assertEqual(finals[("TubeArchivist", Y2)]["what"], "")
+        data = to_csv(rows).decode("utf-8-sig")
+        self.assertTrue(data.startswith("kind,server,id,what,verdict"))
+        self.assertIn("final,Jellyfin,jf-ta2,TA copy of Y2,place differs,40.0", data)
+
+    def test_watched_differs(self):
+        from media_coordinator.compare import compare
+        now = self.hub.store.clock()
+        self.save(youtube_id=Y2, position=590.0, duration=600.0)      # watched by the archive's rule
+        self.hub.drain()
+        self.app_wrote("tubearchivist", Y2, now + 1, 590.0, False)
+        rows, summary = compare(self.db, now - 60, now + 60)
+        self.assertEqual(summary["final"].get("watched differs"), 1)
+
+
+class ClientWritesApiTest(ApiTest):
+    def test_the_apps_writes(self):
+        self.assertIn("progress_compare", self.call("GET", "/api/ping")[1]["features"])
+        ok = {"target": "tubearchivist", "id": Y2, "at": "2026-12-03T20:00:00+00:00", "position": 61.5,
+              "watched": False, "player": "abc", "ok": True}
+        status, answer = self.call("POST", "/api/progress/writes", {"writes": [ok, {**ok, "target": "archiver",
+                                                                                     "id": 300, "position": None}]})
+        self.assertEqual((status, answer), (200, {"kept": 2}))
+        row = self.db.one("SELECT * FROM client_writes ORDER BY id LIMIT 1")
+        self.assertEqual((row["device"], row["key"], row["position"], row["watched"]), ("Pixel", Y2, 61.5, 0))
+        for bad in ({"writes": []}, {"writes": [{**ok, "target": "youtube"}]}, {"writes": [{**ok, "at": "now"}]},
+                    {"writes": [{**ok, "position": -2}]}, {"writes": [{**ok, "watched": "no"}]}, {"x": 1}):
+            self.assertEqual(self.call("POST", "/api/progress/writes", bad)[0], 400, bad)
+
+    def test_the_download(self):
+        self.save(youtube_id=Y2, position=120.0, duration=600.0)
+        self.hub.drain()
+        page = self.browser.get("/settings")[2]
+        self.assertIn("Compared with the apps", page)
+        self.assertIn("2 coordinator writes, 0 app writes (no app yet)", page)
+        status, headers, body = self.browser.get("/progress/compare.csv?days=7")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment; filename=\"progress-compare-", headers.get("content-disposition"))
+        self.assertIn("only coordinator", body)
+
+
 if __name__ == "__main__":
     unittest.main()

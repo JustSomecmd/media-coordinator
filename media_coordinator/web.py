@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime
 from collections import defaultdict, deque
 from html import escape
 from xml.sax.saxutils import quoteattr
@@ -23,6 +24,7 @@ from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
 from .archiver import Archiver, ArchiverError, ArchiverUnauthorized
+from .compare import compare, to_csv
 from .connections import NTFY_TYPES, Connections
 from .devices import KINDS, Devices
 from .jellyfin import Jellyfin, JellyfinError
@@ -235,7 +237,7 @@ class Services:
         if self.push is not None:
             extra.append("unified_push")
         if self.progress is not None:
-            extra.append("progress")
+            extra += ["progress", "progress_compare"]
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
         if self.jellyfin is not None and self.connections.jellyfin():
@@ -477,12 +479,35 @@ class Page:
                            "sync in Jellyfin (Dashboard, Plugins, TubeArchivistMetadata), so the two don't race. "
                            f"The coordinator can't check it: {esc(plugin.get('why') or 'unknown')}.</p>")
         rule = hub.watched_left()
+        until = time.time()
+        _, summary = compare(self.db, until - 7 * 86400, until)
+
+        def counts(part: dict) -> str:
+            order = ["same", "place differs", "watched differs", "can't compare", "only coordinator", "only apps"]
+            listed = [f"{part[k]:,} {k}" for k in order if part.get(k)]
+            return ", ".join(listed) if listed else "none yet"
+
+        devices = ", ".join(summary["devices"]) or "no app yet"
+        compared = (
+            "<h3>Compared with the apps</h3>"
+            f"<p>Last 7 days: {summary['coordinator_writes']:,} coordinator writes, {summary['app_writes']:,} "
+            f"app writes ({esc(devices)}), over {summary['items']:,} items.</p>"
+            "<ul class=\"plain\">"
+            f"<li><b>Where each item was left:</b> {esc(counts(summary['final']))}.</li>"
+            f"<li><b>Write by write:</b> {esc(counts(summary['pair']))}; {summary['only coordinator']:,} only the "
+            f"coordinator's, {summary['only apps']:,} only the apps' "
+            f"({summary['small move']:,} more were small moves the coordinator leaves for a minute).</li></ul>"
+            "<p class=\"hint\">The apps report their own writes once they have their phase 3 versions. "
+            "Places within 15 seconds count as the same; TubeArchivist's place is compared as saved, not as "
+            "held back.</p>"
+            "<p><a class=\"button quiet\" href=\"progress/compare.csv?days=7\" download>Download the last 7 days</a> "
+            "<a class=\"button quiet\" href=\"progress/compare.csv?days=30\" download>All 30 days</a></p>")
         return ("<div class=\"panel\"><h2>Progress</h2>"
                 "<form method=\"post\" action=\"settings/progress\" class=\"stack\">"
                 f"<fieldset><legend>Writing to the other servers</legend>{choices}</fieldset>"
                 "<button>Save</button></form>" + plugin_html +
                 f"<p class=\"hint\">Watched when {rule:.0f} seconds or less are left (or the last 5% of something "
-                "shorter), the archive's rule from its Settings.</p>" + written + "</div>")
+                "shorter), the archive's rule from its Settings.</p>" + compared + written + "</div>")
 
     def links_panel(self) -> str:
         linker = self.services.links
@@ -1064,6 +1089,22 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.stream_now()
         elif path == "/settings":
             self.send_html(self.page.settings(self.take_flash()))
+        elif path == "/progress/compare.csv" and self.page.services.progress is not None:
+            try:
+                days = min(max(int(self.query().get("days") or 7), 1), 30)
+            except ValueError:
+                days = 7
+            until = time.time()
+            rows, _ = compare(self.page.db, until - days * 86400, until)
+            stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+            data = to_csv(rows)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="progress-compare-{stamp}.csv"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
         elif path == "/devices":
             session_id = self.session_id()
             with self.lock:

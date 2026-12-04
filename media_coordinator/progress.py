@@ -71,7 +71,29 @@ CREATE TABLE IF NOT EXISTS progress_writes (
     mode TEXT NOT NULL,
     result TEXT
 );
+CREATE INDEX IF NOT EXISTS progress_writes_at ON progress_writes(at);
+CREATE TABLE IF NOT EXISTS client_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    received REAL NOT NULL,
+    device TEXT,
+    player TEXT,
+    target TEXT NOT NULL,
+    key TEXT NOT NULL,
+    position REAL,
+    watched INTEGER,
+    played TEXT,
+    ok INTEGER,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS client_writes_at ON client_writes(at);
 """
+
+# Columns added to progress_writes in 0.8.2, for the comparison with the apps' own writes.
+WRITE_COLUMNS = (("place", "REAL"), ("sent", "REAL"), ("watched", "INTEGER"))
+CLIENT_TARGETS = ("tubearchivist", "jellyfin", "archiver")
+LOG_DAYS = 30                      # how long the coordinator's writes and the apps' are kept
+LOG_ROWS = 100_000
 
 MODES = ("off", "log", "on")
 DEFAULT_MODE = "log"
@@ -79,7 +101,6 @@ DEVICE = "media-coordinator"       # the device name on the coordinator's saves 
 WATCHED_LEFT_DEFAULT = 120.0       # the archive's default, used until its ping has been read
 ARCHIVER_EVERY = 15
 ECHO_SECONDS = 120
-WRITES_KEPT = 1000
 MIN_MOVE = 10.0                    # a place that moved less than this isn't written again...
 MIN_GAP = 60.0                     # ...unless this long has passed since the last write
 KINDS = {"youtube_id": "youtube", "jellyfin_id": "jellyfin"}
@@ -142,7 +163,12 @@ class ProgressStore:
         self.db = db
         self.events = events
         self.clock = clock
-        db.connect().executescript(SCHEMA)
+        conn = db.connect()
+        conn.executescript(SCHEMA)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(progress_writes)")}
+        for name, kind in WRITE_COLUMNS:
+            if name not in have:
+                conn.execute(f"ALTER TABLE progress_writes ADD COLUMN {name} {kind}")
 
     @staticmethod
     def shape(row) -> dict:
@@ -192,11 +218,37 @@ class ProgressStore:
 
     # what the coordinator wrote, or would have
 
-    def note_write(self, target: str, key: str, what: str, mode: str, result: str | None) -> None:
-        self.db.execute("INSERT INTO progress_writes(at, target, key, what, mode, result) VALUES(?, ?, ?, ?, ?, ?)",
-                        (self.clock(), target, key, what, mode, result))
-        self.db.execute("DELETE FROM progress_writes WHERE id <= (SELECT MAX(id) FROM progress_writes) - ?",
-                        (WRITES_KEPT,))
+    def note_write(self, target: str, key: str, what: str, mode: str, result: str | None,
+                   place: float | None = None, sent: float | None = None, watched: bool | None = None) -> None:
+        self.db.execute("INSERT INTO progress_writes(at, target, key, what, mode, result, place, sent, watched) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (self.clock(), target, key, what, mode, result, place, sent,
+                         None if watched is None else int(watched)))
+        self.trim("progress_writes")
+
+    def trim(self, table: str) -> None:
+        self.db.execute(f"DELETE FROM {table} WHERE at < ?", (self.clock() - LOG_DAYS * 86400,))
+        self.db.execute(f"DELETE FROM {table} WHERE id <= (SELECT MAX(id) FROM {table}) - ?", (LOG_ROWS,))
+
+    def add_client_writes(self, device: str, writes: list[dict]) -> int:
+        """What an app wrote to TubeArchivist, Jellyfin or the archiver itself (already checked)."""
+        now = self.clock()
+        conn = self.db.connect()
+        conn.execute("BEGIN")
+        try:
+            for w in writes:
+                conn.execute(
+                    "INSERT INTO client_writes(at, received, device, player, target, key, position, watched, played, "
+                    "ok, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (w["at"], now, device, w.get("player"), w["target"], w["id"], w.get("position"),
+                     None if w.get("watched") is None else int(w["watched"]), w.get("played"),
+                     None if w.get("ok") is None else int(w["ok"]), w.get("error")))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self.trim("client_writes")
+        return len(writes)
 
     def writes(self, limit: int = 50) -> list:
         return self.db.all("SELECT * FROM progress_writes ORDER BY id DESC LIMIT ?", (limit,))
@@ -505,8 +557,9 @@ class Progress(threading.Thread):
                     and time.monotonic() - last[2] < MIN_GAP:
                 return
         what = self.describe(target, job)
+        fields = self.fields(target, job)
         if mode == "log":
-            self.store.note_write(target, key, what, mode, None)
+            self.store.note_write(target, key, what, mode, None, **fields)
             if target != "archiver":
                 self.last_written[(target, key)] = (job["position"], job["finished"], time.monotonic())
             return
@@ -517,12 +570,24 @@ class Progress(threading.Thread):
                 self.write_jellyfin(key, job)
             else:
                 self.write_archiver(int(key), job)
-            self.store.note_write(target, key, what, mode, "ok")
+            self.store.note_write(target, key, what, mode, "ok", **fields)
             if target != "archiver":
                 self.last_written[(target, key)] = (job["position"], job["finished"], time.monotonic())
         except Exception as err:  # noqa: BLE001 - one failed write doesn't stop the others
-            self.store.note_write(target, key, what, mode, f"failed: {err}")
+            self.store.note_write(target, key, what, mode, f"failed: {err}", **fields)
             log.info("Progress: writing to %s failed: %s", target, err)
+
+    @staticmethod
+    def fields(target: str, job: dict) -> dict:
+        """The write in numbers, for the comparison: the place saved, the place sent, the mark."""
+        if target == "archiver":
+            body = job["body"]
+            return {"place": body["position"], "sent": body["position"],
+                    "watched": body.get("finished")}  # None: left to the archive
+        if job["finished"]:
+            return {"place": job["position"], "sent": None, "watched": True}
+        sent = ta_hold(job["position"], job["duration"]) if target == "tubearchivist" else job["position"]
+        return {"place": job["position"], "sent": sent, "watched": False}
 
     @staticmethod
     def describe(target: str, job: dict) -> str:
