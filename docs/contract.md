@@ -24,7 +24,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 ## Changes
 
 - **v0.6 (coordinator 0.8.2):** `POST /api/progress/writes` (feature `progress_compare`), asked
-  for by the user. Nothing in v0.5 changed.
+  for by the user. Nothing in v0.5 changed. Coordinator 0.8.3 tells an app's own play session
+  through Jellyfin from a play in Jellyfin's own clients (Progress, below), with no change to the
+  API.
 - **v0.5 (coordinator 0.8.1):** event type `progress_writes_changed` (with feature `progress`),
   asked for by the Tubedroid chat for the switch-over. Nothing in v0.4 changed.
 - **v0.4 (coordinator 0.8.0):** `PUT` and `GET /api/progress`, `GET /api/continue`, the stream's
@@ -430,6 +432,17 @@ PUT /api/progress
     90%, and marking it unplayed in Jellyfin sends `finished: false`. Jellyfin's own items are
     kept only. The first word about an item after the coordinator starts is only noted, as a
     play starting repeats the old place with a new time.
+  - **An app's own play session through Jellyfin** (0.8.3, from the Tubedroid chat's note of
+    2026-12-04): apps that play a TubeArchivist copy or an archived JRWI video from Jellyfin
+    report the play session to Jellyfin, so Jellyfin tells of it when it stops, and marks the
+    item played at its own 90%. Jellyfin's word is held 20 seconds, so the app's last save
+    arrives first. Then, for a TubeArchivist copy the app saved here (`PUT /api/progress`)
+    within 10 minutes of Jellyfin's change, or an archived video whose place in the archive
+    (`GET /api/progress/{post}`) an app saved within 10 minutes, it counts as the app's
+    session: nothing is taken from it (no watched mark to TubeArchivist, no save to the
+    archiver), and if Jellyfin left the item somewhere else than the app's place and the
+    archive's rule say, the coordinator writes that back to the Jellyfin item. That write
+    answers Jellyfin's own, so it always comes after it.
 - **`off`:** saves are kept and answered; nothing is written or listed.
 - **When it changes (v0.5):** a kept, numbered event `progress_writes_changed` with
   `data: {"from": "log", "to": "on"}`, on the stream and in `GET /api/events`. An app holding

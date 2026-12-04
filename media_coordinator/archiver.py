@@ -137,6 +137,16 @@ class Archiver:
         answer = self._request("GET", "/api/progress", {"since": since, "limit": str(limit)})
         return answer if isinstance(answer, dict) else {"items": [], "more": False, "next_since": since}
 
+    def progress(self, post_id: int) -> dict | None:
+        """GET /api/progress/{post}: the place in that post's timeline, with the save's device and time."""
+        try:
+            answer = self._request("GET", f"/api/progress/{int(post_id)}")
+        except ArchiverError as err:
+            if err.status == 404:
+                return None
+            raise
+        return answer if isinstance(answer, dict) else None
+
     def save_progress(self, post_id: int, body: dict) -> dict:
         return self._request("PUT", f"/api/progress/{int(post_id)}", body=body) or {}
 

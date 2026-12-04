@@ -32,6 +32,7 @@ tells of them.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import logging
 import queue
@@ -106,6 +107,9 @@ MIN_GAP = 60.0                     # ...unless this long has passed since the la
 KINDS = {"youtube_id": "youtube", "jellyfin_id": "jellyfin"}
 TA_PLUGIN = "dc97d0c6-28b0-4242-afb4-5833ae1b3715"   # TubeArchivistMetadata's GUID (its Constants.cs)
 PLUGIN_CHECK_EVERY = 300
+APP_SESSION_WAIT = 20.0    # Jellyfin's word is held this long, so an app's last save can come first
+APP_SESSION_WINDOW = 600.0  # an app saved within this of Jellyfin's change: it's that app's play session
+PLACE_OK = 15.0
 
 
 def parse_time(value) -> float | None:
@@ -278,6 +282,8 @@ class Progress(threading.Thread):
         self.next_archiver = 0.0
         self.state = {"archiver": {"error": None, "read": None}}
         self.saves_noted: dict[tuple, tuple] = {}
+        self.held: collections.deque = collections.deque()   # (due, Jellyfin's entries)
+        self.held_lock = threading.Lock()
         self._plugin: tuple[float, dict] | None = None
         self.archiver_features = lambda: []   # the archiver link's ping features, set where it's started
 
@@ -475,11 +481,24 @@ class Progress(threading.Thread):
     # -- Jellyfin's own clients ------------------------------------------------------------
 
     def user_data(self, entries: list[dict]) -> None:
-        """From the Jellyfin follower's thread: queued, so it never waits on a write."""
-        try:
-            self.work.put_nowait(("user_data", entries, None))
-        except queue.Full:
-            pass
+        """From the Jellyfin follower's thread. Held for APP_SESSION_WAIT seconds first: when an app
+        plays through Jellyfin and stops, its last save to the coordinator (or the archiver) and
+        Jellyfin's word of the stopped session come at about the same time, and the save has to be
+        in hand to tell the app's session from a play in Jellyfin's own clients."""
+        with self.held_lock:
+            self.held.append((time.monotonic() + APP_SESSION_WAIT, entries))
+
+    def release_held(self, everything: bool = False) -> None:
+        while True:
+            with self.held_lock:
+                if not self.held or (not everything and self.held[0][0] > time.monotonic()):
+                    return
+                _, entries = self.held.popleft()
+            self.jellyfin_told(entries)
+
+    def next_held(self) -> float | None:
+        with self.held_lock:
+            return self.held[0][0] if self.held else None
 
     def jellyfin_told(self, entries: list[dict]) -> None:
         mode = self.mode()
@@ -506,9 +525,31 @@ class Progress(threading.Thread):
                 continue
             stamp = parse_time(entry.get("LastPlayedDate")) or self.clock()
             position = ticks / 10_000_000
+            if row is not None and row["youtube_id"]:
+                saved = self.store.row("youtube", row["youtube_id"])
+                if saved is not None and saved["source"] == "app" \
+                        and abs(stamp - saved["updated_at"]) <= APP_SESSION_WINDOW:
+                    # An app's own play session through this Jellyfin copy (Tubedroid's way): the app's
+                    # saves have the place. Jellyfin's mark (at its own 90%) isn't taken; Jellyfin is
+                    # put back to the app's place and the archive's rule instead.
+                    self.app_session(item_id, row["youtube_id"], saved["position"], saved["duration"],
+                                     bool(saved["finished"]), ticks, played, saved["device"])
+                    continue
             if row is not None and row["jrwi_post"] is not None:
                 if mode == "off":
                     continue
+                saved = self.archive_place(row["jrwi_post"])
+                if saved is not None and saved.get("device") not in (None, DEVICE):
+                    saved_at = parse_time(saved.get("updated_at"))
+                    if saved_at is not None and abs(stamp - saved_at) <= APP_SESSION_WINDOW \
+                            and isinstance(saved.get("position"), (int, float)):
+                        # An app's play session through the archived video in Jellyfin: the app saved
+                        # it to the archive itself, so nothing goes there; Jellyfin is put back to
+                        # the archive's place.
+                        self.app_session(item_id, f"archive post {row['jrwi_post']}", float(saved["position"]),
+                                         saved.get("duration"), bool(saved.get("finished")), ticks, played,
+                                         saved.get("device"))
+                        continue
                 if played:
                     continue  # Jellyfin's 90% mark isn't the archive's; mark watched in the apps
                 self.note_save(f"archive post {row['jrwi_post']}", "Jellyfin", None, position, False)
@@ -528,6 +569,33 @@ class Progress(threading.Thread):
                 self.note_save(key, "Jellyfin", None, record["position"], record["finished"])
             if changed and kind == "youtube":
                 self.plan_youtube(key, record, skip_jellyfin=item_id)
+
+    def archive_place(self, post_id: int) -> dict | None:
+        client = self.archiver()
+        if client is None:
+            return None
+        try:
+            return client.progress(post_id)
+        except ArchiverError as err:
+            log.info("Progress: asking the archiver about post %s: %s", post_id, err)
+            return None
+
+    def app_session(self, item_id: str, key: str, place: float, duration, finished: bool, ticks: int,
+                    played: bool, device: str | None) -> None:
+        """Jellyfin told of an app's own play session. If it left the item elsewhere than the app's
+        place and the archive's rule say (such as played at Jellyfin's 90%), write that back to it.
+        This write comes after Jellyfin's own, as it answers it."""
+        if self.mode() == "off":
+            return
+        here = ticks / 10_000_000
+        agrees = (played == finished) and (finished or abs(here - place) <= PLACE_OK)
+        state = "played" if played else f"place {clock_text(here)}"
+        self.store.note_write("save", key, f"Jellyfin, from {device or 'an app'}'s play session: {state}"
+                              + ("" if agrees else " (not what the app saved)"), self.mode(), None)
+        if agrees:
+            return
+        self.want("jellyfin", item_id, {"position": place, "duration": duration, "finished": finished,
+                                        "updated_at": iso(self.clock()), "force": True})
 
     def item_duration(self, item_id: str) -> float | None:
         config = self.connections.jellyfin()
@@ -550,7 +618,7 @@ class Progress(threading.Thread):
         mode = self.mode()
         if mode == "off":
             return
-        if target != "archiver":
+        if target != "archiver" and not job.get("force"):
             last = self.last_written.get((target, key))
             position = job["position"]
             if last and last[1] == job["finished"] and abs(last[0] - position) < MIN_MOVE \
@@ -651,7 +719,15 @@ class Progress(threading.Thread):
                 except Exception:  # noqa: BLE001
                     log.exception("Progress: reading the archiver's saves went wrong")
             try:
-                kind, a, b = self.work.get(timeout=max(0.1, self.next_archiver - time.monotonic()))
+                self.release_held()
+            except Exception:  # noqa: BLE001
+                log.exception("Progress: Jellyfin's change went wrong")
+            wake = self.next_archiver
+            held = self.next_held()
+            if held is not None:
+                wake = min(wake, held)
+            try:
+                kind, a, b = self.work.get(timeout=max(0.1, wake - time.monotonic()))
             except queue.Empty:
                 continue
             try:
@@ -663,7 +739,8 @@ class Progress(threading.Thread):
                 log.exception("Progress: a change went wrong")
 
     def drain(self) -> None:
-        """For tests: do what's queued now."""
+        """For tests: do what's queued now, Jellyfin's held word too."""
+        self.release_held(everything=True)
         while True:
             try:
                 kind, a, b = self.work.get_nowait()
