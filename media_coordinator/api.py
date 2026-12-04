@@ -15,16 +15,17 @@ from urllib.parse import parse_qs
 
 from . import VERSION
 from .events import iso
-from .progress import parse_time
+from .progress import CLIENT_TARGETS, parse_time
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.5"
+CONTRACT = "0.6"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
+CLIENT_WRITES_MAX = 200
 STREAM_KEEPALIVE = 15.0
 STREAM_LIFETIME = 600.0
 STREAM_BATCH = 500
@@ -122,6 +123,10 @@ class ApiMixin:
                 self.api_read()
         elif path == "/api/push/test":
             self.api_push("TEST")
+        elif path == "/api/progress/writes":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_client_writes(device)
         elif path == "/api/links":
             if self.api_device("app") is not None:
                 body = self.read_json()
@@ -211,6 +216,60 @@ class ApiMixin:
             self.api_error(400, "bad_request", str(err))
             return
         self.api_json(200, record)
+
+    def api_client_writes(self, device) -> None:
+        """POST /api/progress/writes: what the app wrote itself, to set beside the coordinator's log."""
+        hub = self.progress_hub()
+        if hub is None:
+            return
+        body = self.read_json()
+        writes = body.get("writes") if isinstance(body, dict) else None
+        if not isinstance(writes, list) or not writes or len(writes) > CLIENT_WRITES_MAX:
+            self.api_error(400, "bad_request", f'Send JSON: {{"writes": [...]}}, 1 to {CLIENT_WRITES_MAX} at a time')
+            return
+        now = time.time()
+        checked = []
+        for n, w in enumerate(writes):
+            where = f"writes[{n}]"
+            if not isinstance(w, dict):
+                self.api_error(400, "bad_request", f"{where} should be an object")
+                return
+            target, key = w.get("target"), w.get("id")
+            if target not in CLIENT_TARGETS:
+                self.api_error(400, "bad_request", f"{where}.target should be one of " + ", ".join(CLIENT_TARGETS))
+                return
+            if isinstance(key, int) and not isinstance(key, bool):
+                key = str(key)
+            if not isinstance(key, str) or not key or len(key) > 64:
+                self.api_error(400, "bad_request", f"{where}.id should be the YouTube ID, Jellyfin item ID or post ID")
+                return
+            at = parse_time(w.get("at"))
+            if at is None:
+                self.api_error(400, "bad_request", f"{where}.at should be a time with a UTC offset")
+                return
+            position = w.get("position")
+            if position is not None and (isinstance(position, bool) or not isinstance(position, (int, float))
+                                         or position < 0):
+                self.api_error(400, "bad_request", f"{where}.position should be seconds, or null")
+                return
+            entry = {"target": target, "id": key, "at": min(at, now),
+                     "position": None if position is None else float(position)}
+            for name in ("watched", "ok"):
+                if w.get(name) is not None and not isinstance(w.get(name), bool):
+                    self.api_error(400, "bad_request", f"{where}.{name} should be true, false or null")
+                    return
+                entry[name] = w.get(name)
+            for name, size in (("player", 64), ("played", 64), ("error", 300)):
+                value = w.get(name)
+                if value is not None and not isinstance(value, (str, int)):
+                    self.api_error(400, "bad_request", f"{where}.{name} should be text")
+                    return
+                entry[name] = None if value is None else str(value)[:size]
+            checked.append(entry)
+        if hub.mode() == "off":
+            self.api_json(200, {"kept": 0})
+            return
+        self.api_json(200, {"kept": hub.store.add_client_writes(device["name"], checked)})
 
     def api_progress_get(self) -> None:
         hub = self.progress_hub()

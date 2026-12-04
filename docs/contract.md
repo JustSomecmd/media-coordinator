@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.5)
+# media-coordinator API contract (v0.6)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -14,13 +14,17 @@ in Jellyfin), each behind a feature name. No new endpoints: they come through th
 call and stream.
 
 v0.4 is phase 3, progress and watched (`/api/progress`, `/api/continue`), and v0.5 adds the
-event that tells apps when the coordinator starts or stops writing progress.
+event that tells apps when the coordinator starts or stops writing progress. v0.6 lets apps
+report the progress writes they make themselves, to compare with the coordinator's before it
+takes over.
 
 v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
 (`/api/push`).
 
 ## Changes
 
+- **v0.6 (coordinator 0.8.2):** `POST /api/progress/writes` (feature `progress_compare`), asked
+  for by the user. Nothing in v0.5 changed.
 - **v0.5 (coordinator 0.8.1):** event type `progress_writes_changed` (with feature `progress`),
   asked for by the Tubedroid chat for the switch-over. Nothing in v0.4 changed.
 - **v0.4 (coordinator 0.8.0):** `PUT` and `GET /api/progress`, `GET /api/continue`, the stream's
@@ -84,6 +88,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
+| `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
 
 ### Ping
 
@@ -115,7 +120,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `links` (v0.3): `/api/links`;
   - `unified_push` (v0.3): `/api/push`;
   - `progress` (v0.4): `/api/progress`, `/api/continue`, the stream's `progress` messages, and
-    since v0.5 the `progress_writes_changed` event.
+    since v0.5 the `progress_writes_changed` event;
+  - `progress_compare` (v0.6): `POST /api/progress/writes`.
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
@@ -443,6 +449,59 @@ PUT /api/progress
   isn't written again within a minute.
 - **No loops:** writes to Jellyfin are remembered for two minutes and skipped when Jellyfin tells
   of them; saves to the archiver carry `device` `media-coordinator`.
+
+### Comparing (v0.6)
+
+Before the coordinator takes over writing progress, the user compares what it would write with
+what the apps really write. So each app reports every progress write it makes itself, to
+TubeArchivist, Jellyfin or the archiver, while the ping lists `progress_compare`:
+
+```
+POST /api/progress/writes
+{"writes": [
+  {"target": "tubearchivist", "id": "TAonly0001a", "at": "2026-12-03T20:00:00+00:00",
+   "position": 1234.5, "watched": false, "player": "3f0c…", "played": "TAonly0001a", "ok": true, "error": null},
+  {"target": "jellyfin", "id": "8f2c…", "at": "…", "position": 1234.5, "watched": null, "ok": true},
+  {"target": "archiver", "id": "301", "at": "…", "position": 995.0, "watched": null, "ok": true}]}
+→ {"kept": 3}
+```
+
+- **One entry per write the app made**, as it made it: `target` is `tubearchivist`, `jellyfin`
+  or `archiver`; `id` is what was written to: the YouTube ID for TubeArchivist, the Jellyfin item
+  ID, or the archiver's post ID (a number or text). Writes to the archiver count only when they
+  copy a place from elsewhere (a JRWI place an app saves to the archiver as the episode plays is
+  the app's own save, not a write to compare).
+- **`at`** is when it was made, with a UTC offset (required). **`position`** is the place in
+  seconds as written, or `null` for a write that only set the watched mark. **`watched`** is
+  the mark the write set (`true`, `false`), or `null` when the write didn't set one and left it
+  to the server's own rule. **`player`** is the player's ID, **`played`** what was playing when it
+  isn't the same as `id` (such as the YouTube ID of a JRWI episode whose place the app copied to
+  Jellyfin), **`ok`** whether the server took it, and **`error`** its answer when it didn't (up
+  to 300 characters). `device` comes from the token.
+- **Up to 200 at a time,** so an app can send them in batches, such as when a player closes or
+  every minute; writes made offline can come later, as `at` places them.
+- **Kept 30 days** (and the newest 100,000), as are the coordinator's own writes. With
+  `progress_writes` `off`, nothing is kept (`{"kept": 0}`).
+- **Only while comparing matters:** an app may stop sending once `progress_writes` is `on`, as it
+  then writes nothing itself.
+
+**The comparison** is on the coordinator's Settings page (Progress, "Compared with the apps"),
+with counts for the last 7 days, and as a file to download (CSV, `progress/compare.csv?days=7`
+or `30`, behind the page's log-in). Each row is one of:
+
+- `final`: for each server and item, the last coordinator write and the last app write in the
+  period: where each left it;
+- `pair`: a coordinator write and the app write most like it, within 2 minutes (nearest in
+  time and place together);
+- `only coordinator`, `only apps`: writes with nothing on the other side within 2 minutes;
+- `small move`: an app write with no pair, within 15 seconds of a coordinator write's place
+  nearby in time (the coordinator writes places that moved under 10 seconds once a minute at
+  most).
+
+and has a `verdict`: `same` (places within 15 seconds, marks agree), `place differs` (with
+`place_difference` in seconds), `watched differs`, or `can't compare`. The coordinator's place
+is compared as saved (`coordinator_place`); `coordinator_sent` is what it would send, which for
+TubeArchivist is held short of TubeArchivist's own rule. Times are the server's local time.
 
 ## Notifications
 
