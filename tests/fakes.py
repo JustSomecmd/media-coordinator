@@ -427,7 +427,8 @@ class FakeArchiver(_JsonFake):
         self.events: list[dict] = []
         self.archive: dict[int, dict] = {}
         self.progress_items: list[dict] = []     # what GET /api/progress?since= gives, oldest first
-        self.saves: list[tuple[int, dict]] = []  # PUT /api/progress/{post}       # post ID -> Post, as GET /api/posts/{id} gives it
+        self.saves: list[tuple[int, dict]] = []  # PUT /api/progress/{post}
+        self.progress_by_post: dict[int, dict] = {}  # GET /api/progress/{post}       # post ID -> Post, as GET /api/posts/{id} gives it
 
     def add_post(self, post_id: int, item_id: int, version: str, *, youtube_id: str | None = None,
                  archived: bool = False, handed_over: dict | None = None, show: str = "riptide",
@@ -454,6 +455,9 @@ class FakeArchiver(_JsonFake):
             limit = int(query.get("limit") or 200)
             return 200, {"items": items[:limit], "more": len(items) > limit,
                          "next_since": items[:limit][-1]["updated_at"] if items else since}
+        if parts[:2] == ["api", "progress"] and len(parts) == 3 and method == "GET":
+            place = self.progress_by_post.get(int(parts[2]))
+            return (200, place) if place else (404, {"error": "not found"})
         if parts[:2] == ["api", "progress"] and len(parts) == 3 and method == "PUT":
             self.saves.append((int(parts[2]), dict(body or {})))
             return 200, {"post_id": int(parts[2]), **(body or {})}

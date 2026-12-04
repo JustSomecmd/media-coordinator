@@ -280,6 +280,73 @@ class JellyfinClientsTest(Fixture):
         self.assertEqual(self.writes(), [("save", "jf-film", "Jellyfin: place 50:00", "log", None)])
 
 
+class AppSessionTest(Fixture):
+    """Tubedroid plays TubeArchivist videos and archived episodes through Jellyfin and reports the
+    play session to Jellyfin, which tells the coordinator when it stops (the Tubedroid chat's note
+    of 2026-12-04)."""
+
+    def now(self, plus=0.0):
+        from media_coordinator.events import iso
+        return iso(self.hub.store.clock() + plus)
+
+    def told(self, item_id, seconds, played=False, plus=0.0):
+        self.hub.user_data([{"ItemId": item_id, "PlaybackPositionTicks": int(seconds * 10**7), "Played": played,
+                             "LastPlayedDate": self.now(plus)}])
+        self.hub.drain()
+
+    def test_jellyfins_90_percent_isnt_taken_from_an_app_session(self):
+        self.hub.set_mode("on")
+        self.told("jf-ta2", 0)                                   # the session starts (first word: noted)
+        self.save(youtube_id=Y2, position=560.0, duration=600.0, player="p1")   # 40 s left: not watched
+        self.hub.drain()
+        watched_before = list(self.ta.watched_posts)
+        self.told("jf-ta2", 0, played=True)                      # stopped past Jellyfin's 90%
+        record = self.hub.store.get("youtube", Y2)
+        self.assertEqual((record["device"], record["finished"]), ("Pixel", False))
+        self.assertEqual(self.ta.watched_posts, watched_before)   # not marked watched in TubeArchivist
+        # Jellyfin put back to the app's place, after its own write
+        self.assertEqual((self.jf.user_data["jf-ta2"]["Played"], self.jf.user_data["jf-ta2"]["PlaybackPositionTicks"]),
+                         (False, 560 * 10**7))
+        noted = [w[2] for w in self.writes() if w[0] == "save" and "play session" in w[2]]
+        self.assertEqual(noted, ["Jellyfin, from Pixel's play session: played (not what the app saved)"])
+
+    def test_an_app_session_that_agrees_needs_nothing(self):
+        self.hub.set_mode("on")
+        self.told("jf-ta2", 0)
+        self.save(youtube_id=Y2, position=300.0, duration=600.0)
+        self.hub.drain()
+        writes = len(self.jf.user_data)
+        self.jf.user_data.clear()
+        self.told("jf-ta2", 305)
+        self.assertEqual(self.jf.user_data, {})
+        self.assertEqual(writes, 1)
+
+    def test_an_archived_episode_played_by_an_app_through_jellyfin(self):
+        self.hub.set_mode("on")
+        self.archiver.progress_by_post[300] = {"post_id": 300, "position": 2000.0, "duration": 10812.0,
+                                               "finished": False, "updated_at": self.now(), "device": "Pixel"}
+        self.told("jf-arch", 100)
+        self.told("jf-arch", 0, played=True, plus=5)
+        self.assertEqual(self.archiver.saves, [])                # the app saved it to the archive itself
+        self.assertEqual((self.jf.user_data["jf-arch"]["Played"], self.jf.user_data["jf-arch"]["PlaybackPositionTicks"]),
+                         (False, 2000 * 10**7))
+
+    def test_jellyfins_own_clients_are_still_copied(self):
+        self.hub.set_mode("on")
+        self.archiver.progress_by_post[300] = {"post_id": 300, "position": 50.0, "finished": False,
+                                               "updated_at": self.now(-3600), "device": "Pixel"}
+        self.told("jf-arch", 100)
+        self.told("jf-arch", 2000)
+        self.assertEqual([body["position"] for _, body in self.archiver.saves], [2000.0])
+
+    def test_held_a_moment(self):
+        self.hub.user_data([{"ItemId": "jf-ta2", "PlaybackPositionTicks": 0, "Played": False}])
+        self.hub.release_held()
+        self.assertEqual(len(self.hub.held), 1)                  # not yet: an app's last save may be coming
+        self.hub.release_held(everything=True)
+        self.assertEqual(len(self.hub.held), 0)
+
+
 class ApiTest(Fixture):
     password = "correct horse"
 
