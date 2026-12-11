@@ -448,7 +448,7 @@ PUT /api/progress
     had an item played with no place after the phone left it at 277.5 s, and the coordinator
     never saw why): once an app's session in Jellyfin is over (30 seconds after Jellyfin tells
     of it stopping, or 10 minutes after the app's last save of the video, or of a JRWI episode
-    in the archive, which ever comes first), the coordinator reads the item's user data from
+    in the archive, whichever comes first), the coordinator reads the item's user data from
     Jellyfin once (`GET /Items?ids=` with its user) and compares it with what it holds. A
     difference (a place more than 15 seconds off, or another mark) that Jellyfin's
     `LastPlayedDate` ties to that session is listed (log only) or written back to the item
