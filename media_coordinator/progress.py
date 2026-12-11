@@ -91,7 +91,8 @@ CREATE INDEX IF NOT EXISTS client_writes_at ON client_writes(at);
 """
 
 # Columns added to progress_writes in 0.8.2, for the comparison with the apps' own writes.
-WRITE_COLUMNS = (("place", "REAL"), ("sent", "REAL"), ("watched", "INTEGER"))
+WRITE_COLUMNS = (("place", "REAL"), ("sent", "REAL"), ("watched", "INTEGER"),
+                 ("jf_place", "REAL"), ("jf_played", "INTEGER"))   # 0.8.4: Jellyfin read back
 CLIENT_TARGETS = ("tubearchivist", "jellyfin", "archiver")
 LOG_DAYS = 30                      # how long the coordinator's writes and the apps' are kept
 LOG_ROWS = 100_000
@@ -110,6 +111,7 @@ PLUGIN_CHECK_EVERY = 300
 APP_SESSION_WAIT = 20.0    # Jellyfin's word is held this long, so an app's last save can come first
 APP_SESSION_WINDOW = 600.0  # an app saved within this of Jellyfin's change: it's that app's play session
 PLACE_OK = 15.0
+READBACK_AFTER_SESSION = 30.0  # Jellyfin is read back this long after it tells of an app's session
 
 
 def parse_time(value) -> float | None:
@@ -223,11 +225,13 @@ class ProgressStore:
     # what the coordinator wrote, or would have
 
     def note_write(self, target: str, key: str, what: str, mode: str, result: str | None,
-                   place: float | None = None, sent: float | None = None, watched: bool | None = None) -> None:
-        self.db.execute("INSERT INTO progress_writes(at, target, key, what, mode, result, place, sent, watched) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   place: float | None = None, sent: float | None = None, watched: bool | None = None,
+                   jf_place: float | None = None, jf_played: bool | None = None) -> None:
+        self.db.execute("INSERT INTO progress_writes(at, target, key, what, mode, result, place, sent, watched, "
+                        "jf_place, jf_played) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (self.clock(), target, key, what, mode, result, place, sent,
-                         None if watched is None else int(watched)))
+                         None if watched is None else int(watched), jf_place,
+                         None if jf_played is None else int(jf_played)))
         self.trim("progress_writes")
 
     def trim(self, table: str) -> None:
@@ -284,6 +288,8 @@ class Progress(threading.Thread):
         self.saves_noted: dict[tuple, tuple] = {}
         self.held: collections.deque = collections.deque()   # (due, Jellyfin's entries)
         self.held_lock = threading.Lock()
+        self.readbacks: dict[str, dict] = {}   # Jellyfin item -> what to compare it with, and when
+        self.readback_lock = threading.Lock()
         self._plugin: tuple[float, dict] | None = None
         self.archiver_features = lambda: []   # the archiver link's ping features, set where it's started
 
@@ -393,6 +399,8 @@ class Progress(threading.Thread):
             self.note_save(key, device["name"], player, record["position"], record["finished"])
         if changed and kind == "youtube":
             self.plan_youtube(key, record)
+            for entry in self.links.db.all("SELECT id FROM jf_items WHERE youtube_id=?", (key,)):
+                self.schedule_readback(entry["id"], "youtube", key, APP_SESSION_WINDOW)
         return record
 
     # -- deciding the writes ---------------------------------------------------------------
@@ -469,6 +477,7 @@ class Progress(threading.Thread):
             if kind == "video" and not version.get("handed_over"):
                 for entry in self.links.db.all("SELECT id FROM jf_items WHERE jrwi_post=?", (post_id,)):
                     self.want("jellyfin", entry["id"], job)
+                    self.schedule_readback(entry["id"], "jrwi", str(post_id), APP_SESSION_WINDOW)
             elif kind in ("youtube", "video") and youtube_id and youtube_id not in done_youtube:
                 # the YouTube version, or a video handed over to TubeArchivist's copy
                 if kind == "video" and any(v.get("version") == "youtube" for v in item.get("versions") or []):
@@ -477,6 +486,7 @@ class Progress(threading.Thread):
                 self.want("tubearchivist", youtube_id, job)
                 for entry in self.links.db.all("SELECT id FROM jf_items WHERE youtube_id=?", (youtube_id,)):
                     self.want("jellyfin", entry["id"], job)
+                    self.schedule_readback(entry["id"], "jrwi", str(post_id), APP_SESSION_WINDOW)
 
     # -- Jellyfin's own clients ------------------------------------------------------------
 
@@ -592,8 +602,85 @@ class Progress(threading.Thread):
         state = "played" if played else f"place {clock_text(here)}"
         self.store.note_write("save", key, f"Jellyfin, from {device or 'an app'}'s play session: {state}"
                               + ("" if agrees else " (not what the app saved)"), self.mode(), None)
-        if agrees:
+        kind, ref = ("jrwi", key[len("archive post "):]) if key.startswith("archive post ") else ("youtube", key)
+        self.schedule_readback(item_id, kind, ref, 0.0 if not agrees else READBACK_AFTER_SESSION)
+
+    # -- reading Jellyfin back after an app's session (0.8.4, the Tubedroid chat's note of 2026-12-11) --
+
+    def schedule_readback(self, item_id: str, kind: str, key: str, delay: float) -> None:
+        """Read the item's user data from Jellyfin once, `delay` seconds from now (a later call for
+        the same item moves it), and compare it with what the coordinator holds. Covers changes
+        Jellyfin makes on its own during an app's play session, which it may not tell of in a way
+        the coordinator can tie to the session (such as marking an item of unknown run time played)."""
+        if self.mode() == "off" or not self.connections.jellyfin():
             return
+        with self.readback_lock:
+            self.readbacks[item_id] = {"due": time.monotonic() + delay, "kind": kind, "key": key,
+                                       "since": self.clock()}
+
+    def due_readbacks(self, everything: bool = False) -> list[tuple[str, dict]]:
+        now = time.monotonic()
+        with self.readback_lock:
+            due = [(k, v) for k, v in self.readbacks.items() if everything or v["due"] <= now]
+            for k, _ in due:
+                del self.readbacks[k]
+        return due
+
+    def next_readback(self) -> float | None:
+        with self.readback_lock:
+            return min((v["due"] for v in self.readbacks.values()), default=None)
+
+    def expected(self, kind: str, key: str) -> tuple[float, float | None, bool, float] | None:
+        """What the coordinator holds for it: (place, length, watched, when saved), or None."""
+        if kind == "youtube":
+            row = self.store.row("youtube", key)
+            if row is None or row["position"] is None:
+                return None
+            return float(row["position"]), row["duration"], bool(row["finished"]), row["updated_at"]
+        saved = self.archive_place(int(key))
+        if not saved or not isinstance(saved.get("position"), (int, float)):
+            return None
+        return (float(saved["position"]), saved.get("duration"), bool(saved.get("finished")),
+                parse_time(saved.get("updated_at")) or self.clock())
+
+    def read_back(self, item_id: str, job: dict) -> None:
+        mode = self.mode()
+        config = self.connections.jellyfin()
+        if mode == "off" or not config:
+            return
+        held = self.expected(job["kind"], job["key"])
+        if held is None:
+            return
+        place, duration, finished, saved_at = held
+        client = Jellyfin(config["url"], config["token"], config["device_id"], config["user_id"])
+        try:
+            items = client.items([item_id])
+        except JellyfinError as err:
+            log.info("Progress: reading Jellyfin's item %s back: %s", item_id, err)
+            return
+        if not items:
+            return
+        data = items[0].get("UserData") or {}
+        jf_played = bool(data.get("Played"))
+        jf_place = int(data.get("PlaybackPositionTicks") or 0) / 10_000_000
+        jf_last = parse_time(data.get("LastPlayedDate"))
+        if jf_last is not None and jf_last > saved_at + APP_SESSION_WINDOW:
+            return  # played since, elsewhere: Jellyfin's own clients are handled when Jellyfin tells of them
+        if jf_played == finished and (finished or abs(jf_place - place) <= PLACE_OK):
+            return
+        echo = self.echoes.get(item_id)
+        if echo and time.monotonic() - echo[2] < ECHO_SECONDS and echo[1] == jf_played \
+                and abs(echo[0] / 10_000_000 - jf_place) <= PLACE_OK:
+            return  # the coordinator's own write, which differs only because it was newer
+        runtime = items[0].get("RunTimeTicks")
+        state = "played" + (", no place" if not jf_place else "") if jf_played else f"place {clock_text(jf_place)}"
+        held_text = "watched" if finished else f"place {clock_text(place)}, not watched"
+        why = " Jellyfin doesn't know its run time, so it counts any stopped play as played." if not runtime else ""
+        label = f"archive post {job['key']}" if job["kind"] == "jrwi" else job["key"]
+        self.store.note_write("jellyfin_state", item_id,
+                              f"Jellyfin changed it during an app's session ({label}): {state}; the coordinator "
+                              f"holds {held_text}.{why}", mode, None, place=place, watched=finished,
+                              jf_place=jf_place, jf_played=jf_played)
         self.want("jellyfin", item_id, {"position": place, "duration": duration, "finished": finished,
                                         "updated_at": iso(self.clock()), "force": True})
 
@@ -665,9 +752,10 @@ class Progress(threading.Thread):
             if "finished" in body:
                 text += ", not watched"
             return text
+        back = "put back after Jellyfin's change: " if job.get("force") else ""
         if job["finished"]:
-            return "watched"
-        text = f"place {clock_text(job['position'])}"
+            return back + "watched"
+        text = back + f"place {clock_text(job['position'])}"
         if target == "tubearchivist":
             held = ta_hold(job["position"], job["duration"])
             if held < job["position"]:
@@ -722,10 +810,15 @@ class Progress(threading.Thread):
                 self.release_held()
             except Exception:  # noqa: BLE001
                 log.exception("Progress: Jellyfin's change went wrong")
+            try:
+                for item_id, job in self.due_readbacks():
+                    self.read_back(item_id, job)
+            except Exception:  # noqa: BLE001
+                log.exception("Progress: reading Jellyfin back went wrong")
             wake = self.next_archiver
-            held = self.next_held()
-            if held is not None:
-                wake = min(wake, held)
+            for soon in (self.next_held(), self.next_readback()):
+                if soon is not None:
+                    wake = min(wake, soon)
             try:
                 kind, a, b = self.work.get(timeout=max(0.1, wake - time.monotonic()))
             except queue.Empty:
@@ -738,9 +831,11 @@ class Progress(threading.Thread):
             except Exception:  # noqa: BLE001
                 log.exception("Progress: a change went wrong")
 
-    def drain(self) -> None:
-        """For tests: do what's queued now, Jellyfin's held word too."""
+    def drain(self, readbacks: bool = False) -> None:
+        """For tests: do what's queued now, and Jellyfin's held word; read-backs when due, or all."""
         self.release_held(everything=True)
+        for item_id, job in self.due_readbacks(everything=readbacks):
+            self.read_back(item_id, job)
         while True:
             try:
                 kind, a, b = self.work.get_nowait()

@@ -26,7 +26,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 - **v0.6 (coordinator 0.8.2):** `POST /api/progress/writes` (feature `progress_compare`), asked
   for by the user. Nothing in v0.5 changed. Coordinator 0.8.3 tells an app's own play session
   through Jellyfin from a play in Jellyfin's own clients (Progress, below), with no change to the
-  API.
+  API. Coordinator 0.8.4 reads Jellyfin back after an app's session and compares (Progress,
+  below); the comparison file gains rows of kind `jellyfin changed` and three columns at its end.
 - **v0.5 (coordinator 0.8.1):** event type `progress_writes_changed` (with feature `progress`),
   asked for by the Tubedroid chat for the switch-over. Nothing in v0.4 changed.
 - **v0.4 (coordinator 0.8.0):** `PUT` and `GET /api/progress`, `GET /api/continue`, the stream's
@@ -443,6 +444,17 @@ PUT /api/progress
     archiver), and if Jellyfin left the item somewhere else than the app's place and the
     archive's rule say, the coordinator writes that back to the Jellyfin item. That write
     answers Jellyfin's own, so it always comes after it.
+  - **Jellyfin read back** (0.8.4, from the Tubedroid chat's note of 2026-12-11, where Jellyfin
+    had an item played with no place after the phone left it at 277.5 s, and the coordinator
+    never saw why): once an app's session in Jellyfin is over (30 seconds after Jellyfin tells
+    of it stopping, or 10 minutes after the app's last save of the video, or of a JRWI episode
+    in the archive, which ever comes first), the coordinator reads the item's user data from
+    Jellyfin once (`GET /Items?ids=` with its user) and compares it with what it holds. A
+    difference (a place more than 15 seconds off, or another mark) that Jellyfin's
+    `LastPlayedDate` ties to that session is listed (log only) or written back to the item
+    (`on`). Jellyfin marks an item played on its own when it doesn't know the item's run time,
+    whatever the place (`UpdatePlayState` in its `UserDataManager`); the listing says so when
+    that's the case. A play in Jellyfin's own clients later than the session isn't flagged.
 - **`off`:** saves are kept and answered; nothing is written or listed.
 - **When it changes (v0.5):** a kept, numbered event `progress_writes_changed` with
   `data: {"from": "log", "to": "on"}`, on the stream and in `GET /api/events`. An app holding
@@ -507,6 +519,9 @@ or `30`, behind the page's log-in). Each row is one of:
 - `pair`: a coordinator write and the app write most like it, within 2 minutes (nearest in
   time and place together);
 - `only coordinator`, `only apps`: writes with nothing on the other side within 2 minutes;
+- `jellyfin changed` (0.8.4): Jellyfin read back after an app's session, found elsewhere than
+  the coordinator holds; `coordinator_place` and `coordinator_watched` are what it holds,
+  `jellyfin_place` and `jellyfin_played` what Jellyfin had, and `note` says more;
 - `small move`: an app write with no pair, within 15 seconds of a coordinator write's place
   nearby in time (the coordinator writes places that moved under 10 seconds once a minute at
   most).

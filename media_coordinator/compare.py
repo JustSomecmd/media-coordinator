@@ -11,6 +11,9 @@ and the apps report each write they really make (`POST /api/progress/writes`, ke
   An app write within 15 seconds of a coordinator write's place in the same few minutes is
   marked `small move`: the coordinator writes a place that moved under 10 seconds once a
   minute at most, where an app may write it each time;
+- **jellyfin changed** (0.8.4): Jellyfin read back after an app's play session, found somewhere
+  other than the coordinator holds (such as played, with no place), with Jellyfin's place and
+  mark in `jellyfin_place` and `jellyfin_played`;
 - **final:** for each server and item, the last write on each side in the period: where both
   left it. These say most about whether the coordinator can take over.
 
@@ -31,7 +34,8 @@ PLACE_OK = 15.0       # places this close count as the same
 SMALL_MOVE = 15.0
 COLUMNS = ["kind", "server", "id", "what", "verdict", "place_difference", "coordinator_time", "coordinator_place",
            "coordinator_sent", "coordinator_watched", "coordinator_mode", "coordinator_result", "app_time",
-           "app_device", "app_player", "app_place", "app_watched", "app_played", "app_ok", "app_error"]
+           "app_device", "app_player", "app_place", "app_watched", "app_played", "app_ok", "app_error",
+           "jellyfin_place", "jellyfin_played", "note"]
 SERVERS = {"tubearchivist": "TubeArchivist", "jellyfin": "Jellyfin", "archiver": "Archiver"}
 TARGETS = tuple(SERVERS)
 
@@ -100,8 +104,10 @@ def compare(db: DB, since: float, until: float) -> tuple[list[dict], dict]:
         groups.setdefault((row["target"], row["key"]), ([], []))[1].append(row)
     names = titles(db, set(groups))
 
+    changed = db.all("SELECT * FROM progress_writes WHERE at >= ? AND at <= ? AND target='jellyfin_state' "
+                     "ORDER BY at, id", (since, until))
     rows: list[dict] = []
-    summary = {"final": {}, "pair": {}, "only coordinator": 0, "only apps": 0, "small move": 0,
+    summary = {"jellyfin_changed": len(changed),"final": {}, "pair": {}, "only coordinator": 0, "only apps": 0, "small move": 0,
                "items": len(groups), "coordinator_writes": len(coords), "app_writes": len(apps),
                "devices": sorted({r["device"] for r in apps if r["device"]}),
                "modes": sorted({r["mode"] for r in coords})}
@@ -121,6 +127,7 @@ def compare(db: DB, since: float, until: float) -> tuple[list[dict], dict]:
             "app_place": "" if not app or app["position"] is None else round(app["position"], 1),
             "app_watched": mark(app["watched"]) if app else "", "app_played": (app["played"] or "") if app else "",
             "app_ok": mark(app["ok"]) if app else "", "app_error": (app["error"] or "") if app else "",
+            "jellyfin_place": "", "jellyfin_played": "", "note": "",
         }
 
     finals: list[dict] = []
@@ -162,6 +169,19 @@ def compare(db: DB, since: float, until: float) -> tuple[list[dict], dict]:
             kind = "small move" if near else "only apps"
             summary[kind] += 1
             timeline.append((a["at"], line(kind, target, key, app=a, said=kind)))
+    for row in changed:
+        # Jellyfin read back after an app's session, and found elsewhere than the coordinator holds
+        item = db.one("SELECT name FROM jf_items WHERE id=?", (row["key"],))
+        timeline.append((row["at"], {
+            **{c: "" for c in COLUMNS}, "kind": "jellyfin changed", "server": "Jellyfin", "id": row["key"],
+            "what": item["name"] if item else "", "verdict": "Jellyfin changed it during an app's session",
+            "place_difference": "" if row["jf_place"] is None or row["place"] is None or row["jf_played"]
+            else round(abs(row["jf_place"] - row["place"]), 1),
+            "coordinator_time": local_time(row["at"]),
+            "coordinator_place": "" if row["place"] is None else round(row["place"], 1),
+            "coordinator_watched": mark(row["watched"]), "coordinator_mode": row["mode"],
+            "jellyfin_place": "" if row["jf_place"] is None else round(row["jf_place"], 1),
+            "jellyfin_played": mark(row["jf_played"]), "note": row["what"]}))
     timeline.sort(key=lambda t: t[0])
     rows = finals + [r for _, r in timeline]
     summary["since"], summary["until"] = since, until

@@ -347,6 +347,53 @@ class AppSessionTest(Fixture):
         self.assertEqual(len(self.hub.held), 0)
 
 
+class ReadBackTest(AppSessionTest):
+    """The Tubedroid chat's note of 2026-12-11: Jellyfin had an item played, with no place, after
+    the phone left it at 277.5 s, and nothing in the comparison showed it."""
+
+    def test_found_while_logging(self):
+        from media_coordinator.compare import compare
+        start = self.hub.store.clock()
+        self.save(youtube_id=Y1, position=277.5, duration=2400.0, player="p1")
+        self.jf.items["jf-ta1"].pop("RunTimeTicks", None)                 # run time unknown in Jellyfin
+        self.jf.states["jf-ta1"] = {"Played": True, "PlaybackPositionTicks": 0, "LastPlayedDate": self.now(60)}
+        self.hub.drain(readbacks=True)                                     # as if 10 minutes had passed
+        rows, summary = compare(self.db, start - 60, start + 600)
+        changed = [r for r in rows if r["kind"] == "jellyfin changed"]
+        self.assertEqual(summary["jellyfin_changed"], 1)
+        self.assertEqual((changed[0]["jellyfin_played"], changed[0]["coordinator_place"],
+                          changed[0]["coordinator_watched"]), ("yes", 277.5, "no"))
+        self.assertIn("doesn't know its run time", changed[0]["note"])
+        self.assertEqual("put back after Jellyfin's change: place 4:38, not watched",
+                         [w[2] for w in self.writes() if w[1] == "jf-ta1"][-1])
+        self.assertNotIn("jf-ta1", self.jf.user_data)                    # log only: nothing written
+
+    def test_put_back_when_on(self):
+        self.hub.set_mode("on")
+        self.save(youtube_id=Y1, position=277.5, duration=2400.0)
+        self.hub.drain()
+        self.jf.states["jf-ta1"] = {"Played": True, "PlaybackPositionTicks": 0, "LastPlayedDate": self.now(60)}
+        self.hub.schedule_readback("jf-ta1", "youtube", Y1, 0)
+        self.hub.drain()
+        self.assertEqual((self.jf.user_data["jf-ta1"]["Played"], self.jf.user_data["jf-ta1"]["PlaybackPositionTicks"]),
+                         (False, 2775000000))
+        self.hub.schedule_readback("jf-ta1", "youtube", Y1, 0)           # now it agrees: nothing more
+        before = len(self.writes())
+        self.hub.drain()
+        self.assertEqual(len(self.writes()), before)
+
+    def test_a_later_play_elsewhere_isnt_flagged(self):
+        self.save(youtube_id=Y1, position=277.5, duration=2400.0)
+        self.jf.states["jf-ta1"] = {"Played": True, "LastPlayedDate": self.now(7200)}
+        self.hub.drain(readbacks=True)
+        self.assertEqual([w for w in self.writes() if w[0] == "jellyfin_state"], [])
+
+    def test_waits_for_the_window(self):
+        self.save(youtube_id=Y1, position=277.5, duration=2400.0)
+        self.assertEqual(self.hub.due_readbacks(), [])                     # 10 minutes from the last save
+        self.assertIn("jf-ta1", self.hub.readbacks)
+
+
 class ApiTest(Fixture):
     password = "correct horse"
 

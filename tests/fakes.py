@@ -506,6 +506,7 @@ class FakeJellyfin(_JsonFake):
         self.received: list[dict] = []
         self.user_data: dict[str, dict] = {}
         self.plugins: dict[str, dict] = {}   # plugin GUID -> its configuration
+        self.states: dict[str, dict] = {}    # item -> the user's data, as GET /Items gives it
         self.admin = False                   # whether the signed-in user is an administrator
         self.ws_server = None
 
@@ -545,6 +546,9 @@ class FakeJellyfin(_JsonFake):
         self.items[item_id] = {"Id": item_id, "Name": name, "Type": kind, "DateCreated": created,
                                "IsFolder": kind == "Series", "Path": f"/media/{name}.mkv", **extra}
 
+    def state_of(self, item_id: str) -> dict:
+        return {"PlaybackPositionTicks": 0, "Played": False, **self.states.get(item_id, {})}
+
     def push(self, message: dict) -> None:
         with self.lock:
             sockets = list(self.sockets)
@@ -570,7 +574,8 @@ class FakeJellyfin(_JsonFake):
         if path == "/Items":
             if query.get("ids"):
                 wanted = query["ids"].split(",")
-                return 200, {"Items": [self.items[i] for i in wanted if i in self.items]}
+                return 200, {"Items": [{**self.items[i], "UserData": self.state_of(i)}
+                                       for i in wanted if i in self.items]}
             types = (query.get("includeItemTypes") or "").split(",")
             items = [i for i in self.items.values() if not types[0] or i["Type"] in types]
             if query.get("sortBy") == "DateCreated":
@@ -592,5 +597,7 @@ class FakeJellyfin(_JsonFake):
             if item_id not in self.items:
                 return 404, None
             self.user_data[item_id] = dict(body or {})
+            self.states[item_id] = {k: (body or {}).get(k) for k in ("PlaybackPositionTicks", "Played",
+                                                                     "LastPlayedDate")}
             return 200, {**(body or {}), "ItemId": item_id}
         return 404, None
