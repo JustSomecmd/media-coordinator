@@ -347,6 +347,40 @@ class AppSessionTest(Fixture):
         self.assertEqual(len(self.hub.held), 0)
 
 
+class IdleStopTest(AppSessionTest):
+    """Note 17 of claude/winchivist-notes.md (2026-12-13): "These Items Are Becoming Meta" was saved
+    by the coordinator as watched, from Jellyfin, with no app's write beside it. Jellyfin stops a
+    session that stopped checking in 5 to 10 minutes later, as played with no place; 0.8.4's
+    10-minute window could miss that, and took it for a play in Jellyfin's own clients."""
+
+    def test_an_idle_stop_ten_minutes_on_isnt_a_watch(self):
+        self.hub.set_mode("on")
+        self.told("jf-ta2", 30)                                          # the session starts
+        self.save(youtube_id=Y2, position=397.0, duration=600.0)         # the app's last save
+        self.hub.drain()
+        watched = list(self.ta.watched_posts)
+        self.told("jf-ta2", 0, played=True, plus=600.4)                  # Jellyfin's idle stop
+        self.assertFalse(self.hub.store.get("youtube", Y2)["finished"])
+        self.assertEqual(self.hub.store.get("youtube", Y2)["device"], "Pixel")
+        self.assertEqual(self.ta.watched_posts, watched)
+        self.assertFalse(self.jf.user_data["jf-ta2"]["Played"])         # put back
+
+    def test_an_idle_stop_within_half_an_hour(self):
+        self.told("jf-ta2", 30)
+        self.save(youtube_id=Y2, position=397.0, duration=600.0)
+        self.hub.drain()
+        self.told("jf-ta2", 0, played=True, plus=1500)
+        self.assertFalse(self.hub.store.get("youtube", Y2)["finished"])
+
+    def test_a_place_from_jellyfins_clients_later_still_counts(self):
+        self.told("jf-ta2", 30)
+        self.save(youtube_id=Y2, position=100.0, duration=600.0)
+        self.hub.drain()
+        self.told("jf-ta2", 450, plus=1000)                              # a real play elsewhere, later
+        record = self.hub.store.get("youtube", Y2)
+        self.assertEqual((record["position"], record["device"]), (450.0, "Jellyfin"))
+
+
 class ReadBackTest(AppSessionTest):
     """The Tubedroid chat's note of 2026-12-11: Jellyfin had an item played, with no place, after
     the phone left it at 277.5 s, and nothing in the comparison showed it."""

@@ -438,12 +438,19 @@ PUT /api/progress
     report the play session to Jellyfin, so Jellyfin tells of it when it stops, and marks the
     item played at its own 90%. Jellyfin's word is held 20 seconds, so the app's last save
     arrives first. Then, for a TubeArchivist copy the app saved here (`PUT /api/progress`)
-    within 10 minutes of Jellyfin's change, or an archived video whose place in the archive
+    within 15 minutes of Jellyfin's change (0.8.5; see below), or an archived video whose place in the archive
     (`GET /api/progress/{post}`) an app saved within 10 minutes, it counts as the app's
     session: nothing is taken from it (no watched mark to TubeArchivist, no save to the
     archiver), and if Jellyfin left the item somewhere else than the app's place and the
     archive's rule say, the coordinator writes that back to the Jellyfin item. That write
     answers Jellyfin's own, so it always comes after it.
+  - **Jellyfin's idle stop** (0.8.5, from the Winchivist note 17 of 2026-12-13): Jellyfin stops
+    a play session that hasn't checked in for over 5 minutes at its 5-minute idle check, so 5
+    to 10 minutes after the app's last report, with the last reported place; a session whose
+    reports had no place ends as "played, no place". Since 0.8.5 the window above is 15
+    minutes, and 30 minutes for "played, no place" when the app's last save wasn't finished.
+    Up to 0.8.4 it was 10 minutes, and such a stop could be taken as a play in Jellyfin's own
+    clients and kept as watched.
   - **Jellyfin read back** (0.8.4, from the Tubedroid chat's note of 2026-12-11, where Jellyfin
     had an item played with no place after the phone left it at 277.5 s, and the coordinator
     never saw why): once an app's session in Jellyfin is over (30 seconds after Jellyfin tells

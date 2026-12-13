@@ -109,7 +109,15 @@ KINDS = {"youtube_id": "youtube", "jellyfin_id": "jellyfin"}
 TA_PLUGIN = "dc97d0c6-28b0-4242-afb4-5833ae1b3715"   # TubeArchivistMetadata's GUID (its Constants.cs)
 PLUGIN_CHECK_EVERY = 300
 APP_SESSION_WAIT = 20.0    # Jellyfin's word is held this long, so an app's last save can come first
-APP_SESSION_WINDOW = 600.0  # an app saved within this of Jellyfin's change: it's that app's play session
+# An app saved within this of Jellyfin's change: it's that app's play session. Jellyfin stops a
+# session that hasn't checked in for over 5 minutes, at its 5-minute idle check, so up to 10
+# minutes after the app last reported, as a stop with the last reported place, which is "played,
+# no place" when the reports carried none (CheckForIdlePlayback in its SessionManager). 600 s
+# (up to 0.8.4) sat right on that edge; 15 minutes leaves room.
+APP_SESSION_WINDOW = 900.0
+# Jellyfin's "played, no place" is also what that idle stop leaves; for it, an app's unfinished
+# save this recent is still taken as the session's (0.8.5).
+IDLE_STOP_WINDOW = 1800.0
 PLACE_OK = 15.0
 READBACK_AFTER_SESSION = 30.0  # Jellyfin is read back this long after it tells of an app's session
 
@@ -535,10 +543,11 @@ class Progress(threading.Thread):
                 continue
             stamp = parse_time(entry.get("LastPlayedDate")) or self.clock()
             position = ticks / 10_000_000
+            window = IDLE_STOP_WINDOW if (played and ticks == 0) else APP_SESSION_WINDOW
             if row is not None and row["youtube_id"]:
                 saved = self.store.row("youtube", row["youtube_id"])
                 if saved is not None and saved["source"] == "app" \
-                        and abs(stamp - saved["updated_at"]) <= APP_SESSION_WINDOW:
+                        and abs(stamp - saved["updated_at"]) <= (window if not saved["finished"] else APP_SESSION_WINDOW):
                     # An app's own play session through this Jellyfin copy (Tubedroid's way): the app's
                     # saves have the place. Jellyfin's mark (at its own 90%) isn't taken; Jellyfin is
                     # put back to the app's place and the archive's rule instead.
@@ -551,7 +560,7 @@ class Progress(threading.Thread):
                 saved = self.archive_place(row["jrwi_post"])
                 if saved is not None and saved.get("device") not in (None, DEVICE):
                     saved_at = parse_time(saved.get("updated_at"))
-                    if saved_at is not None and abs(stamp - saved_at) <= APP_SESSION_WINDOW \
+                    if saved_at is not None and abs(stamp - saved_at) <= window \
                             and isinstance(saved.get("position"), (int, float)):
                         # An app's play session through the archived video in Jellyfin: the app saved
                         # it to the archive itself, so nothing goes there; Jellyfin is put back to
