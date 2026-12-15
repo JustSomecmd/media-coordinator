@@ -451,6 +451,14 @@ PUT /api/progress
     90%, and marking it unplayed in Jellyfin sends `finished: false`. Jellyfin's own items are
     kept only. The first word about an item after the coordinator starts is only noted, as a
     play starting repeats the old place with a new time.
+  - **Archive saves sent later** (0.9.1): an app's save kept while offline or queued goes to the
+    archiver with the time it was made, which can be older than saves the coordinator has read
+    already, and `GET /api/progress?since=` orders by that time. So the coordinator asks from
+    6 hours before the newest save it has read, and skips what it handled by item and time. A
+    save held longer than that isn't seen. Up to 0.9.0 it asked from the newest save only, so
+    such a save, a watched mark among them, never reached TubeArchivist or Jellyfin. A YouTube
+    post the link table hasn't read yet is read from the archiver (`GET /api/posts/{id}`) as its
+    save comes in, rather than skipped.
   - **An app's own play session through Jellyfin** (0.8.3, from the Tubedroid chat's note of
     2026-12-04): apps that play a TubeArchivist copy or an archived JRWI video from Jellyfin
     report the play session to Jellyfin, so Jellyfin tells of it when it stops, and marks the

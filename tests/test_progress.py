@@ -206,6 +206,66 @@ class JrwiTest(Fixture):
         self.hub.drain()
         self.assertEqual(len(self.ta.progress_posts), 1)
 
+    def test_marked_watched_in_an_app(self):
+        self.hub.set_mode("on")
+        self.db.set_meta("archiver_progress_since", "2026-12-02T16:00:00+00:00")
+        self.archiver.progress_items = [{**self.item("2026-12-02T16:01:00+00:00"), "finished": True}]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertIn((Y1, True), self.ta.watched_posts)
+        self.assertTrue(self.jf.user_data["jf-ta1"]["Played"])
+        self.assertTrue(self.jf.user_data["jf-arch"]["Played"])
+
+    def test_marked_watched_never_played(self):
+        """An episode marked watched without being played: the archive has no place in any timeline."""
+        self.hub.set_mode("on")
+        self.db.set_meta("archiver_progress_since", "2026-12-02T16:00:00+00:00")
+        item = self.item("2026-12-02T16:01:00+00:00")
+        item.update(finished=True, position=None)
+        for version in item["versions"]:
+            version["position"] = None
+        self.archiver.progress_items = [item]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertIn((Y1, True), self.ta.watched_posts)
+        self.assertTrue(self.jf.user_data["jf-ta1"]["Played"])
+        self.assertTrue(self.jf.user_data["jf-arch"]["Played"])
+
+    def test_a_save_sent_later_with_an_older_time(self):
+        """A save kept on the phone and sent later carries the time it was made, which can be older than
+        the newest save the coordinator has read; `since` alone would never give it."""
+        self.hub.set_mode("on")
+        self.db.set_meta("archiver_progress_since", "2026-12-02T16:00:00+00:00")
+        other = {**self.item("2026-12-02T16:05:00+00:00"), "item_id": 777}
+        other["versions"] = []
+        self.archiver.progress_items = [other]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.assertEqual(self.db.get_meta("archiver_progress_since"), "2026-12-02T16:05:00+00:00")
+        late = {**self.item("2026-12-02T16:02:00+00:00"), "finished": True}
+        self.archiver.progress_items = [late, other]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertIn((Y1, True), self.ta.watched_posts)
+        # and not again, nor an older save of the same item after a newer one
+        self.archiver.progress_items = [{**self.item("2026-12-02T16:01:00+00:00")}, late, other]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertEqual(self.ta.watched_posts.count((Y1, True)), 1)
+        self.assertEqual(self.ta.progress_posts, [])
+
+    def test_a_youtube_post_the_link_table_hasnt_read(self):
+        self.hub.set_mode("on")
+        self.archiver.add_post(302, 300, "youtube", youtube_id=Y2)
+        self.db.set_meta("archiver_progress_since", "2026-12-02T16:00:00+00:00")
+        item = {**self.item("2026-12-02T16:01:00+00:00"), "finished": True}
+        item["versions"] = [v for v in item["versions"] if v["version"] != "youtube"] + [
+            {"post_id": 302, "version": "youtube", "position": 995.0, "duration": 10800.0, "handed_over": False}]
+        self.archiver.progress_items = [item]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertIn((Y2, True), self.ta.watched_posts)
+        self.assertEqual(self.db.one("SELECT youtube_id FROM jrwi_posts WHERE post_id=302")["youtube_id"], Y2)
+
     def test_handed_over(self):
         self.hub.set_mode("on")
         self.archiver.add_post(300, 300, "video", handed_over={"youtube_id": Y1, "post_id": 300})

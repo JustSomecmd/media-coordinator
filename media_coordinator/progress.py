@@ -45,7 +45,7 @@ from .connections import Connections
 from .db import DB
 from .events import Events, iso
 from .jellyfin import Jellyfin, JellyfinError
-from .links import LinkIndex, YOUTUBE_ID
+from .links import LinkIndex, YOUTUBE_ID, post_row
 
 log = logging.getLogger("media_coordinator")
 
@@ -102,6 +102,7 @@ DEFAULT_MODE = "log"
 DEVICE = "media-coordinator"       # the device name on the coordinator's saves to the archiver
 WATCHED_LEFT_DEFAULT = 120.0       # the archive's default, used until its ping has been read
 ARCHIVER_EVERY = 15
+ARCHIVER_OVERLAP = 6 * 3600.0  # (0.9.1) look back this far for archive saves sent later with an older time
 ECHO_SECONDS = 120
 MIN_MOVE = 10.0                    # a place that moved less than this isn't written again...
 MIN_GAP = 60.0                     # ...unless this long has passed since the last write
@@ -449,12 +450,19 @@ class Progress(threading.Thread):
         if not since:  # the first time: what's already there isn't news
             self.db.set_meta("archiver_progress_since", iso(self.clock()))
             return
+        # Ask from a while back: a save sent later with the time it was made (`updated_at`, as apps
+        # do for saves kept while offline or queued) can be older than the last one seen, and
+        # `since` alone would never give it. What was handled already is skipped by its time.
+        asked = since
+        if self.archiver_items_seen:   # not on the first read after a start, which would write them again
+            since = iso(max(0.0, (parse_time(since) or self.clock()) - ARCHIVER_OVERLAP))
         for _ in range(20):
-            answer = client.progress_since(since)
+            answer = client.progress_since(since, 500)
             for item in answer.get("items") or []:
                 self.jrwi_saved(item)
             since = answer.get("next_since") or since
-            self.db.set_meta("archiver_progress_since", since)
+            if since > asked:
+                self.db.set_meta("archiver_progress_since", since)
             if not answer.get("more"):
                 break
         self.state["archiver"].update(error=None, read=self.clock())
@@ -462,27 +470,41 @@ class Progress(threading.Thread):
     def jrwi_saved(self, item: dict) -> None:
         item_id = item.get("item_id")
         stamp = item.get("updated_at")
-        if not isinstance(item_id, int) or self.archiver_items_seen.get(item_id) == stamp:
-            return  # asked again with next_since: already handled
+        if not isinstance(item_id, int) or not isinstance(stamp, str):
+            return
+        handled = self.archiver_items_seen.get(item_id)
+        if handled is not None and stamp <= handled:
+            return  # asked again (next_since, or the look back): already handled, or older than what was
         self.archiver_items_seen[item_id] = stamp
         if len(self.archiver_items_seen) > 5000:
             self.archiver_items_seen.clear()
         if item.get("device") == DEVICE:
             return  # the coordinator's own save, back again
         finished = bool(item.get("finished"))
-        if isinstance(item.get("position"), (int, float)):
-            self.note_save(f"archive {item_id}", f"{item.get('device') or 'The archive'}, in the archive",
-                           item.get("player"), float(item["position"]), finished)
+        place = item.get("position")
+        self.note_save(f"archive {item_id}", f"{item.get('device') or 'The archive'}, in the archive",
+                       item.get("player"), float(place) if isinstance(place, (int, float)) else 0.0, finished)
         done_youtube: set[str] = set()
         for version in item.get("versions") or []:
             post_id = version.get("post_id")
-            if not isinstance(post_id, int) or version.get("position") is None:
+            if not isinstance(post_id, int):
                 continue
-            job = {"position": float(version["position"]), "duration": version.get("duration"),
+            place = version.get("position")
+            if not isinstance(place, (int, float)):
+                # No place in any timeline: an episode marked watched (or not) in an app without
+                # being played. Up to 0.9.0 these were skipped, so the mark never reached
+                # TubeArchivist or Jellyfin; the mark is what the save is about, so it goes, from
+                # the start.
+                place = 0.0
+            job = {"position": float(place), "duration": version.get("duration"),
                    "finished": finished, "updated_at": stamp}
             kind = version.get("version")
             row = self.links.db.one("SELECT youtube_id FROM jrwi_posts WHERE post_id=?", (post_id,))
             youtube_id = row["youtube_id"] if row else None
+            if youtube_id is None and (kind == "youtube" or version.get("handed_over")):
+                # A post the link table hasn't read yet (it reads the archiver whole every 6 hours,
+                # and on new_item): its YouTube ID from the archiver now, so the mark isn't lost.
+                youtube_id = self.post_youtube_id(post_id)
             if kind == "video" and not version.get("handed_over"):
                 for entry in self.links.db.all("SELECT id FROM jf_items WHERE jrwi_post=?", (post_id,)):
                     self.want("jellyfin", entry["id"], job)
@@ -496,6 +518,21 @@ class Progress(threading.Thread):
                 for entry in self.links.db.all("SELECT id FROM jf_items WHERE youtube_id=?", (youtube_id,)):
                     self.want("jellyfin", entry["id"], job)
                     self.schedule_readback(entry["id"], "jrwi", str(post_id), APP_SESSION_WINDOW)
+
+    def post_youtube_id(self, post_id: int) -> str | None:
+        client = self.archiver()
+        if client is None:
+            return None
+        try:
+            post = client.post(post_id)
+        except ArchiverError as err:
+            log.info("Progress: reading the archiver's post %s: %s", post_id, err)
+            return None
+        if not post:
+            return None
+        self.links.put_posts([post])
+        row = post_row(post)
+        return row["youtube_id"] if row else None
 
     # -- Jellyfin's own clients ------------------------------------------------------------
 
