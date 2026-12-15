@@ -11,18 +11,19 @@ import json
 import logging
 import re
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from . import VERSION
 from .events import iso
 from .progress import CLIENT_TARGETS, parse_time
+from .account import AccountError
 from .ta import TAError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.7"
+CONTRACT = "0.8"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -116,6 +117,17 @@ class ApiMixin:
         elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured"):
             if self.api_device("app") is not None:
                 self.api_lists(path)
+        elif path in ("/api/settings", "/api/playlist-sessions", "/api/servers"):
+            if self.api_device("app") is not None:
+                account = self.page.services.account
+                if account is None:
+                    self.api_error(404, "not_found", "No such endpoint")
+                elif path == "/api/settings":
+                    self.api_json(200, account.settings())
+                elif path == "/api/playlist-sessions":
+                    self.api_json(200, {"sessions": account.sessions()})
+                else:
+                    self.api_json(200, account.servers())
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -144,6 +156,29 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # the account (phase 5)
+
+    def api_account_write(self, path: str, device: dict) -> None:
+        account = self.page.services.account
+        if account is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        body = self.read_json()
+        if body is None:
+            self.api_error(400, "bad_request", f"Send JSON, at most {BODY_LIMIT:,} bytes")
+            return
+        try:
+            if path == "/api/settings":
+                self.api_json(200, account.patch_settings(body, device["name"]))
+            else:
+                playlist_id = unquote(path[len("/api/playlist-sessions/"):])
+                if not playlist_id or "/" in playlist_id:
+                    self.api_error(404, "not_found", "No such endpoint")
+                    return
+                self.api_json(200, account.put_session(playlist_id, body, device["name"]))
+        except AccountError as err:
+            self.api_error(400, "bad_request", str(err))
 
     # lists (phase 4)
 

@@ -223,9 +223,10 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None, progress=None, lists=None):
+                 push=None, progress=None, lists=None, account=None):
         self.connections = connections
         self.lists = lists
+        self.account = account
         self.push = push
         self.progress = progress
         self.jellyfin = jellyfin
@@ -243,6 +244,8 @@ class Services:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels"]
+        if self.account is not None:
+            extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.jellyfin is not None and self.connections.jellyfin():
             extra.append("jellyfin_events")
         return extra
@@ -635,7 +638,47 @@ class Page:
         parts.append(self.progress_panel())
         parts.append(self.links_panel())
         parts.append(self.lists_panel())
+        parts.append(self.account_panel())
         return "".join(parts)
+
+    def account_panel(self) -> str:
+        account = self.services.account
+        if account is None:
+            return ""
+        now = time.time()
+        fields = []
+        labels = {"tubearchivist": "TubeArchivist", "archiver": "JRWI archiver", "jellyfin": "Jellyfin"}
+        for name in ("tubearchivist", "archiver", "jellyfin"):
+            url, source = account.server_address(name)
+            held = url if source == "set" else ""
+            hint = f"from the set-up: {url}" if source == "from_setup" else "not given to apps"
+            fields.append(f"<label>{labels[name]} <input name=\"{name}\" value=\"{esc(held)}\" "
+                          f"placeholder=\"{esc(hint)}\" autocomplete=\"off\"></label>")
+        settings = account.settings()
+        shown = len(settings["settings"])
+        places = account.sessions()
+        state = account.bridge_state
+        bridge = []
+        if state["read"]:
+            bridge.append(f"read {esc(ago(state['read'], now))}")
+        if state["wrote"]:
+            bridge.append(f"written {esc(ago(state['wrote'], now))}")
+        line = ", ".join(bridge) or "not read yet"
+        if state["error"]:
+            line += f" <span class=\"bad\">{esc(state['error'])}</span>"
+        checked = " checked" if account.bridge_on() else ""
+        return ("<div class=\"panel\"><h2>Account</h2>"
+                f"<p>{plural(shown, 'shared setting')} and {plural(len(places), 'playlist place')} kept for the apps.</p>"
+                "<form method=\"post\" action=\"settings/account\"><p><b>Addresses for a new device.</b> "
+                "Where the apps reach each server, handed to a device that connects to the coordinator so it "
+                "needn't type them; never a token. Left empty, an address from the set-up is given only when it "
+                "has a dotted name or an IP address.</p>" + "".join(fields) +
+                f"<label class=\"check\"><input type=\"checkbox\" name=\"bridge\"{checked}> Keep Jellyfin's copy "
+                "of the playlist places in step, for an app that still keeps them there</label>"
+                "<button>Save</button></form>"
+                f"<p class=\"hint\">Jellyfin's copy: {line}.</p>"
+                "<form method=\"post\" action=\"settings/account/playlists\"><button class=\"quiet\">Read "
+                "Jellyfin's playlist places now</button></form></div>")
 
     def lists_panel(self) -> str:
         lists = self.services.lists
@@ -1220,6 +1263,9 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.api_write("DELETE")
 
+    def do_PATCH(self):
+        self.api_write("PATCH")
+
     def api_write(self, method: str) -> None:
         path = urlparse(self.path).path
         if not path.startswith("/api/"):
@@ -1232,6 +1278,11 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_progress_put(device)
+        elif (path == "/api/settings" and method == "PATCH") or \
+                (path.startswith("/api/playlist-sessions/") and method == "PUT"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_account_write(path, device)
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -1268,7 +1319,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.post_password(form, session_id)
             return
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
-                                                                                     "links", "progress", "lists"):
+                                                                                     "links", "progress", "lists",
+                                                                                     "account", "account/playlists"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
@@ -1432,6 +1484,26 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                     elif plugin["state"] == "unknown":
                         flash = ("ok", "The coordinator now writes progress. Turn off the TubeArchivist plugin's "
                                        "playback sync in Jellyfin too (Dashboard, Plugins, TubeArchivistMetadata).")
+        elif what == "account":
+            if services.account is None:
+                flash = ("bad", "The account's settings aren't kept.")
+            else:
+                bad = [name for name in ("tubearchivist", "archiver", "jellyfin")
+                       if form.get(name, "").strip() and not re.match(r"^https?://[^\s/]+", form.get(name, "").strip())]
+                if bad:
+                    flash = ("bad", "Each address should start with http:// or https://")
+                else:
+                    for name in ("tubearchivist", "archiver", "jellyfin"):
+                        services.account.set_server_address(name, form.get(name, "").strip() or None)
+                    services.account.set_bridge(form.get("bridge") == "on")
+                    flash = ("ok", "Saved.")
+        elif what == "account/playlists":
+            if services.account is None or services.account.jellyfin() is None:
+                flash = ("bad", "Sign in to Jellyfin first.")
+            else:
+                changed = services.account.sync_jellyfin(write=services.account.bridge_on())
+                error = services.account.bridge_state["error"]
+                flash = ("bad", error) if error else ("ok", f"Read Jellyfin's playlist places: {plural(changed, 'change')}.")
         elif what == "lists":
             if services.lists is None:
                 flash = ("bad", "The lists aren't kept.")

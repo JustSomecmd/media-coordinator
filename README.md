@@ -24,7 +24,7 @@ It's Python's standard library only, so the image has no packages of its own to 
 ## Setting it up
 
 1. **Both containers,** from the same image. See [docker-compose.example.yml](docker-compose.example.yml). The coordinator publishes port 8095; the feed reader publishes nothing and reaches the coordinator by its container name.
-2. **TA_HOST:** TubeArchivist refuses requests for a host name it doesn't know. It always accepts `localhost` and `tubearchivist`. Any other name in `TA_URL` (such as `gluetun`, or the server's address) has to be in TubeArchivist's `TA_HOST`, separated by a space.
+2. **TA_HOST:** TubeArchivist refuses requests for a host name it doesn't know. It always accepts `localhost` and `tubearchivist`. Any other name in `TA_URL` (such as a VPN container's name, or the server's address) has to be in TubeArchivist's `TA_HOST`, separated by a space.
 3. **The web app:** open port 8095. The first visit asks you to choose a password and to paste TubeArchivist's API token, which is on TubeArchivist's Settings → Application page, under Integrations. The token has to be an admin's, as only admins may add to the download queue. It's checked with TubeArchivist before it's saved. Whoever opens the page first sets the password, so do this as soon as the container is up.
 4. **Allow the feed reader:** when it starts, the feed reader asks the coordinator for a token and writes a code such as `K7Q-2MX` to its log. The coordinator's Devices page shows the same code: check they match and press *Allow*. The reader picks up its token within a few seconds and keeps it in its data folder. Until then the bar says no feed reader has asked yet.
 5. **Apps:** make a token for each on the Devices page (*Make a token*, kind *App*), and put the coordinator's address and the token in the app's Settings.
@@ -68,7 +68,7 @@ Both:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `PUID`, `PGID` | | Run as this user and group, and hand them the data folder  |
+| `PUID`, `PGID` | | Run as this user and group, and hand them the data folder |
 | `TZ` | | Time zone for the times on the page and for `BACKUP_HOUR` |
 | `DATA_DIR` | /data | The data folder |
 | `LOG_LEVEL` | INFO | `DEBUG` also logs each feed read |

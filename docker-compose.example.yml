@@ -2,10 +2,11 @@
 # is in. The TubeArchivist token and the web app's password are set on the coordinator's own
 # pages: the first visit to port 8095 asks for both. The feed reader is allowed on its Devices page.
 #
-# Here TubeArchivist runs inside gluetun (network_mode: service:gluetun) on TA_PORT 8000, and the
-# feed reader has a gluetun of its own, so its YouTube requests leave through another VPN exit.
-# Gluetun's firewall lets traffic in from, and out to, its local Docker subnet, so the coordinator
-# reaches TubeArchivist at tubearchivist:8000 and the feed reader reaches the coordinator by name.
+# The feed reader can run behind a VPN container of its own (gluetun, say), so its YouTube
+# requests leave through another exit than the rest; it then joins that container's network
+# (network_mode: service:<vpn>) and reaches the coordinator by name, which needs the VPN's
+# firewall to let traffic out to its local Docker subnet (gluetun's does). Without one, drop
+# network_mode and the VPN from depends_on.
 
 services:
 
@@ -19,14 +20,14 @@ services:
       - "8095:8095"                       # the web app and the apps' API: LAN and tailnet only
     environment:
       - ROLE=coordinator
-      - TA_URL=http://tubearchivist:8000        # add http://tubearchivist:8000 to TubeArchivist's TA_HOST
-      - TA_PUBLIC_URL=http://server.example.test:8000     # optional: where your browser opens TubeArchivist, for links
+      - TA_URL=http://tubearchivist:8000  # TubeArchivist as this container reaches it (in its TA_HOST)
+      - TA_PUBLIC_URL=http://your-server:8000   # optional: where your browser opens TubeArchivist
       - POLL_MINUTES=7
-      - TZ=Etc/UTC
-      - PUID=1000                           # the user and group that own the data folder
-      - PGID=1000
+      - TZ=Etc/UTC                        # set your own time zone
+      - PUID=1000                         # the user and group that own the data folder
+      - PGID=10000
     volumes:
-      - ./data/coordinator:/data   # ta-feedwatch's folder: its records are taken over
+      - ./data/coordinator:/data
     depends_on:
       - tubearchivist
 
@@ -36,21 +37,21 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    network_mode: service:feeds-vpn   # its own VPN exit; no ports of its own
+    network_mode: service:feeds-vpn       # optional: its own VPN exit; no ports of its own
     environment:
       - ROLE=feeds
       - COORDINATOR_URL=http://media-coordinator:8095
       # - YOUTUBE_API_KEY=...               # optional fallback when a feed fails
       - TZ=Etc/UTC
       - PUID=1000
-      - PGID=1000
+      - PGID=10000
     volumes:
-      - ./data/feeds:/data   # only its token, once allowed
+      - ./data/feeds:/data                # only its token, once allowed
     depends_on:
       feeds-vpn:
         condition: service_healthy
       media-coordinator:
         condition: service_started
 
-  # feeds-vpn: a second gluetun with a Mullvad key of its own (its own WIREGUARD_PRIVATE_KEY
-  # and WIREGUARD_ADDRESSES), another city than TubeArchivist's, and BLOCK_MALICIOUS=off.
+  # feeds-vpn: a VPN container (gluetun, say) with a key of its own, so the feed reader's requests
+  # don't share an exit with TubeArchivist's downloads.

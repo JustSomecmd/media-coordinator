@@ -570,6 +570,8 @@ class FakeJellyfin(_JsonFake):
         self.plugins: dict[str, dict] = {}   # plugin GUID -> its configuration
         self.states: dict[str, dict] = {}    # item -> the user's data, as GET /Items gives it
         self.admin = False                   # whether the signed-in user is an administrator
+        self.display_prefs: dict[tuple, dict] = {}   # (id, user, client) -> DisplayPreferencesDto
+        self.prefs_posts: list[dict] = []
         self.ws_server = None
 
     def start(self) -> "FakeJellyfin":
@@ -654,6 +656,17 @@ class FakeJellyfin(_JsonFake):
                 return 403, None
             plugin = self.plugins.get(path.split("/")[2])
             return (200, plugin) if plugin is not None else (404, None)
+        if path.startswith("/DisplayPreferences/"):
+            # DisplayPreferencesController: per user, ID and client; a POST replaces the custom prefs
+            key = (path.split("/")[2], query.get("userId"), query.get("client"))
+            if method == "GET":
+                held = self.display_prefs.get(key) or {"Id": key[0], "CustomPrefs": {}, "Client": key[2],
+                                                       "SortBy": "SortName", "ShowBackdrop": True}
+                return 200, json.loads(json.dumps(held))
+            if method == "POST":
+                self.display_prefs[key] = body
+                self.prefs_posts.append(body)
+                return 204, None
         if path.startswith("/UserItems/") and path.endswith("/UserData") and method == "POST":
             item_id = path.split("/")[2]
             if item_id not in self.items:

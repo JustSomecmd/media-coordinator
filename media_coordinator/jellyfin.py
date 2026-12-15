@@ -178,6 +178,19 @@ class Jellyfin:
         self._request("POST", "/Library/Media/Updated",
                       body={"Updates": [{"Path": path, "UpdateType": kind} for path, kind in updates]})
 
+    def display_preferences(self, prefs_id: str, client: str) -> dict:
+        """GET /DisplayPreferences/{id}?userId=&client=: the whole DisplayPreferencesDto, with its
+        `CustomPrefs`, which Jellyfin keeps per user, ID and client."""
+        return self._request("GET", f"/DisplayPreferences/{quote(prefs_id)}",
+                             {"userId": self.user_id, "client": client}) or {}
+
+    def set_display_preferences(self, prefs_id: str, client: str, prefs: dict) -> None:
+        """POST it back whole: Jellyfin replaces every custom pref of that ID and client with the
+        ones sent (`SetCustomItemDisplayPreferences` in DisplayPreferencesController), so send what
+        `display_preferences` gave, changed."""
+        self._request("POST", f"/DisplayPreferences/{quote(prefs_id)}", {"userId": self.user_id, "client": client},
+                      prefs)
+
     def socket_url(self) -> str:
         parts = urlsplit(self.base_url)
         scheme = "wss" if parts.scheme == "https" else "ws"

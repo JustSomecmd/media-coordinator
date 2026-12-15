@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.7)
+# media-coordinator API contract (v0.8)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -18,6 +18,8 @@ event that tells apps when the coordinator starts or stops writing progress. v0.
 report the progress writes they make themselves, to compare with the coordinator's before it
 takes over.
 
+v0.8 is phase 5, the account: shared settings, playlist places and server addresses.
+
 v0.7 is phase 4, lists: Removed from YouTube, Watch Later and featured channels.
 
 v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
@@ -25,6 +27,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.8 (coordinator 0.10.0):** phase 5, from the Tubedroid chat's note of 2026-12-15 and the
+  user's decisions of that day. `GET` and `PATCH /api/settings` (feature `settings`) and the
+  event `settings_changed`; `GET /api/playlist-sessions` and `PUT /api/playlist-sessions/{id}`
+  (feature `playlist_sessions`) and the event `playlist_session_changed`; `GET /api/servers`
+  (feature `server_addresses`). Nothing in v0.7 changed.
 - **v0.7 (coordinator 0.9.0):** phase 4, from the Tubedroid chat's note of 2026-12-15.
   `GET /api/removed` (feature `removed_list`) and the event `video_removed`; `GET /api/watch-later`
   and `POST /api/watch-later/changed` (feature `watch_later`) and the event `watch_later_changed`;
@@ -104,6 +111,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
 | `POST /api/watch-later/changed` | `app` | (v0.7) The app changed Watch Later: count it again now. |
 | `GET /api/channels/featured?count=6&videos=10&seed=` | `app` | (v0.7) Channels picked at random, with their newest videos. |
+| `GET /api/settings` | `app` | (v0.8) The shared settings (The account, below). |
+| `PATCH /api/settings` | `app` | (v0.8) Change some, each with when the device changed it. |
+| `GET /api/playlist-sessions` | `app` | (v0.8) The playlists being watched through, and where each is. |
+| `PUT /api/playlist-sessions/{playlistId}` | `app` | (v0.8) One playlist's place. |
+| `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
 
 ### Ping
 
@@ -142,7 +154,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
     `watch_later_changed` event. Listed while it has a TubeArchivist token;
   - `featured_channels` (v0.7): `GET /api/channels/featured`. Listed while it has a
-    TubeArchivist token.
+    TubeArchivist token;
+  - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
+  - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
+    event;
+  - `server_addresses` (v0.8): `GET /api/servers`.
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
@@ -639,13 +655,95 @@ GET /api/channels/featured?count=6&videos=10&seed=2026-12-15
   new pick each time.
 - **Kept:** TubeArchivist's channel list 6 hours, each channel's newest videos 30 minutes.
 
+### The account (v0.8)
+
+Phase 5: what the apps kept per device that belongs to the account. Each app keeps its own copy
+for when the coordinator isn't set up, doesn't list the feature or can't be reached.
+
+**Shared settings** (feature `settings`):
+
+```
+GET /api/settings
+→ {"settings": {"accent_color": "#336699", "autoplay": true, "jrwi_show_color.7": {"main": "#112233", "accent": null}},
+   "updated": {"accent_color": "2026-12-15T10:00:00+00:00", "autoplay": "2026-12-15T11:00:00+00:00",
+               "jrwi_show_color.7": "…", "subtitle_language": "2026-12-15T12:00:00+00:00"}}
+
+PATCH /api/settings
+{"settings": {"autoplay": false, "subtitle_language": null},
+ "updated": {"autoplay": "2026-12-15T11:00:00+00:00"}, "updated_at": "2026-12-15T11:05:00+00:00"}
+→ the same as GET, plus "applied": ["subtitle_language"], "kept": ["autoplay"]
+```
+
+- **Any key, any JSON value.** Keys are text of 1 to 128 characters; the values are the apps'
+  business and aren't checked, so a new shared setting needs no coordinator release. The keys
+  and their values are defined in the library (`SharedSettings`). At most 64 KiB in all; a change
+  past that is refused whole (`400`).
+- **The newest change wins, per key,** by when the device made it: `updated` gives a time per
+  key, `updated_at` one for the rest, and without either the change counts as made when it
+  arrives. A time later than now counts as now. A change no newer than what's kept (a tie
+  included) is `kept` rather than `applied`, so a change sent later from a device that was offline
+  doesn't undo a newer one from another.
+- **`null` takes a key away.** It leaves `settings` but stays in `updated` with the time it was
+  taken away, so an older change sent later doesn't bring it back.
+- **Device-only overrides** stay in the apps: a setting the user keeps for one device is neither
+  sent nor followed by that app.
+- **`settings_changed` event** (kept and numbered): `data: {"keys": [...], "settings": {key:
+  value, ...}, "device": "Pixel"}`, the keys a change applied, with their new values (`null` for
+  one taken away) and the device whose token sent it.
+- **The first time:** whichever device sends first sets the account's values. An app may ask the
+  user, on connecting, whether to send its own or take the coordinator's.
+
+**Playlist places** (feature `playlist_sessions`):
+
+```
+GET /api/playlist-sessions
+→ {"sessions": [{"playlistId": "PL…", "playlistName": "…", "videoId": "…", "updatedAt": 1765800000000,
+                 "done": false}]}
+
+PUT /api/playlist-sessions/PL…
+{"playlistId": "PL…", "playlistName": "…", "videoId": "…", "updatedAt": 1765800000000, "done": false}
+→ {"sessions": [...], "kept": false}
+```
+
+- **The library's `TaPlaylistSession`,** with `updatedAt` in milliseconds and `done` for a
+  playlist watched to its end. `playlistId` must be the one in the address.
+- **The library's rules** (`merge` in `TaPlaylistSessionSync`): of each playlist the newest note
+  wins (an older or equal one is `kept: true`, changing nothing); finished ones are dropped
+  30 days after their note; 20 at most, newest first. A time later than now counts as now.
+- **`playlist_session_changed` event** (kept and numbered): `data: {"session": {...}, "device":
+  "Pixel"}`, once per note that changed what's kept. `device` is `Jellyfin` for a note read from
+  Jellyfin's copy (below).
+- **Jellyfin's copy:** the apps kept these in the Jellyfin user's display preferences
+  (`/DisplayPreferences/tubedroid?client=tubedroid`, `CustomPrefs.playlistSessions`). The
+  coordinator reads that copy as soon as it's signed in to Jellyfin and merges it in, so no place
+  is lost on the move. Until both apps use this list, it keeps Jellyfin's copy in step too (a
+  switch on its Settings page, on unless turned off): read every 10 minutes and a few seconds
+  after a `PUT`, merged in, and written back when Jellyfin's copy is behind, keeping the other
+  custom prefs there. An app that still uses only Jellyfin's copy is then in step within
+  10 minutes.
+
+**Server addresses** (feature `server_addresses`):
+
+```
+GET /api/servers
+→ {"tubearchivist": {"url": "http://192.168.1.10:8000"}, "archiver": null, "jellyfin": {"url": "…"}}
+```
+
+- **Where the apps reach each server,** for a device that has just connected to the coordinator
+  to fill in the servers it hasn't set up; the user then enters each token or signs in as
+  before. `null` for a server without one. Never a token.
+- **Where they come from:** the addresses entered on the coordinator's Settings page (Account),
+  each empty until set. Without one, TubeArchivist's is `TA_PUBLIC_URL`, and the archiver's and
+  Jellyfin's are the addresses the coordinator itself uses, but only when they have a dotted
+  name or an IP address that isn't loopback, as a bare name such as a Docker service's works
+  only inside Docker.
+
 ## Notifications
 
 Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
 Settings page), so the phone hears of them while no app runs. Apps that show their own
 notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
 
-## Not in v0.7
+## Not in v0.8
 
-Planned, each behind a feature name of its own when it comes: the account's
-settings and places (phase 5), downloads across devices (phase 6).
+Planned, behind a feature name of its own when it comes: downloads across devices (phase 6).
