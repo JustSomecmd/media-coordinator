@@ -223,8 +223,9 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None, progress=None):
+                 push=None, progress=None, lists=None):
         self.connections = connections
+        self.lists = lists
         self.push = push
         self.progress = progress
         self.jellyfin = jellyfin
@@ -240,6 +241,8 @@ class Services:
             extra += ["progress", "progress_compare"]
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
+            if self.lists is not None:
+                extra += ["removed_list", "watch_later", "featured_channels"]
         if self.jellyfin is not None and self.connections.jellyfin():
             extra.append("jellyfin_events")
         return extra
@@ -631,7 +634,47 @@ class Page:
             "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p></div>")
         parts.append(self.progress_panel())
         parts.append(self.links_panel())
+        parts.append(self.lists_panel())
         return "".join(parts)
+
+    def lists_panel(self) -> str:
+        lists = self.services.lists
+        if lists is None:
+            return ""
+        now = time.time()
+        if not self.watcher.ta.has_token():
+            return ("<div class=\"panel\"><h2>Lists</h2><p>Kept once the coordinator has a TubeArchivist token."
+                    "</p></div>")
+        read = self.db.get_meta("removed_read")
+        state = lists.state["removed"]
+        count = (self.db.one("SELECT COUNT(*) AS n FROM removed_videos") or {"n": 0})["n"]
+        if state["reading"]:
+            removed = "<span class=\"ok\">reading now…</span>"
+        elif read:
+            removed = f"{plural(count, 'video')}, read whole {esc(ago(float(read), now))}"
+        else:
+            removed = "not read yet"
+        if state["error"]:
+            removed += f" <span class=\"bad\">{esc(state['error'])}</span>"
+        wl = lists.watch_later()
+        if wl["checked"] is None:
+            later = "not read yet"
+        elif wl["playlist_id"] is None:
+            later = "no custom playlist named Watch Later in TubeArchivist"
+        else:
+            later = (f"{plural(wl['total'], 'video')}, {wl['unwatched']:,} not watched, "
+                     f"read {esc(ago(float(self.db.get_meta('watch_later_read') or 0), now))}")
+        if lists.state["watch_later"]["error"]:
+            later += f" <span class=\"bad\">{esc(lists.state['watch_later']['error'])}</span>"
+        return ("<div class=\"panel\"><h2>Lists</h2>"
+                "<p>Kept for the apps' pages (<code>/api/removed</code>, <code>/api/watch-later</code>, "
+                "<code>/api/channels/featured</code>).</p>"
+                f"<ul class=\"plain\"><li><b>Removed from YouTube:</b> {removed}</li>"
+                f"<li><b>Watch Later:</b> {later}</li></ul>"
+                "<form method=\"post\" action=\"settings/lists\"><button class=\"quiet\">Read both again"
+                "</button></form><p class=\"hint\">Removed from YouTube is checked against TubeArchivist's "
+                "stats every 15 minutes and read whole when they change, and once a day. Watch Later is read "
+                "every minute while an app holds the stream, else every 10 minutes.</p></div>")
 
     def subnav(self) -> str:
         return ("<a class=\"button quiet\" href=\"./\">Back to the coordinator</a>"
@@ -1225,7 +1268,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.post_password(form, session_id)
             return
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
-                                                                                     "links", "progress"):
+                                                                                     "links", "progress", "lists"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
@@ -1389,6 +1432,12 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                     elif plugin["state"] == "unknown":
                         flash = ("ok", "The coordinator now writes progress. Turn off the TubeArchivist plugin's "
                                        "playback sync in Jellyfin too (Dashboard, Plugins, TubeArchivistMetadata).")
+        elif what == "lists":
+            if services.lists is None:
+                flash = ("bad", "The lists aren't kept.")
+            else:
+                services.lists.read_again()
+                flash = ("ok", "Reading Removed from YouTube and Watch Later again; a big library takes a few minutes.")
         elif what == "links":
             if services.links is None:
                 flash = ("bad", "The link table isn't running.")

@@ -51,7 +51,7 @@ MAX_PLAIN = 3993            # 4,096 bytes less the header (86) and the tag and d
 RECORD_SIZE = 4096
 TTL = 86400                 # how long the push server may hold a message for a phone that's off
 PUSH_TYPES = ["video_found", "video_downloaded", "video_failed", "ta_blocked", "channel_subscribed",
-              "channel_unsubscribed", "jellyfin_item_added"]
+              "channel_unsubscribed", "jellyfin_item_added", "video_removed"]
 DEFAULT_TYPES = ["video_downloaded", "video_failed", "ta_blocked", "jellyfin_item_added"]
 
 

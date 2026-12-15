@@ -20,6 +20,7 @@ NTFY_TYPES = {
     "ta_blocked": "YouTube's bot detection stops TubeArchivist",
     "jellyfin_item_added": "Something new is in Jellyfin",
     "channel_subscribed": "A channel is subscribed or unsubscribed in TubeArchivist",
+    "video_removed": "A video is found removed from YouTube",
 }
 NTFY_DEFAULT = ["video_downloaded", "video_failed", "ta_blocked"]
 

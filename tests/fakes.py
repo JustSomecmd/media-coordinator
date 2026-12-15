@@ -85,6 +85,8 @@ class FakeTA:
         self.no_thumb: set[str] = set()      # in the library without a thumbnail file
         self.task_results: list[dict] = []  # /api/task/by-name/ (stored task results)
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
+        self.playlists: list[dict] = []
+        self.result_window = 10_000          # Pagination.MAX_RESULTS
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
         self._ids = itertools.count(1)
@@ -129,6 +131,34 @@ class FakeTA:
             "channel_tabs": tabs if tabs is not None else ["videos", "streams", "shorts"],
             "channel_last_refresh": "2026-11-29T00:00:00+00:00", "channel_subs": 1000,
         })
+
+    def add_video(self, video_id: str, *, title: str | None = None, channel_id: str = "UCa",
+                  channel_name: str = "A channel", published: str = "2026-01-01", active: bool = True,
+                  playlists: tuple = (), watched: bool = False, duration: float = 600) -> dict:
+        video = {"youtube_id": video_id, "title": title or f"Title of {video_id}", "active": active,
+                 "published": published, "channel": {"channel_id": channel_id, "channel_name": channel_name},
+                 "playlist": list(playlists), "player": {"watched": watched, "duration": duration},
+                 "vid_thumb_url": f"/media/thumb/video/{video_id}.jpg"}
+        self.videos[video_id] = video
+        return video
+
+    def add_playlist(self, playlist_id: str, name: str, kind: str = "custom") -> None:
+        self.playlists.append({"playlist_id": playlist_id, "playlist_name": name, "playlist_type": kind,
+                               "playlist_entries": []})
+
+    def _page(self, items: list, query: dict) -> tuple[int, dict]:
+        # common/src/index_generic.py's Pagination: no page past the 10,000th result
+        page = int(query.get("page", 1) or 1)
+        start = (max(page, 1) - 1) * self.page_size
+        if start >= self.result_window:
+            return 400, {"error": f"Page exceeds the {self.result_window}-result window."}
+        data = items[start:start + min(self.page_size, self.result_window - start)]
+        pages = -(-min(len(items), self.result_window) // self.page_size)
+        return 200, {"data": data, "paginate": {
+            "page_size": self.page_size, "page_from": start, "current_page": page,
+            "last_page": pages if page < pages and pages > 1 else False,
+            "total_hits": min(len(items), self.result_window), "max_hits": len(items) >= self.result_window,
+            "prev_pages": None, "next_pages": [], "params": ""}}
 
     def finish_download(self, video_id: str) -> None:
         with self.lock:
@@ -218,6 +248,38 @@ class FakeTA:
                 "page_size": self.page_size, "page_from": start, "current_page": page,
                 "last_page": pages if page < pages and pages > 1 else False,
                 "total_hits": len(subscribed), "max_hits": False, "prev_pages": None, "next_pages": [], "params": ""}}
+        if path == "/api/video/" and method == "GET":
+            # VideoApiListView with QueryBuilder: channel, playlist, watch, sort, order
+            items = list(self.videos.values())
+            if query.get("channel"):
+                items = [v for v in items if (v.get("channel") or {}).get("channel_id") == query["channel"]]
+            if query.get("playlist"):
+                items = [v for v in items if query["playlist"] in (v.get("playlist") or [])]
+            if query.get("watch") in ("watched", "unwatched"):
+                want = query["watch"] == "watched"
+                items = [v for v in items if bool((v.get("player") or {}).get("watched")) == want]
+            if query.get("sort") == "published":
+                items.sort(key=lambda v: v.get("published") or "", reverse=query.get("order") != "asc")
+            return self._page(items, query)
+        if path == "/api/stats/video/":
+            inactive = [v for v in self.videos.values() if v.get("active") is False]
+            answer = {"doc_count": len(self.videos)}
+            if inactive:
+                answer["active_false"] = {"doc_count": len(inactive)}
+            if len(inactive) < len(self.videos):
+                answer["active_true"] = {"doc_count": len(self.videos) - len(inactive)}
+            return 200, answer
+        if path == "/api/search/":
+            words = (query.get("query") or "").lower().split()
+            found = []
+            if words[:2] == ["video:", "active:no"]:
+                found = [{**v, "_index": "ta_video", "_score": 1.0}
+                         for v in self.videos.values() if v.get("active") is False][:30]
+            return 200, {"results": {"video_results": found, "channel_results": [], "playlist_results": [],
+                                     "fulltext_results": []}, "queryType": "video"}
+        if path == "/api/playlist/" and method == "GET":
+            items = [p for p in self.playlists if not query.get("type") or p["playlist_type"] == query["type"]]
+            return self._page(items, query)
         if parts[:2] == ["api", "video"] and len(parts) == 3:
             video = self.videos.get(parts[2])
             return (200, video) if video else (404, {"error": "video not found"})

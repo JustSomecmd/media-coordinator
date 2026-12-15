@@ -16,12 +16,13 @@ from urllib.parse import parse_qs
 from . import VERSION
 from .events import iso
 from .progress import CLIENT_TARGETS, parse_time
+from .ta import TAError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.6"
+CONTRACT = "0.7"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -112,6 +113,9 @@ class ApiMixin:
         elif path == "/api/continue":
             if self.api_device("app") is not None:
                 self.api_continue()
+        elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured"):
+            if self.api_device("app") is not None:
+                self.api_lists(path)
         else:
             self.api_error(404, "not_found", "No such endpoint")
 
@@ -123,6 +127,9 @@ class ApiMixin:
                 self.api_read()
         elif path == "/api/push/test":
             self.api_push("TEST")
+        elif path == "/api/watch-later/changed":
+            if self.api_device("app") is not None:
+                self.api_lists(path)
         elif path == "/api/progress/writes":
             device = self.api_device("app")
             if device is not None:
@@ -137,6 +144,42 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # lists (phase 4)
+
+    def api_lists(self, path: str) -> None:
+        lists = self.page.services.lists
+        if lists is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "The coordinator has no TubeArchivist token, so it keeps no lists")
+            return
+        query = self.query()
+        try:
+            if path == "/api/removed":
+                try:
+                    page = int(query.get("page") or 1)
+                    size = int(query.get("size") or 25)
+                except ValueError:
+                    self.api_error(400, "bad_request", "page and size should be whole numbers")
+                    return
+                self.api_json(200, lists.removed_page(page, size))
+            elif path == "/api/watch-later":
+                answer = lists.watch_later()
+                if answer["checked"] is None:
+                    answer = lists.read_watch_later()
+                self.api_json(200, answer)
+            elif path == "/api/watch-later/changed":
+                self.api_json(200, lists.read_watch_later())
+            else:
+                try:
+                    count = int(query.get("count") or 6)
+                    videos = int(query.get("videos") or 10)
+                except ValueError:
+                    self.api_error(400, "bad_request", "count and videos should be whole numbers")
+                    return
+                seed = (query.get("seed") or "").strip()[:64] or None
+                self.api_json(200, lists.featured(count, videos, seed))
+        except TAError as err:
+            self.api_error(502, "ta_error", str(err))
 
     # links (phase 2)
 

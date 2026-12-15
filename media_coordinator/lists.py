@@ -1,0 +1,344 @@
+"""Lists (phase 4): Removed from YouTube, Watch Later and featured channels, kept for the apps.
+
+Each app used to work these out from TubeArchivist itself, on every visit to a page:
+
+- **Removed from YouTube:** TubeArchivist marks a video `active: false` when a reindex finds it
+  gone from YouTube. Its search finds those (`video: active:no`), but only 30 at most, so an app
+  with more read every video page by page. The coordinator keeps the list instead:
+  - it reads the video stats (`GET /api/stats/video/`, `active_false.doc_count`) every
+    15 minutes, and reads the list again whole when that count changes, or a day after the last
+    whole read, since one video coming back and another going would leave the count as it was;
+  - a whole read is the search when it holds them all (30 or fewer), else every video page by page,
+    newest first (`GET /api/video/`), or channel by channel when TubeArchivist has 10,000 videos or
+    more, as it answers no page past its 10,000th result (`Pagination.MAX_RESULTS`);
+  - a video found removed since the last whole read is told as a `video_removed` event.
+- **Watch Later:** TubeArchivist's custom playlist named "Watch Later", as both apps find it. Its ID,
+  how many of its videos TubeArchivist has, and how many of those aren't watched
+  (`GET /api/video/?playlist=<id>&watch=unwatched`, which counts a partly watched video too). Read
+  every minute while an app holds the stream, every 10 minutes otherwise, a few seconds after the
+  coordinator writes a watched mark to TubeArchivist, and at once when an app says it changed the
+  playlist (`POST /api/watch-later/changed`). A change is told as a `watch_later_changed` event.
+- **Featured channels:** a few channels picked at random, each with its newest videos, for a Home
+  page's carousel. TubeArchivist's channel list is kept 6 hours, each channel's newest videos
+  30 minutes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import random
+import threading
+import time
+
+from .events import Events, iso
+from .ta import TAError
+
+log = logging.getLogger("media_coordinator")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS removed_videos (
+    youtube_id TEXT PRIMARY KEY,
+    published TEXT,
+    title TEXT,
+    channel_id TEXT,
+    video TEXT,
+    seen REAL,
+    since REAL
+);
+CREATE INDEX IF NOT EXISTS removed_published ON removed_videos(published);
+"""
+
+STATS_EVERY = 15 * 60.0          # the video stats' count of removed videos
+REMOVED_WHOLE_EVERY = 24 * 3600.0  # a whole read even when the count is the same
+SEARCH_LIMIT = 30                # TubeArchivist's search answers at most this many
+TA_RESULT_WINDOW = 10_000        # nor a page past this many results
+WATCH_LATER_NAME = "watch later"
+WATCH_LATER_STREAMED = 60.0      # while an app holds the stream
+WATCH_LATER_IDLE = 600.0
+WATCH_LATER_AFTER_WRITE = 5.0
+CHANNELS_EVERY = 6 * 3600.0
+CHANNEL_VIDEOS_KEEP = 1800.0
+FEATURED_MAX = 20
+FEATURED_VIDEOS_MAX = 25
+REMOVED_PAGE = 25
+REMOVED_PAGE_MAX = 100
+
+
+def _published(video: dict) -> str:
+    return str(video.get("published") or "")
+
+
+def _channel(video: dict) -> tuple[str | None, str | None]:
+    channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
+    return channel.get("channel_id") or video.get("channel_id"), channel.get("channel_name")
+
+
+class Lists(threading.Thread):
+    def __init__(self, db, events: Events, ta, stopping: threading.Event, clock=time.time, say=None):
+        super().__init__(name="lists", daemon=True)
+        self.db = db
+        self.events = events
+        self.ta = ta
+        self.stopping = stopping
+        self.clock = clock
+        self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
+        self.streams_open = lambda: 0        # set once the web server exists
+        self.progress_record = lambda youtube_id: None  # what the coordinator holds of a video's place
+        self.work: queue.Queue = queue.Queue()
+        self.lock = threading.Lock()         # one TubeArchivist read of a list at a time
+        self.state = {"removed": {"reading": False, "error": None},
+                      "watch_later": {"error": None}}
+        self.next_stats = 0.0
+        self.next_watch_later = 0.0
+        self.channel_list: tuple[float, list[dict]] | None = None
+        self.channel_videos: dict[str, tuple[float, list[dict]]] = {}
+        conn = db.connect()
+        conn.executescript(SCHEMA)
+
+    # -- Removed from YouTube --------------------------------------------------------------
+
+    def removed_count_now(self) -> int:
+        stats = self.ta.video_stats()
+        inactive = stats.get("active_false")
+        if isinstance(inactive, dict):
+            return int(inactive.get("doc_count") or 0)
+        return 0
+
+    def check_removed(self, force: bool = False) -> None:
+        """The stats' count; a whole read when it changed, a day has passed, or `force`."""
+        count = self.removed_count_now()
+        last = self.db.get_meta("removed_read")
+        held = self.db.get_meta("removed_count")
+        if force or not last or held is None or int(held) != count \
+                or float(last) < self.clock() - REMOVED_WHOLE_EVERY:
+            self.read_removed(count)
+
+    def _scan(self) -> list[dict]:
+        """Every video, keeping those marked inactive."""
+        found: list[dict] = []
+        total = self.ta.video_count()
+        if total < TA_RESULT_WINDOW:
+            groups = [{}]
+        else:
+            groups = [{"channel": c["channel_id"]} for c in self.ta.channels() if c.get("channel_id")]
+        for query in groups:
+            page = 1
+            seen = 0
+            while not self.stopping.is_set():
+                data, paginate = self.ta.video_page(page, sort="published", order="desc", **query)
+                seen += len(data)
+                found += [video for video in data if video.get("active") is False]
+                hits = paginate.get("total_hits")
+                if not data or (hits is not None and seen >= min(int(hits), TA_RESULT_WINDOW)) \
+                        or (hits is None and not paginate.get("last_page")):
+                    break
+                page += 1
+        return found
+
+    def read_removed(self, count: int | None = None) -> int:
+        with self.lock:
+            self.state["removed"]["reading"] = True
+            try:
+                if count is None:
+                    count = self.removed_count_now()
+                videos: list[dict] | None = None
+                if count == 0:
+                    videos = []
+                elif count <= SEARCH_LIMIT:
+                    found = [v for v in self.ta.search_videos("active:no") if v.get("active") is False]
+                    if len(found) == count:
+                        videos = found
+                if videos is None:
+                    videos = self._scan()
+                if self.stopping.is_set():
+                    return 0
+                new = self.store_removed(videos)
+                self.db.set_meta("removed_count", str(count))
+                self.state["removed"]["error"] = None
+            except TAError as err:
+                self.state["removed"]["error"] = str(err)
+                raise
+            finally:
+                self.state["removed"]["reading"] = False
+        return new
+
+    def store_removed(self, videos: list[dict]) -> int:
+        stamp = self.clock()
+        first = not self.db.get_meta("removed_read")
+        before = {row["youtube_id"]: row["since"] for row in self.db.all("SELECT youtube_id, since FROM removed_videos")}
+        conn = self.db.connect()
+        added: list[dict] = []
+        conn.execute("BEGIN")
+        try:
+            conn.execute("DELETE FROM removed_videos")
+            for video in videos:
+                youtube_id = video.get("youtube_id")
+                if not youtube_id:
+                    continue
+                channel_id, _ = _channel(video)
+                since = before.get(youtube_id, stamp)
+                conn.execute("INSERT OR REPLACE INTO removed_videos(youtube_id, published, title, channel_id, video, "
+                             "seen, since) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                             (youtube_id, _published(video), video.get("title"), channel_id,
+                              json.dumps(video, separators=(",", ":")), stamp, since))
+                if youtube_id not in before:
+                    added.append(video)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self.db.set_meta("removed_read", str(stamp))
+        if not first:
+            for video in added:
+                channel_id, channel_name = _channel(video)
+                self.events.add("video_removed", {
+                    "youtube_id": video["youtube_id"], "title": video.get("title"), "channel_id": channel_id,
+                    "channel": channel_name, "published": video.get("published")})
+        if added or len(before) != len(videos):
+            self.say("info", f"Removed from YouTube: {len(videos)} video{'' if len(videos) == 1 else 's'}"
+                             + (f", {len(added)} new" if added and not first else ""))
+        return len(added)
+
+    def removed_page(self, page: int = 1, size: int = REMOVED_PAGE) -> dict:
+        size = min(max(size, 1), REMOVED_PAGE_MAX)
+        page = max(page, 1)
+        total = (self.db.one("SELECT COUNT(*) AS n FROM removed_videos") or {"n": 0})["n"]
+        rows = self.db.all("SELECT * FROM removed_videos ORDER BY published DESC, youtube_id LIMIT ? OFFSET ?",
+                           (size, (page - 1) * size))
+        videos = [self.fresh(row) for row in rows]
+        read = self.db.get_meta("removed_read")
+        pages = -(-total // size) if total else 0
+        return {"videos": videos, "total": total, "page": page, "page_size": size,
+                "more": page < pages, "indexed": iso(float(read)) if read else None}
+
+    def fresh(self, row) -> dict:
+        """The kept video, with the coordinator's own place and mark when they're newer than the read."""
+        video = json.loads(row["video"])
+        record = self.progress_record(row["youtube_id"])
+        if record is not None and record.get("updated_at") and record["updated_at"] > (row["seen"] or 0):
+            player = dict(video.get("player") or {})
+            player["watched"] = bool(record["finished"])
+            if record["finished"] or not record.get("position"):
+                player.pop("position", None)
+            else:
+                player["position"] = record["position"]
+            video["player"] = player
+        return video
+
+    # -- Watch Later -----------------------------------------------------------------------
+
+    def watch_later(self) -> dict:
+        read = self.db.get_meta("watch_later_read")
+        held = json.loads(self.db.get_meta("watch_later") or "null")
+        if held is None:
+            held = {"playlist_id": None, "name": None, "total": 0, "unwatched": 0}
+        return {**held, "checked": iso(float(read)) if read else None}
+
+    def read_watch_later(self) -> dict:
+        with self.lock:
+            try:
+                found = [p for p in self.ta.playlists("custom")
+                         if str(p.get("playlist_name") or "").strip().lower() == WATCH_LATER_NAME]
+                if found:
+                    # Two of that name: the one named exactly so, else the first TubeArchivist lists.
+                    exact = [p for p in found if p.get("playlist_name") == "Watch Later"]
+                    playlist = (exact or found)[0]
+                    playlist_id = playlist.get("playlist_id")
+                    now = {"playlist_id": playlist_id, "name": playlist.get("playlist_name"),
+                           "total": self.ta.video_count(playlist=playlist_id),
+                           "unwatched": self.ta.video_count(playlist=playlist_id, watch="unwatched")}
+                else:
+                    now = {"playlist_id": None, "name": None, "total": 0, "unwatched": 0}
+                self.state["watch_later"]["error"] = None
+            except TAError as err:
+                self.state["watch_later"]["error"] = str(err)
+                raise
+            before = json.loads(self.db.get_meta("watch_later") or "null")
+            self.db.set_meta("watch_later", json.dumps(now))
+            self.db.set_meta("watch_later_read", str(self.clock()))
+        if before is not None and before != now:
+            self.events.add("watch_later_changed", now)
+        return self.watch_later()
+
+    def nudge_watch_later(self, delay: float = WATCH_LATER_AFTER_WRITE) -> None:
+        """Something may have changed Watch Later's counts: read it again within `delay`."""
+        self.work.put(("watch_later", time.monotonic() + delay))
+
+    # -- featured channels -----------------------------------------------------------------
+
+    def featured(self, count: int = 6, videos: int = 10, seed: str | None = None) -> dict:
+        count = min(max(count, 1), FEATURED_MAX)
+        videos = min(max(videos, 0), FEATURED_VIDEOS_MAX)
+        now = time.monotonic()
+        if self.channel_list is None or now - self.channel_list[0] > CHANNELS_EVERY:
+            self.channel_list = (now, self.ta.channels())
+        channels = [c for c in self.channel_list[1] if c.get("channel_id")]
+        picker = random.Random(seed) if seed else random.SystemRandom()
+        order = sorted(channels, key=lambda c: c["channel_id"])
+        picker.shuffle(order)
+        picked: list[dict] = []
+        for channel in order:
+            if len(picked) >= count:
+                break
+            newest = self.newest(channel["channel_id"])
+            if not newest:
+                continue  # nothing downloaded from it: nothing to show
+            picked.append({"channel": channel, "videos": newest[:videos]})
+        return {"channels": picked, "seed": seed}
+
+    def newest(self, channel_id: str) -> list[dict]:
+        now = time.monotonic()
+        held = self.channel_videos.get(channel_id)
+        if held is not None and now - held[0] < CHANNEL_VIDEOS_KEEP:
+            return held[1]
+        data, _ = self.ta.video_page(1, channel=channel_id, sort="published", order="desc")
+        self.channel_videos[channel_id] = (now, data)
+        return data
+
+    # -- the thread ------------------------------------------------------------------------
+
+    def read_again(self) -> None:
+        """Read both lists again now (the web page's button)."""
+        self.work.put(("all",))
+
+    def run(self) -> None:
+        pending_watch_later: float | None = None
+        while not self.stopping.is_set():
+            now = time.monotonic()
+            if self.ta.has_token():
+                if now >= self.next_stats:
+                    self.next_stats = now + STATS_EVERY
+                    try:
+                        self.check_removed()
+                    except TAError as err:
+                        log.info("Lists: Removed from YouTube: %s", err)
+                    except Exception:  # noqa: BLE001 - keep the thread going
+                        log.exception("Lists: Removed from YouTube went wrong")
+                due = now >= self.next_watch_later or (pending_watch_later is not None and now >= pending_watch_later)
+                if due:
+                    pending_watch_later = None
+                    self.next_watch_later = now + (WATCH_LATER_STREAMED if self.streams_open() else WATCH_LATER_IDLE)
+                    try:
+                        self.read_watch_later()
+                    except TAError as err:
+                        log.info("Lists: Watch Later: %s", err)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Lists: Watch Later went wrong")
+            wait = min(self.next_stats, self.next_watch_later,
+                       pending_watch_later if pending_watch_later is not None else float("inf")) - time.monotonic()
+            try:
+                work = self.work.get(timeout=min(max(wait, 0.2), 30))
+            except queue.Empty:
+                continue
+            if work[0] == "watch_later":
+                pending_watch_later = work[1] if pending_watch_later is None else min(pending_watch_later, work[1])
+            elif work[0] == "all":
+                self.next_watch_later = 0.0
+                try:
+                    self.read_removed()
+                except TAError as err:
+                    log.info("Lists: Removed from YouTube: %s", err)
+                except Exception:  # noqa: BLE001
+                    log.exception("Lists: Removed from YouTube went wrong")

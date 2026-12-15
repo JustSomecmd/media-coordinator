@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.6)
+# media-coordinator API contract (v0.7)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -18,11 +18,18 @@ event that tells apps when the coordinator starts or stops writing progress. v0.
 report the progress writes they make themselves, to compare with the coordinator's before it
 takes over.
 
+v0.7 is phase 4, lists: Removed from YouTube, Watch Later and featured channels.
+
 v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: UnifiedPush
 (`/api/push`).
 
 ## Changes
 
+- **v0.7 (coordinator 0.9.0):** phase 4, from the Tubedroid chat's note of 2026-12-15.
+  `GET /api/removed` (feature `removed_list`) and the event `video_removed`; `GET /api/watch-later`
+  and `POST /api/watch-later/changed` (feature `watch_later`) and the event `watch_later_changed`;
+  `GET /api/channels/featured` (feature `featured_channels`); error code `ta_error`. Nothing in
+  v0.6 changed.
 - **v0.6 (coordinator 0.8.2):** `POST /api/progress/writes` (feature `progress_compare`), asked
   for by the user. Nothing in v0.5 changed. Coordinator 0.8.3 tells an app's own play session
   through Jellyfin from a play in Jellyfin's own clients (Progress, below), with no change to the
@@ -60,8 +67,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 - **Errors** come back as `{"error": "message", "code": "name"}` with a 4xx or 5xx status.
   `error` is words for people and can change; `code` is for apps to act on. An app that only
   reads `error`, as it does for the archiver, works too. Codes: `bad_token`,
-  `wrong_kind`, `not_found`, `bad_request`, `other_site`, `too_many_streams`, `server_error`, and
-  since v0.3 `push_failed`.
+  `wrong_kind`, `not_found`, `bad_request`, `other_site`, `too_many_streams`, `server_error`,
+  since v0.3 `push_failed`, and since v0.7 `ta_error` (`502`: TubeArchivist couldn't be read for
+  a list, with its reason in `error`).
 - **Changes from other sites:** a `POST`, `PUT`, `PATCH` or `DELETE` whose `Origin` (or, without
   one, `Referer`) is another address than the coordinator's own, or `null`, gets `403` with code
   `other_site`, as the archiver does (its v0.21). Apps don't send these headers.
@@ -92,6 +100,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
+| `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
+| `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
+| `POST /api/watch-later/changed` | `app` | (v0.7) The app changed Watch Later: count it again now. |
+| `GET /api/channels/featured?count=6&videos=10&seed=` | `app` | (v0.7) Channels picked at random, with their newest videos. |
 
 ### Ping
 
@@ -124,7 +136,13 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `unified_push` (v0.3): `/api/push`;
   - `progress` (v0.4): `/api/progress`, `/api/continue`, the stream's `progress` messages, and
     since v0.5 the `progress_writes_changed` event;
-  - `progress_compare` (v0.6): `POST /api/progress/writes`.
+  - `progress_compare` (v0.6): `POST /api/progress/writes`;
+  - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
+    coordinator has a TubeArchivist token;
+  - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
+    `watch_later_changed` event. Listed while it has a TubeArchivist token;
+  - `featured_channels` (v0.7): `GET /api/channels/featured`. Listed while it has a
+    TubeArchivist token.
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
@@ -538,13 +556,88 @@ and has a `verdict`: `same` (places within 15 seconds, marks agree), `place diff
 is compared as saved (`coordinator_place`); `coordinator_sent` is what it would send, which for
 TubeArchivist is held short of TubeArchivist's own rule. Times are the server's local time.
 
+### Lists (v0.7)
+
+Phase 4: lists each app used to work out from TubeArchivist itself on every visit to a page. The
+videos and channels in them are TubeArchivist's own objects, as `GET /api/video/` and
+`GET /api/channel/` give them, so apps keep their cards.
+
+**Removed from YouTube** (feature `removed_list`):
+
+```
+GET /api/removed?page=1&size=25
+→ {"videos": [{"youtube_id": "…", "title": "…", "active": false, "published": "…", "channel": {…},
+               "player": {…}, …}],
+   "total": 41, "page": 1, "page_size": 25, "more": true, "indexed": "2026-12-15T14:02:11+00:00"}
+```
+
+- **What's in it:** every video TubeArchivist marks `active: false`, which a reindex does when it
+  finds the video gone from YouTube. Newest published first. `size` up to 100 (default 25);
+  `more` says whether a later page has any.
+- **How it's kept:** the coordinator reads TubeArchivist's video stats
+  (`GET /api/stats/video/`, `active_false.doc_count`) every 15 minutes, and the list again whole
+  when that count changes, and once a day whatever it is (one video back and another gone leaves
+  the count as it was). A whole read is TubeArchivist's search (`video: active:no`) when that
+  holds them all (it answers 30 at most), else every video page by page, or channel by channel
+  past TubeArchivist's 10,000-result window. So a video reindexed in TubeArchivist's own pages
+  shows here within 15 minutes.
+- **`indexed`:** when the list was last read whole, or `null` before the first read (an app then
+  keeps its own lookup).
+- **`player`:** TubeArchivist's as read, except where the coordinator holds a newer place or mark
+  for the video (phase 3); then `watched` and `position` are the coordinator's.
+- **`video_removed` event** (kept and numbered, with the feature): a video found removed since
+  the last whole read. `data`: `{"youtube_id", "title", "channel_id", "channel", "published"}`.
+  Not sent for the first read, which finds them all. It can go to ntfy and UnifiedPush too (not
+  by default).
+
+**Watch Later** (feature `watch_later`):
+
+```
+GET /api/watch-later
+→ {"playlist_id": "PL…", "name": "Watch Later", "total": 12, "unwatched": 3,
+   "checked": "2026-12-15T14:03:00+00:00"}
+```
+
+- **Which playlist:** TubeArchivist's custom playlist named "Watch Later" (any case, spaces at
+  the ends ignored), as the apps find it; with two, the one named exactly so. With none,
+  `playlist_id` and `name` are `null` and both counts 0. Making the playlist stays with the apps;
+  the coordinator finds it at its next read.
+- **`total`:** the videos of the playlist TubeArchivist has (`GET /api/video/?playlist=`);
+  videos in the playlist that aren't downloaded aren't counted, as TubeArchivist doesn't list
+  them. **`unwatched`:** those not marked watched (`&watch=unwatched`), so a partly watched one
+  counts.
+- **`checked`:** when it was last read. A first `GET` before any read reads it then.
+- **When it's read:** every minute while an app holds the stream, every 10 minutes otherwise,
+  5 seconds after the coordinator writes a watched mark or place to TubeArchivist, and at once
+  on `POST /api/watch-later/changed`, which an app sends after it adds a video to the playlist,
+  takes one out, or makes the playlist. That answers the new counts, as `GET` does.
+- **`watch_later_changed` event** (kept and numbered): whenever the playlist ID or a count
+  changes, `data` as the answer above without `checked`.
+
+**Featured channels** (feature `featured_channels`):
+
+```
+GET /api/channels/featured?count=6&videos=10&seed=2026-12-15
+→ {"channels": [{"channel": {"channel_id": "UC…", "channel_name": "…", …},
+                 "videos": [{…}, …]}],
+   "seed": "2026-12-15"}
+```
+
+- **What's in it:** up to `count` (at most 20) of TubeArchivist's channels, subscribed or not,
+  picked at random, each with its newest `videos` (at most 25) by published date. Channels with
+  no videos downloaded are passed over.
+- **`seed`:** the same seed picks the same channels in the same order (while TubeArchivist's
+  channels stay the same), such as the date for one pick a day on every device. Without one, a
+  new pick each time.
+- **Kept:** TubeArchivist's channel list 6 hours, each channel's newest videos 30 minutes.
+
 ## Notifications
 
 Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
 Settings page), so the phone hears of them while no app runs. Apps that show their own
 notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
 
-## Not in v0.4
+## Not in v0.7
 
-Planned, each behind a feature name of its own when it comes: lists (phase 4), the account's
+Planned, each behind a feature name of its own when it comes: the account's
 settings and places (phase 5), downloads across devices (phase 6).

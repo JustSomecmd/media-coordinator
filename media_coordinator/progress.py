@@ -293,6 +293,7 @@ class Progress(threading.Thread):
         self.archiver_items_seen: dict[int, str] = {}
         self.next_archiver = 0.0
         self.state = {"archiver": {"error": None, "read": None}}
+        self.after_ta_write = lambda youtube_id: None   # (0.9.0) Watch Later's counts may have changed
         self.saves_noted: dict[tuple, tuple] = {}
         self.held: collections.deque = collections.deque()   # (due, Jellyfin's entries)
         self.held_lock = threading.Lock()
@@ -777,12 +778,14 @@ class Progress(threading.Thread):
         last = self.last_written.get(("tubearchivist", youtube_id))
         if job["finished"]:
             self.ta.set_watched(youtube_id, True)
+            self.after_ta_write(youtube_id)
             return
         if last is None or last[1]:
             # Taking the mark off (a rewatch), or not knowing: TubeArchivist keeps a watched
             # video's mark whatever place it's sent.
             self.ta.set_watched(youtube_id, False)
         self.ta.set_progress(youtube_id, ta_hold(job["position"], job["duration"]))
+        self.after_ta_write(youtube_id)
 
     def write_jellyfin(self, item_id: str, job: dict) -> None:
         config = self.connections.jellyfin()

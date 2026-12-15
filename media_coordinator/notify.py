@@ -63,6 +63,9 @@ def message_for(event: dict, ta_public_url: str | None = None) -> dict | None:
             where = f" S{season:02d}E{episode:02d}" if isinstance(season, int) and isinstance(episode, int) else ""
             name = f"{data['series']}{where}: {name}"
         return {"title": "New in Jellyfin", "message": name, "tags": ["tv"]}
+    if kind == "video_removed":
+        return {"title": f"Removed from YouTube: {channel}" if channel else "Removed from YouTube",
+                "message": title, "tags": ["wastebasket"], "click": click}
     if kind in ("channel_subscribed", "channel_unsubscribed"):
         verb = "Subscribed to" if kind == "channel_subscribed" else "Unsubscribed from"
         return {"title": "TubeArchivist", "message": f"{verb} {data.get('channel') or data.get('channel_id')}",

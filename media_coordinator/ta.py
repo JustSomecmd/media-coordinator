@@ -212,3 +212,61 @@ class TubeArchivist:
         if status == 404:
             return None
         return self._expect(status, body, "looking up a task")
+
+    # -- lists (phase 4) -----------------------------------------------------------------
+
+    def video_page(self, page: int = 1, **query) -> tuple[list[dict], dict]:
+        """One page of GET /api/video/ (VideoApiListView): `sort`, `order`, `channel`, `playlist`,
+        `watch` (watched, unwatched or continue), `type`. As many per page as the token's user has
+        set; TubeArchivist answers no page past its 10,000th result (Pagination.MAX_RESULTS)."""
+        params = {key: value for key, value in query.items() if value is not None}
+        params["page"] = page
+        status, body = self._request("GET", "/api/video/", params)
+        body = self._expect(status, body, "listing videos") or {}
+        return [item for item in body.get("data") or [] if isinstance(item, dict)], body.get("paginate") or {}
+
+    def video_count(self, **query) -> int:
+        """How many videos a list holds (its first page's `paginate.total_hits`)."""
+        _, paginate = self.video_page(1, **query)
+        return int(paginate.get("total_hits") or 0)
+
+    def video_stats(self) -> dict:
+        """GET /api/stats/video/: `doc_count`, and `active_true` / `active_false` with their
+        `doc_count` (each left out when no video has it), from stats/src/aggs.py's Video."""
+        status, body = self._request("GET", "/api/stats/video/")
+        return self._expect(status, body, "reading the video stats") or {}
+
+    def search_videos(self, words: str) -> list[dict]:
+        """GET /api/search/?query=video: <words>: at most 30 videos (the search's own `size`),
+        as video objects with `_index` and `_score` added."""
+        status, body = self._request("GET", "/api/search/", {"query": f"video: {words}"})
+        body = self._expect(status, body, "searching") or {}
+        found = (body.get("results") or {}).get("video_results") or []
+        return [{k: v for k, v in item.items() if k not in ("_index", "_score")}
+                for item in found if isinstance(item, dict)]
+
+    def _all_pages(self, path: str, query: dict, what: str, max_pages: int = 400) -> list[dict]:
+        items: list[dict] = []
+        page = 1
+        while page <= max_pages:
+            status, body = self._request("GET", path, {**query, "page": page})
+            if status == 404:
+                break
+            body = self._expect(status, body, what) or {}
+            data = [item for item in body.get("data") or [] if isinstance(item, dict)]
+            items.extend(data)
+            paginate = body.get("paginate") or {}
+            total = paginate.get("total_hits")
+            if not data or (total is not None and len(items) >= total) \
+                    or (total is None and not paginate.get("last_page")):
+                break
+            page += 1
+        return items
+
+    def playlists(self, kind: str | None = None) -> list[dict]:
+        """Every playlist, or those of one `type` (regular or custom), from GET /api/playlist/."""
+        return self._all_pages("/api/playlist/", {"type": kind} if kind else {}, "listing playlists")
+
+    def channels(self) -> list[dict]:
+        """Every channel TubeArchivist has, subscribed or not."""
+        return self._all_pages("/api/channel/", {}, "listing channels")
