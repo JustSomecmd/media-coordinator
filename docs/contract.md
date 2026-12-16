@@ -467,6 +467,15 @@ PUT /api/progress
     90%, and marking it unplayed in Jellyfin sends `finished: false`. Jellyfin's own items are
     kept only. The first word about an item after the coordinator starts is only noted, as a
     play starting repeats the old place with a new time.
+  - **A JRWI episode's YouTube upload in Jellyfin** (0.10.1): TubeArchivist's copy of an
+    episode's YouTube upload (or of a handed-over video) keeps its place in the archive, as
+    apps save it there. So Jellyfin's word about that copy is handled as for an archived video:
+    an app's session (a save to the archive's post within the window) takes nothing from it and
+    Jellyfin is read back against the archive; a play in Jellyfin's own clients sends its place
+    to the archive (with `finished` left out) and to TubeArchivist by the archive's rule, and
+    Jellyfin's played mark isn't passed on. Up to 0.10.0 such a session was taken for a play in
+    Jellyfin's own clients, and Jellyfin's mark, by Jellyfin's rule, went to TubeArchivist,
+    taking off the watched mark the archive had just given it.
   - **Archive saves sent later** (0.9.1): an app's save kept while offline or queued goes to the
     archiver with the time it was made, which can be older than saves the coordinator has read
     already, and `GET /api/progress?since=` orders by that time. So the coordinator asks from

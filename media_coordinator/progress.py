@@ -615,6 +615,38 @@ class Progress(threading.Thread):
                     body["finished"] = False  # marked unplayed in Jellyfin
                 self.want("archiver", str(row["jrwi_post"]), {"body": body})
                 continue
+            jrwi_post = self.jrwi_post_for(row["youtube_id"]) if row is not None and row["youtube_id"] else None
+            if jrwi_post is not None:
+                # TubeArchivist's copy of a JRWI episode's YouTube upload (or of a handed-over video).
+                # Its place is the archive's: apps save it there, not here, so up to 0.10.0 an app's
+                # session through this copy was taken for a play in Jellyfin's own clients, and
+                # Jellyfin's mark, by Jellyfin's rule, went to TubeArchivist, undoing the archive's.
+                if mode == "off":
+                    continue
+                saved = self.archive_place(jrwi_post)
+                if saved is not None and saved.get("device") not in (None, DEVICE):
+                    saved_at = parse_time(saved.get("updated_at"))
+                    if saved_at is not None and abs(stamp - saved_at) <= window \
+                            and isinstance(saved.get("position"), (int, float)):
+                        self.app_session(item_id, f"archive post {jrwi_post}", float(saved["position"]),
+                                         saved.get("duration"), bool(saved.get("finished")), ticks, played,
+                                         saved.get("device"))
+                        continue
+                if played:
+                    continue  # Jellyfin's mark isn't the archive's; mark watched in the apps
+                # Jellyfin's own clients: the place to the archive, which decides the mark, and to
+                # TubeArchivist with the archive's rule (the archive's answer comes back as the
+                # coordinator's own save, which isn't copied again).
+                self.note_save(f"archive post {jrwi_post}", "Jellyfin", None, position, False)
+                body = {"position": position, "updated_at": iso(stamp), "device": DEVICE}
+                if before[1] and ticks == 0:
+                    body["finished"] = False  # marked unplayed in Jellyfin
+                self.want("archiver", str(jrwi_post), {"body": body})
+                duration = self.item_duration(item_id)
+                self.want("tubearchivist", row["youtube_id"], {
+                    "position": position, "duration": duration, "updated_at": stamp,
+                    "finished": False if "finished" in body else bool(is_watched(position, duration, self.watched_left()))})
+                continue
             duration = self.item_duration(item_id)
             kind, key = ("youtube", row["youtube_id"]) if row is not None and row["youtube_id"] else ("jellyfin", item_id)
             finished = played or bool(is_watched(position, duration, self.watched_left()))
@@ -626,6 +658,13 @@ class Progress(threading.Thread):
                 self.note_save(key, "Jellyfin", None, record["position"], record["finished"])
             if changed and kind == "youtube":
                 self.plan_youtube(key, record, skip_jellyfin=item_id)
+
+    def jrwi_post_for(self, youtube_id: str) -> int | None:
+        """The archive's post for a YouTube video: the episode's YouTube post, else a members-only
+        post handed over to it. None for a video that isn't a JRWI episode's."""
+        row = self.links.db.one("SELECT post_id FROM jrwi_posts WHERE youtube_id=? "
+                                "ORDER BY (version='youtube') DESC, handed_over DESC, post_id LIMIT 1", (youtube_id,))
+        return row["post_id"] if row else None
 
     def archive_place(self, post_id: int) -> dict | None:
         client = self.archiver()

@@ -407,6 +407,41 @@ class AppSessionTest(Fixture):
         self.assertEqual(len(self.hub.held), 0)
 
 
+class JrwiYoutubeThroughJellyfinTest(AppSessionTest):
+    """A JRWI episode's YouTube upload (post 301, Y1) played by an app through TubeArchivist's copy
+    in Jellyfin (jf-ta1): the app saves to the archive, not to the coordinator, so up to 0.10.0
+    Jellyfin's word of that session was taken as a play in Jellyfin's own clients and its mark,
+    by Jellyfin's own rule, was written to TubeArchivist, undoing the archive's watched mark."""
+
+    def test_jellyfins_mark_doesnt_undo_the_archives(self):
+        self.hub.set_mode("on")
+        self.told("jf-ta1", 100)                                   # the session starts
+        self.archiver.progress_by_post[301] = {"post_id": 301, "position": 10700.0, "duration": 10800.0,
+                                               "finished": True, "updated_at": self.now(), "device": "Pixel"}
+        self.db.set_meta("archiver_progress_since", self.now(-60))
+        self.archiver.progress_items = [{**JrwiTest.item(self, self.now()), "finished": True}]
+        self.hub.read_archiver(self.hub.archiver_features())
+        self.hub.drain()
+        self.assertEqual(self.ta.watched_posts[-1], (Y1, True))
+        # Jellyfin's stop where the app's player left it, short of Jellyfin's own mark
+        self.told("jf-ta1", 9000, plus=5)
+        self.assertEqual(self.ta.watched_posts[-1], (Y1, True))    # not taken off again
+        self.assertEqual(self.archiver.saves, [])
+        self.assertIsNone(self.hub.store.get("youtube", Y1))        # nothing kept from Jellyfin
+        noted = [w[2] for w in self.writes() if w[0] == "save" and "play session" in w[2]]
+        self.assertTrue(noted and noted[-1].startswith("Jellyfin, from Pixel's play session"))
+
+    def test_jellyfins_own_clients_go_to_the_archive(self):
+        self.hub.set_mode("on")
+        self.archiver.progress_by_post[301] = {"post_id": 301, "position": 50.0, "finished": False,
+                                               "updated_at": self.now(-7200), "device": "Pixel"}
+        self.told("jf-ta1", 100)
+        self.told("jf-ta1", 2000)
+        self.assertEqual([(post, body["position"]) for post, body in self.archiver.saves], [(301, 2000.0)])
+        self.assertNotIn("finished", self.archiver.saves[0][1])
+        self.assertEqual(self.ta.progress_posts[-1][0], Y1)        # TubeArchivist gets the place too
+        self.assertNotIn((Y1, True), self.ta.watched_posts)
+
 class IdleStopTest(AppSessionTest):
     """Note 17 of claude/winchivist-notes.md (2026-12-13): "These Items Are Becoming Meta" was saved
     by the coordinator as watched, from Jellyfin, with no app's write beside it. Jellyfin stops a
