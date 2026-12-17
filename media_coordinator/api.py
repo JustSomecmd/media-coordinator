@@ -17,13 +17,14 @@ from . import VERSION
 from .events import iso
 from .progress import CLIENT_TARGETS, parse_time
 from .account import AccountError
+from .holdings import HoldingsError
 from .ta import TAError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.8"
+CONTRACT = "0.9"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -92,8 +93,9 @@ class ApiMixin:
         if path == "/api/ping":
             self.api_ping()
         elif path == "/api/events":
-            if self.api_device("app") is not None:
-                self.api_events()
+            device = self.api_device("app")
+            if device is not None:
+                self.api_events(device)
         elif path == "/api/stream":
             device = self.api_device("app")
             if device is not None:
@@ -117,6 +119,10 @@ class ApiMixin:
         elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured"):
             if self.api_device("app") is not None:
                 self.api_lists(path)
+        elif path in ("/api/holdings", "/api/holdings/others"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_holdings(path, "GET", device)
         elif path in ("/api/settings", "/api/playlist-sessions", "/api/servers"):
             if self.api_device("app") is not None:
                 account = self.page.services.account
@@ -142,6 +148,10 @@ class ApiMixin:
         elif path == "/api/watch-later/changed":
             if self.api_device("app") is not None:
                 self.api_lists(path)
+        elif path == "/api/holdings/others":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_holdings(path, "POST", device)
         elif path == "/api/progress/writes":
             device = self.api_device("app")
             if device is not None:
@@ -156,6 +166,52 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # holdings (phase 6)
+
+    def api_holdings(self, path: str, method: str, device: dict) -> None:
+        holdings = self.page.services.holdings
+        if holdings is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        if path == "/api/holdings" and method == "GET":
+            self.api_json(200, holdings.get(device["id"]))
+            return
+        if path == "/api/holdings":
+            body = self.read_json()
+            if body is None:
+                self.api_error(400, "bad_request", f"Send JSON, at most {BODY_LIMIT:,} bytes")
+                return
+            try:
+                self.api_json(200, holdings.put(device["id"], body))
+            except HoldingsError as err:
+                self.api_error(400, "bad_request", str(err))
+            return
+        if method == "GET":
+            query = self.query()
+            def listed(name):
+                return [v for v in (query.get(name) or "").split(",") if v.strip()]
+            youtube_ids, jellyfin_ids, items = listed("youtube_id"), listed("jellyfin_id"), listed("jrwi_item")
+        else:
+            body = self.read_json()
+            if not isinstance(body, dict):
+                self.api_error(400, "bad_request", "Send {\"youtube_ids\": [...], \"jellyfin_ids\": [...], \"jrwi_items\": [...]}")
+                return
+            youtube_ids = body.get("youtube_ids") or []
+            jellyfin_ids = body.get("jellyfin_ids") or []
+            items = body.get("jrwi_items") or []
+        try:
+            items = [int(i) for i in items]
+        except (TypeError, ValueError):
+            self.api_error(400, "bad_request", "jrwi_item should be whole numbers")
+            return
+        if not all(isinstance(v, str) for v in [*youtube_ids, *jellyfin_ids]):
+            self.api_error(400, "bad_request", "youtube_ids and jellyfin_ids should be text")
+            return
+        if len(youtube_ids) + len(jellyfin_ids) + len(items) > 200:
+            self.api_error(400, "bad_request", "At most 200 at once")
+            return
+        self.api_json(200, {"holdings": holdings.others(device["id"], youtube_ids, jellyfin_ids, items)})
 
     # the account (phase 5)
 
@@ -472,7 +528,7 @@ class ApiMixin:
             answer["device"] = {"name": device["name"], "kind": device["kind"], "created": iso(device["created"])}
         self.api_json(200, answer)
 
-    def api_events(self) -> None:
+    def api_events(self, device) -> None:
         query = self.query()
         try:
             after = int(query["after"]) if "after" in query else None
@@ -480,7 +536,7 @@ class ApiMixin:
         except ValueError:
             self.api_error(400, "bad_request", "after and limit should be whole numbers")
             return
-        answer = {"events": self.events.after(after, limit), "last_id": self.events.last_id()}
+        answer = {"events": self.events.after(after, limit, device["id"]), "last_id": self.events.last_id()}
         if after is not None and self.events.gap(after):
             answer["gap"] = True
         self.api_json(200, answer)
@@ -512,7 +568,7 @@ class ApiMixin:
             started = time.monotonic()
             while not self.watcher.stopping.is_set():
                 counter = self.events.counter()
-                batch = self.events.after(cursor, STREAM_BATCH)
+                batch = self.events.after(cursor, STREAM_BATCH, device["id"])
                 for event in batch:
                     payload = json.dumps(event, separators=(",", ":"))
                     self.wfile.write(f"id: {event['id']}\nevent: {event['type']}\ndata: {payload}\n\n".encode())

@@ -223,8 +223,9 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None, progress=None, lists=None, account=None):
+                 push=None, progress=None, lists=None, account=None, holdings=None):
         self.connections = connections
+        self.holdings = holdings
         self.lists = lists
         self.account = account
         self.push = push
@@ -246,6 +247,8 @@ class Services:
                 extra += ["removed_list", "watch_later", "featured_channels"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
+        if self.holdings is not None:
+            extra += ["holdings"]
         if self.jellyfin is not None and self.connections.jellyfin():
             extra.append("jellyfin_events")
         return extra
@@ -750,6 +753,16 @@ class Page:
             parts.append(f"<div class=\"panel\"><h2>Waiting to be allowed</h2><ul class=\"plain\">{rows}</ul></div>")
         listed = self.devices.listed()
         pushed = self.services.push.registrations.devices_with_push() if self.services.push else set()
+        held = self.services.holdings.counts() if self.services.holdings else {}
+
+        def holds(device_id: int) -> str:
+            count = held.get(device_id)
+            if not count:
+                return ""
+            said = f", said {esc(ago(count['at'], now))}" if count["at"] else ""
+            return (f"<span class=\"muted\">holds {plural(count['jrwi'], 'JRWI download')}, "
+                    f"{plural(count['youtube'], 'TubeArchivist video')}, {plural(count['jellyfin'], 'Jellyfin item')}"
+                    f"{said}</span>")
         if listed:
             rows = "".join(
                 "<li class=\"device\"><div><b>" + esc(row["name"]) + "</b>"
@@ -757,7 +770,7 @@ class Page:
                 + ("<span class=\"chip\">Push</span>" if row["id"] in pushed else "") +
                 f"<span class=\"muted\">made {esc(ago(row['created'], now))}; "
                 + (f"last used {esc(ago(row['last_used'], now))} from {esc(row['last_address'] or '?')}"
-                   if row["last_used"] else "not used yet") + "</span></div>"
+                   if row["last_used"] else "not used yet") + "</span>" + holds(row["id"]) + "</div>"
                 "<details class=\"take-back\"><summary class=\"button quiet\">Take back</summary>"
                 f"<form method=\"post\" action=\"devices/revoke/{row['id']}\">"
                 "<p>Its token stops working at once, and can't be given back.</p>"
@@ -1278,6 +1291,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_progress_put(device)
+        elif path == "/api/holdings" and method == "PUT":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_holdings(path, "PUT", device)
         elif (path == "/api/settings" and method == "PATCH") or \
                 (path.startswith("/api/playlist-sessions/") and method == "PUT"):
             device = self.api_device("app")

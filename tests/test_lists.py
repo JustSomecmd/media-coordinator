@@ -230,7 +230,7 @@ class ApiTest(Fixture):
     def test_the_lists(self):
         self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.8")
+        self.assertEqual(ping["contract"], "0.9")
         for name in ("removed_list", "watch_later", "featured_channels"):
             self.assertIn(name, ping["features"])
         self.library(6, [4])

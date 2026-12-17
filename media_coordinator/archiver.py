@@ -169,6 +169,7 @@ class ArchiverLink(threading.Thread):
         self._ping_at: float | None = None
         self._warned: set[str] = set()
         self.on_item = None  # the link table's, for new_item and video_handed_over
+        self.on_held = None  # (0.11.0) the holdings', for video_handed_over and transcript_changed
         events.listen(self.on_event)
 
     def on_event(self, event: dict) -> None:
@@ -248,6 +249,11 @@ class ArchiverLink(threading.Thread):
                     self.files_changed(event)
                 elif event.get("type") in ("new_item", "video_handed_over") and self.on_item:
                     self.on_item(event)
+                if event.get("type") in ("video_handed_over", "transcript_changed") and self.on_held:
+                    try:
+                        self.on_held(event)
+                    except Exception:  # noqa: BLE001 - the event's other work is done; go on
+                        log.exception("telling the devices of the archiver's %s went wrong", event.get("type"))
                 cursor = max(cursor, int(event.get("id") or 0))
                 self.db.set_meta("archiver_event_id", str(cursor))
 

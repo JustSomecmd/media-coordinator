@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.8)
+# media-coordinator API contract (v0.9)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -18,6 +18,9 @@ event that tells apps when the coordinator starts or stops writing progress. v0.
 report the progress writes they make themselves, to compare with the coordinator's before it
 takes over.
 
+v0.9 is phase 6, downloads across devices: what each device holds, and word for the devices
+holding a copy that changed.
+
 v0.8 is phase 5, the account: shared settings, playlist places and server addresses.
 
 v0.7 is phase 4, lists: Removed from YouTube, Watch Later and featured channels.
@@ -27,6 +30,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.9 (coordinator 0.11.0):** phase 6, from the Tubedroid chat's note of 2026-12-15.
+  `PUT` and `GET /api/holdings`, `GET` and `POST /api/holdings/others` (feature `holdings`), and
+  the events `held_video_handed_over` and `held_transcript_changed`, the first events meant for
+  one device alone. Nothing in v0.8 changed: an app that doesn't send its list gets neither event.
 - **v0.8 (coordinator 0.10.0):** phase 5, from the Tubedroid chat's note of 2026-12-15 and the
   user's decisions of that day. `GET` and `PATCH /api/settings` (feature `settings`) and the
   event `settings_changed`; `GET /api/playlist-sessions` and `PUT /api/playlist-sessions/{id}`
@@ -116,6 +123,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/playlist-sessions` | `app` | (v0.8) The playlists being watched through, and where each is. |
 | `PUT /api/playlist-sessions/{playlistId}` | `app` | (v0.8) One playlist's place. |
 | `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
+| `PUT /api/holdings` | `app` | (v0.9) This device's whole list of downloads, replacing the last (Downloads across devices, below). |
+| `GET /api/holdings` | `app` | (v0.9) This device's list, as kept. |
+| `GET /api/holdings/others?youtube_id=&jellyfin_id=&jrwi_item=` | `app` | (v0.9) The other devices holding these. |
+| `POST /api/holdings/others` | `app` | (v0.9) The same, for many at once. |
 
 ### Ping
 
@@ -158,7 +169,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
-  - `server_addresses` (v0.8): `GET /api/servers`.
+  - `server_addresses` (v0.8): `GET /api/servers`;
+  - `holdings` (v0.9): `/api/holdings`, `/api/holdings/others`, and the events
+    `held_video_handed_over` and `held_transcript_changed`.
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
@@ -207,6 +220,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     "provider_ids"}`, plus `series`, `season` and `episode` for an episode and `year` when
     Jellyfin has one. Folders (series, seasons) aren't told. Items added while the coordinator
     was away from Jellyfin are told when it's back, from Jellyfin's newest 100.
+
+- **Events for one device (v0.9):** `held_video_handed_over` and `held_transcript_changed` are
+  each made for one device, and only that device's token sees them: in `GET /api/events`, on its
+  stream and through its UnifiedPush registration. Their IDs are numbered with everyone else's,
+  so another device sees gaps in the IDs, which mean nothing.
 
   An app ignores types it doesn't know: later versions add more without a new feature name for
   each, as long as the ones above keep their meaning.
@@ -747,12 +765,69 @@ GET /api/servers
   name or an IP address that isn't loopback, as a bare name such as a Docker service's works
   only inside Docker.
 
+### Downloads across devices (v0.9)
+
+Phase 6. Each device says what it has downloaded; the coordinator tells the devices holding a copy
+that changed on the archiver, and answers where else something is downloaded.
+
+**What a device holds** (feature `holdings`):
+
+```
+PUT /api/holdings
+{"jrwi": [{"item_id": 300, "post_id": 300, "kind": "video"}, {"item_id": 300, "post_id": 298, "kind": "audio"}],
+ "youtube_ids": ["JRWI136ytAA"], "jellyfin_ids": ["8f2c…"]}
+→ the same, as kept, with "updated": "2026-12-17T10:00:00+00:00"
+```
+
+- **The whole list, replacing the last:** `jrwi` is the archiver's own downloads (archived videos
+  and audio: the item, the post, `video` or `audio`); `youtube_ids` the TubeArchivist videos held,
+  through TubeArchivist or their Jellyfin copy; `jellyfin_ids` Jellyfin's own movies and episodes
+  (written with or without dashes). At most 20,000 entries. Send it at start and a few seconds
+  after a download is added or deleted. `GET /api/holdings` gives it back, for checking.
+- **A device's list is the coordinator's only guide:** a device that never sent one gets none of
+  the events below and keeps finding out for itself.
+- **On the Devices page:** how many of each every device holds, and when it last sent its list.
+
+**Word for the devices holding a copy that changed**, from the archiver's events (read every
+20 seconds, phase 1):
+
+- **`held_video_handed_over`:** the archiver deleted an archived video because TubeArchivist has
+  it from YouTube (its `video_handed_over`). Made for each device whose list holds that item as
+  `kind: video`. `data: {"item_id": 300, "post_id": 300, "youtube_id": "JRWI136ytAA", "title":
+  "…", "archiver_event": 4521}`: the item, the members-only post handed over, and TubeArchivist's
+  video to swap to (`null` only if the coordinator couldn't tell).
+- **`held_transcript_changed`:** an episode's transcript or its timing changed (the archiver's
+  `transcript_changed`). Made for each device holding the item, video or audio. Changes within a
+  minute go as one event per device: `data: {"item_ids": [300, 301], "items": [{"item_id": 300,
+  "why": "timed", "aligned": true}, {"item_id": 301, "why": "read"}]}`, at most 50 items an
+  event (more make more events), so each fits UnifiedPush's 4 KB. `why` and `aligned` are the
+  archiver's, when it gave them.
+- **Kept and numbered** like other events, for that device alone (above), so a device that was
+  off gets them from `GET /api/events?after=` when it comes back. Both types can be chosen for
+  UnifiedPush (`PUT /api/push`, `types`); neither is pushed unless chosen.
+
+**Where else it's downloaded:**
+
+```
+GET /api/holdings/others?youtube_id=JRWI136ytAA&jrwi_item=300
+→ {"holdings": [{"for": {"youtube_id": "JRWI136ytAA"}, "devices": []},
+                {"for": {"jrwi_item": 300},
+                 "devices": [{"device": "Desktop", "kinds": ["audio", "video"], "updated": "2026-12-17T09:58:00+00:00"}]}]}
+POST /api/holdings/others  {"youtube_ids": [...], "jellyfin_ids": [...], "jrwi_items": [...]}
+```
+
+- **One answer per thing asked,** in order (YouTube IDs, then Jellyfin IDs, then JRWI items; up to
+  200): every other device holding it, not the one asking and not one whose token was taken back.
+  `kinds` says which of a JRWI item's versions (empty for the others); `updated` is when that
+  device last sent its list, so an app can say how sure it is.
+- **No event:** apps ask when a page opens.
+
 ## Notifications
 
 Not part of the API: the coordinator can also send chosen event types to an ntfy topic (its
 Settings page), so the phone hears of them while no app runs. Apps that show their own
 notifications from the stream should leave the types ntfy sends to ntfy, or the user gets two.
 
-## Not in v0.8
+## Not in v0.9
 
-Planned, behind a feature name of its own when it comes: downloads across devices (phase 6).
+Every phase of the plan is in. Anything further comes behind a feature name of its own.

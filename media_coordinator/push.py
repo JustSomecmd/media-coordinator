@@ -51,7 +51,8 @@ MAX_PLAIN = 3993            # 4,096 bytes less the header (86) and the tag and d
 RECORD_SIZE = 4096
 TTL = 86400                 # how long the push server may hold a message for a phone that's off
 PUSH_TYPES = ["video_found", "video_downloaded", "video_failed", "ta_blocked", "channel_subscribed",
-              "channel_unsubscribed", "jellyfin_item_added", "video_removed"]
+              "channel_unsubscribed", "jellyfin_item_added", "video_removed", "held_video_handed_over",
+              "held_transcript_changed"]
 DEFAULT_TYPES = ["video_downloaded", "video_failed", "ta_blocked", "jellyfin_item_added"]
 
 
@@ -221,7 +222,11 @@ class Pusher(threading.Thread):
     def on_event(self, event: dict) -> None:
         if event["type"] not in PUSH_TYPES:
             return
+        target = event.get("to_device")
+        event = {k: v for k, v in event.items() if k != "to_device"}
         for registration in self.registrations.for_type(event["type"]):
+            if target is not None and registration["device_id"] != target:
+                continue
             try:
                 self.outbox.put_nowait((registration["device_id"], event))
             except queue.Full:

@@ -38,14 +38,20 @@ class Events:
         self.listeners: list = []   # called with each new event (ntfy, the archiver link); must not block
         self.flashes: collections.deque = collections.deque(maxlen=500)
         self.flash_seq = 0
-        db.connect().executescript(SCHEMA)
+        conn = db.connect()
+        conn.executescript(SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+        if "device_id" not in columns:   # 0.11.0: events meant for one device
+            conn.execute("ALTER TABLE events ADD COLUMN device_id INTEGER")
 
     def listen(self, callback) -> None:
         self.listeners.append(callback)
 
-    def add(self, type_: str, data: dict) -> int:
-        cursor = self.db.execute("INSERT INTO events(at, type, data) VALUES(?, ?, ?)",
-                                 (self.clock(), type_, json.dumps(data, separators=(",", ":"))))
+    def add(self, type_: str, data: dict, device_id: int | None = None) -> int:
+        """`device_id`: an event for that device alone (0.11.0, phase 6), left out of every other
+        device's events, stream and pushes."""
+        cursor = self.db.execute("INSERT INTO events(at, type, data, device_id) VALUES(?, ?, ?, ?)",
+                                 (self.clock(), type_, json.dumps(data, separators=(",", ":")), device_id))
         with self.changed:
             self.added += 1
             prune = self.added % 100 == 0
@@ -56,7 +62,7 @@ class Events:
             event = self.shape(self.db.one("SELECT * FROM events WHERE id=?", (cursor.lastrowid,)))
             for callback in self.listeners:
                 try:
-                    callback(event)
+                    callback({**event, "to_device": device_id} if device_id is not None else event)
                 except Exception:  # one listener's trouble mustn't lose the event for the others
                     logging.getLogger("media_coordinator").exception("event listener failed")
         return cursor.lastrowid
@@ -79,11 +85,15 @@ class Events:
         """Whether events after `after` were removed before they could be read."""
         return after < int(self.db.get_meta("events_pruned_through", "0") or 0)
 
-    def after(self, after: int | None, limit: int = 100) -> list[dict]:
+    def after(self, after: int | None, limit: int = 100, device_id: int | None = None) -> list[dict]:
+        """Events after an ID. With `device_id`, the events another device's alone are left out."""
+        mine = "" if device_id is None else " AND (device_id IS NULL OR device_id = ?)"
+        extra = () if device_id is None else (device_id,)
         if after is None:
-            rows = self.db.all("SELECT * FROM (SELECT * FROM events ORDER BY id DESC LIMIT ?) ORDER BY id", (limit,))
+            rows = self.db.all(f"SELECT * FROM (SELECT * FROM events WHERE 1=1{mine} ORDER BY id DESC LIMIT ?) ORDER BY id",
+                               (*extra, limit))
         else:
-            rows = self.db.all("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", (after, limit))
+            rows = self.db.all(f"SELECT * FROM events WHERE id > ?{mine} ORDER BY id LIMIT ?", (after, *extra, limit))
         return [self.shape(row) for row in rows]
 
     @staticmethod
