@@ -86,6 +86,7 @@ class FakeTA:
         self.task_results: list[dict] = []  # /api/task/by-name/ (stored task results)
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.playlists: list[dict] = []
+        self.reindexed: list[list[str]] = []   # each POST /api/refresh/'s video IDs
         self.result_window = 10_000          # Pagination.MAX_RESULTS
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
@@ -134,11 +135,13 @@ class FakeTA:
 
     def add_video(self, video_id: str, *, title: str | None = None, channel_id: str = "UCa",
                   channel_name: str = "A channel", published: str = "2026-01-01", active: bool = True,
-                  playlists: tuple = (), watched: bool = False, duration: float = 600) -> dict:
+                  playlists: tuple = (), watched: bool = False, duration: float = 600,
+                  downloaded: int | None = None) -> dict:
         video = {"youtube_id": video_id, "title": title or f"Title of {video_id}", "active": active,
                  "published": published, "channel": {"channel_id": channel_id, "channel_name": channel_name},
                  "playlist": list(playlists), "player": {"watched": watched, "duration": duration},
-                 "vid_thumb_url": f"/media/thumb/video/{video_id}.jpg"}
+                 "vid_thumb_url": f"/media/thumb/video/{video_id}.jpg",
+                 "date_downloaded": downloaded if downloaded is not None else 1_700_000_000}
         self.videos[video_id] = video
         return video
 
@@ -260,7 +263,12 @@ class FakeTA:
                 items = [v for v in items if bool((v.get("player") or {}).get("watched")) == want]
             if query.get("sort") == "published":
                 items.sort(key=lambda v: v.get("published") or "", reverse=query.get("order") != "asc")
+            elif query.get("sort") == "downloaded":       # SortEnum.DOWNLOADED: date_downloaded
+                items.sort(key=lambda v: v.get("date_downloaded") or 0, reverse=query.get("order") != "asc")
             return self._page(items, query)
+        if path == "/api/refresh/" and method == "POST":
+            self.reindexed.append(list((body or {}).get("video") or []))
+            return 200, {"task_id": f"reindex-{len(self.reindexed)}", "status": "PENDING"}
         if path == "/api/stats/video/":
             inactive = [v for v in self.videos.values() if v.get("active") is False]
             answer = {"doc_count": len(self.videos)}

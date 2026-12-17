@@ -270,3 +270,10 @@ class TubeArchivist:
     def channels(self) -> list[dict]:
         """Every channel TubeArchivist has, subscribed or not."""
         return self._all_pages("/api/channel/", {}, "listing channels")
+
+    def reindex_videos(self, video_ids: list[str]) -> None:
+        """POST /api/refresh/ with {"video": [...]}: TubeArchivist adds them to its reindex queue and
+        starts the reindex task, or leaves them for the one already running (`check_reindex` in its
+        task/tasks.py adds the IDs before it looks)."""
+        status, body = self._request("POST", "/api/refresh/", body={"video": list(video_ids)})
+        self._expect(status, body, "asking for a reindex")

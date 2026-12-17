@@ -223,8 +223,9 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None, progress=None, lists=None, account=None, holdings=None):
+                 push=None, progress=None, lists=None, account=None, holdings=None, reindex=None):
         self.connections = connections
+        self.reindex = reindex
         self.holdings = holdings
         self.lists = lists
         self.account = account
@@ -644,8 +645,43 @@ class Page:
         parts.append(self.progress_panel())
         parts.append(self.links_panel())
         parts.append(self.lists_panel())
+        parts.append(self.reindex_panel())
         parts.append(self.account_panel())
         return "".join(parts)
+
+    def reindex_panel(self) -> str:
+        reindex = self.services.reindex
+        if reindex is None:
+            return ""
+        settings = reindex.settings()
+        now = time.time()
+        after_on = " checked" if settings["after_hours"] else ""
+        daily_on = " checked" if settings["daily_at"] else ""
+        hours = settings["after_hours"] or 6
+        daily = settings["daily_at"] or "23:30"
+        state = reindex.state
+        line = ""
+        if state["last"] and (state["last"]["after"] or state["last"]["daily"]):
+            line = (f"Last asked {esc(ago(state['last']['at'], now))}: "
+                    f"{plural(state['last']['after'] + state['last']['daily'], 'video')}.")
+        if settings["daily_last"]:
+            line += f" The last daily run was for {esc(time.strftime('%Y-%m-%d %H:%M', time.localtime(settings['daily_last'])))}."
+        if state["error"]:
+            line += f" <span class=\"bad\">{esc(state['error'])}</span>"
+        return ("<div class=\"panel\"><h2>Reindex new downloads</h2>"
+                "<p>YouTube's details of a new video often change in its first hours (title, thumbnail, "
+                "chapters, SponsorBlock). These ask TubeArchivist to reindex its new downloads, as its own pages do.</p>"
+                "<form method=\"post\" action=\"settings/reindex\" class=\"stack\">"
+                f"<label class=\"check\"><input type=\"checkbox\" name=\"after_on\"{after_on}> Each video "
+                f"<input type=\"number\" name=\"after_hours\" min=\"1\" max=\"336\" value=\"{hours}\" "
+                "style=\"width:5em\"> hours after it's downloaded</label>"
+                f"<label class=\"check\"><input type=\"checkbox\" name=\"daily_on\"{daily_on}> Every day at "
+                f"<input type=\"time\" name=\"daily_at\" value=\"{esc(daily)}\">, every video downloaded since "
+                "the last run</label>"
+                "<button>Save</button></form>"
+                "<p class=\"hint\">The first takes only downloads from when it's turned on, so the library already "
+                "there isn't reindexed. The daily run's first covers the 24 hours before it; the time is the "
+                f"coordinator's own (its <code>TZ</code>). Each video is asked once per setting. {line}</p></div>")
 
     def account_panel(self) -> str:
         account = self.services.account
@@ -1360,7 +1396,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             return
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
                                                                                      "links", "progress", "lists",
-                                                                                     "account", "account/playlists"):
+                                                                                     "account", "account/playlists",
+                                                                                     "reindex"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
@@ -1453,7 +1490,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         conns = self.page.services.connections
         services = self.page.services
         flash = None
-        if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account"):
+        if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -1552,6 +1589,27 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 changed = services.account.sync_jellyfin(write=services.account.bridge_on())
                 error = services.account.bridge_state["error"]
                 flash = ("bad", error) if error else ("ok", f"Read Jellyfin's playlist places: {plural(changed, 'change')}.")
+        elif what == "reindex":
+            if services.reindex is None:
+                flash = ("bad", "Reindexing isn't running.")
+            else:
+                hours_text = form.get("after_hours", "").strip()
+                daily = form.get("daily_at", "").strip()
+                try:
+                    hours = int(hours_text) if form.get("after_on") and hours_text else None
+                    if form.get("after_on") and not hours_text:
+                        raise ValueError("give the hours")
+                    services.reindex.set(hours, daily if form.get("daily_on") else None)
+                    settings = services.reindex.settings()
+                    said = []
+                    if settings["after_hours"]:
+                        said.append(f"each new download {settings['after_hours']} hours after it's downloaded")
+                    if settings["daily_at"]:
+                        said.append(f"the day's downloads at {settings['daily_at']}")
+                    flash = ("ok", ("Saved: TubeArchivist reindexes " + " and ".join(said) + ".") if said
+                             else "Saved: new downloads aren't reindexed by the coordinator.")
+                except ValueError as err:
+                    flash = ("bad", str(err).capitalize() + ".")
         elif what == "lists":
             if services.lists is None:
                 flash = ("bad", "The lists aren't kept.")

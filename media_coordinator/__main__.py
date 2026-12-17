@@ -23,6 +23,7 @@ from .links import LinkIndex, Linker
 from .lists import Lists
 from .account import Account
 from .holdings import Holdings
+from .reindex import Reindexer
 from .progress import Progress, ProgressStore
 from .push import Pusher, Registrations
 from .notify import Ntfy
@@ -117,6 +118,7 @@ def run_coordinator(cfg: config.Config) -> int:
     lists = Lists(db, events, watcher.ta, watcher.stopping, say=watcher.say)
     account = Account(db, events, connections, cfg, watcher.stopping)
     holdings = Holdings(db, events, devices, watcher.stopping)
+    reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
     archiver.on_held = holdings.archiver_event
 
     def progress_record(youtube_id):
@@ -125,7 +127,8 @@ def run_coordinator(cfg: config.Config) -> int:
     lists.progress_record = progress_record
     progress.after_ta_write = lambda youtube_id: lists.nudge_watch_later()
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
-    services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings)
+    services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings,
+                            reindex)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
     backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
@@ -142,7 +145,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker = threading.Thread(target=watcher.run, name="watcher", daemon=True)
     worker.start()
     backups.start()
-    for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings):
+    for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)
