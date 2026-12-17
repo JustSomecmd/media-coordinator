@@ -262,5 +262,44 @@ class ApiTest(Fixture):
         self.assertIn("Read Jellyfin's playlist places now", page)
 
 
+    def test_notification_choices_without_a_topic(self):
+        """0.11.1: choices saved with no topic address were shown as the defaults again."""
+        self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
+        _, _, page = self.browser.post("/settings/ntfy", {"url": "", "token": "", "type_video_removed": "on"})
+        self.assertEqual(self.connections.ntfy_types(), ["video_removed"])
+        _, _, page = self.browser.get("/settings")
+        self.assertIn("there's no topic address", page.replace("There&#x27;s", "there's").replace("There's", "there's"))
+        self.assertIn('name="type_video_removed" checked', page)
+        self.assertIn('name="type_video_downloaded" >', page)
+
+    def test_an_empty_form_changes_nothing(self):
+        self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
+        self.browser.post("/settings/account", {"tubearchivist": "http://192.168.1.10:8000", "bridge": "on"})
+        self.connections.set_ntfy("https://ntfy.example.test/topic", None, ["ta_blocked"])
+        for what in ("ntfy", "account", "progress", "archiver", "jellyfin"):
+            self.browser.post(f"/settings/{what}", {})
+        self.assertEqual(self.connections.ntfy()["url"], "https://ntfy.example.test/topic")
+        self.assertEqual(self.account.servers()["tubearchivist"], {"url": "http://192.168.1.10:8000"})
+        self.assertTrue(self.account.bridge_on())
+        _, _, page = self.browser.get("/settings")
+        self.assertIn("The form arrived empty", page)
+
+    def test_a_chunked_form(self):
+        self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
+        body = b"url=https%3A%2F%2Fntfy.example.test%2Fchunked&token=&type_ta_blocked=on"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.putrequest("POST", "/settings/ntfy")
+        conn.putheader("Cookie", self.browser.cookie)
+        conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        for part in (body[:20], body[20:]):
+            conn.send(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+        conn.send(b"0\r\n\r\n")
+        conn.getresponse().read()
+        conn.close()
+        self.assertEqual(self.connections.ntfy()["url"], "https://ntfy.example.test/chunked")
+
+
 if __name__ == "__main__":
     unittest.main()

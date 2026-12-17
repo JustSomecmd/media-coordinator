@@ -115,8 +115,13 @@ class Connections:
                 "types": [t for t in (types if isinstance(types, list) else NTFY_DEFAULT) if t in NTFY_TYPES]}
 
     def ntfy_types(self) -> list[str]:
-        config = self.ntfy()
-        return config["types"] if config else list(NTFY_DEFAULT)
+        """The chosen types, kept whether or not a topic is set (up to 0.11.0 the defaults were shown
+        while there was no topic, so a choice saved without one seemed lost)."""
+        try:
+            types = json.loads(self._get("ntfy_types") or "null")
+        except ValueError:
+            types = None
+        return [t for t in (types if isinstance(types, list) else NTFY_DEFAULT) if t in NTFY_TYPES]
 
     def set_ntfy(self, url: str | None, token: str | None, types: list[str], keep_token: bool = False) -> None:
         values = {"ntfy_url": url or None, "ntfy_types": json.dumps([t for t in types if t in NTFY_TYPES])}

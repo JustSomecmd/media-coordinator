@@ -626,7 +626,8 @@ class Page:
                         "<form method=\"post\" action=\"settings/ntfy/test\"><button class=\"quiet\">"
                         "Send a test</button></form>")
         else:
-            now_text = "<p>Off. Apps hear of events on the stream while they run; ntfy reaches the phone when its app is closed.</p>"
+            now_text = ("<p>Off: no topic address. Apps hear of events on the stream while they run; a topic here "
+                        "reaches anything subscribed to it.</p>")
         parts.append(
             "<div class=\"panel\"><h2>Notifications (ntfy)</h2>" + now_text +
             "<form method=\"post\" action=\"settings/ntfy\" class=\"stack\">"
@@ -637,7 +638,9 @@ class Page:
             f"<fieldset><legend>Send when</legend>{checks}</fieldset>"
             "<button>Save</button></form>"
             "<p class=\"hint\">Anyone who knows a topic on ntfy.sh can read it, so pick a long random name, "
-            "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p></div>")
+            "or use your own ntfy server with an access token. Empty the address to turn notifications off.</p>"
+            "<p class=\"hint\">These are only for a plain ntfy topic. What reaches the phone through UnifiedPush "
+            "is chosen in the app itself (Tubedroid's Settings, Media coordinator).</p></div>")
         parts.append(self.progress_panel())
         parts.append(self.links_panel())
         parts.append(self.lists_panel())
@@ -1125,9 +1128,29 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         hosts = {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}
         return urlparse(source).netloc in hosts
 
+    def read_chunked(self, limit: int) -> bytes:
+        """A body sent in chunks (no Content-Length), as some proxies send it."""
+        out = b""
+        while len(out) <= limit:
+            line = self.rfile.readline(65537).split(b";")[0].strip()
+            try:
+                size = int(line or b"0", 16)
+            except ValueError:
+                break
+            if size == 0:
+                while self.rfile.readline(65537).strip():
+                    pass
+                break
+            out += self.rfile.read(size)
+            self.rfile.readline(3)
+        return out[:limit]
+
     def read_form(self) -> dict[str, str]:
-        length = min(int(self.headers.get("Content-Length") or 0), 65536)
-        raw = self.rfile.read(length) if length else b""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            raw = self.read_chunked(65536)
+        else:
+            length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            raw = self.rfile.read(length) if length else b""
         try:
             fields = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=20)
         except (UnicodeDecodeError, ValueError):
@@ -1430,6 +1453,12 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         conns = self.page.services.connections
         services = self.page.services
         flash = None
+        if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account"):
+            # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
+            self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
+                                              "and try again.")
+            self.redirect("settings")
+            return
         if what == "jellyfin":
             url = form.get("url", "").strip().rstrip("/")
             if not re.match(r"^https?://[^\s/]+", url):
@@ -1479,7 +1508,9 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 if url:
                     split_topic(url)
                 conns.set_ntfy(url or None, token or None, types, keep_token=not token and bool(url))
-                flash = ("ok", "Saved." if url else "Notifications are off.")
+                flash = ("ok", "Saved." if url else
+                         "Saved. There's no topic address, so nothing is sent to ntfy until one is set; the "
+                         "choices are kept for then.")
             except NtfyError as err:
                 flash = ("bad", str(err).capitalize() + ".")
         elif what == "progress":
