@@ -127,6 +127,37 @@ class RemovedTest(Fixture):
         self.assertEqual((note["title"], note["message"]), ("Removed from YouTube: Alpha", "Gone"))
 
 
+class ChannelSizesTest(Fixture):
+    def test_every_channel_with_its_downloads(self):
+        self.library(10, [2])                                  # channels UC0 to UC2, 100 MB a video
+        self.ta.add_channel("UCempty", "Nothing downloaded")
+        self.ta.videos["vid00000000"]["media_size"] = 2_500_000_000
+        self.lists.read_sizes()
+        answer = self.lists.channel_sizes()
+        self.assertEqual([c["channel_id"] for c in answer["channels"]], ["UC0", "UC1", "UC2", "UCempty"])
+        first = answer["channels"][0]
+        self.assertEqual((first["media_size"], first["videos"], first["duration"]), (2_800_000_000, 4, 2400.0))
+        self.assertEqual(answer["channels"][-1]["media_size"], 0)
+        self.assertEqual(answer["channels"][-1]["channel"]["channel_name"], "Nothing downloaded")
+        self.assertEqual(answer["total"]["videos"], 10)
+        self.assertIsNotNone(answer["indexed"])
+        by_name = self.lists.channel_sizes("name", "asc")
+        self.assertEqual(by_name["channels"][0]["name"], "Channel 0")
+        with self.assertRaises(ValueError):
+            self.lists.channel_sizes("colour")
+
+    def test_a_removed_scan_counts_them_too(self):
+        self.library(45, list(range(40)))                      # more than the search holds: a whole read
+        self.lists.check_removed()
+        self.assertEqual(self.lists.channel_sizes()["total"]["videos"], 45)
+
+    def test_a_download_reads_again_later(self):
+        self.lists.downloaded({"type": "video_downloaded"})
+        kind, due = self.lists.work.get_nowait()
+        self.assertEqual(kind, "sizes")
+        self.assertGreater(due, time.monotonic() + 500)
+
+
 class WatchLaterTest(Fixture):
     def test_counts_and_changes(self):
         self.assertEqual(self.lists.read_watch_later()["playlist_id"], None)
@@ -230,8 +261,8 @@ class ApiTest(Fixture):
     def test_the_lists(self):
         self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.9")
-        for name in ("removed_list", "watch_later", "featured_channels"):
+        self.assertEqual(ping["contract"], "0.10")
+        for name in ("removed_list", "watch_later", "featured_channels", "channel_sizes"):
             self.assertIn(name, ping["features"])
         self.library(6, [4])
         self.lists.check_removed()
@@ -245,6 +276,10 @@ class ApiTest(Fixture):
         self.ta.add_video("wl000000001", playlists=(WL,))
         status, later = self.call("POST", "/api/watch-later/changed")
         self.assertEqual((status, later["total"]), (200, 2))
+        self.lists.read_sizes()
+        status, sizes = self.call("GET", "/api/channels/sizes?sort=videos")
+        self.assertEqual((status, sizes["total"]["videos"]), (200, len(self.ta.videos)))
+        self.assertEqual(self.call("GET", "/api/channels/sizes?order=up")[0], 400)
         status, featured = self.call("GET", "/api/channels/featured?count=2&videos=1&seed=a")
         self.assertEqual((status, len(featured["channels"]), featured["seed"]), (200, 2, "a"))
         # the Settings page shows both

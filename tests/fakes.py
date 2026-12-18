@@ -136,12 +136,13 @@ class FakeTA:
     def add_video(self, video_id: str, *, title: str | None = None, channel_id: str = "UCa",
                   channel_name: str = "A channel", published: str = "2026-01-01", active: bool = True,
                   playlists: tuple = (), watched: bool = False, duration: float = 600,
-                  downloaded: int | None = None) -> dict:
+                  downloaded: int | None = None, size: int = 100_000_000) -> dict:
         video = {"youtube_id": video_id, "title": title or f"Title of {video_id}", "active": active,
                  "published": published, "channel": {"channel_id": channel_id, "channel_name": channel_name},
                  "playlist": list(playlists), "player": {"watched": watched, "duration": duration},
                  "vid_thumb_url": f"/media/thumb/video/{video_id}.jpg",
-                 "date_downloaded": downloaded if downloaded is not None else 1_700_000_000}
+                 "date_downloaded": downloaded if downloaded is not None else 1_700_000_000,
+                 "media_size": size}
         self.videos[video_id] = video
         return video
 

@@ -245,7 +245,7 @@ class Services:
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
-                extra += ["removed_list", "watch_later", "featured_channels"]
+                extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.holdings is not None:
@@ -751,15 +751,29 @@ class Page:
                      f"read {esc(ago(float(self.db.get_meta('watch_later_read') or 0), now))}")
         if lists.state["watch_later"]["error"]:
             later += f" <span class=\"bad\">{esc(lists.state['watch_later']['error'])}</span>"
+        sizes_read = self.db.get_meta("channel_sizes_read")
+        if lists.state["sizes"]["reading"]:
+            sizes = "<span class=\"ok\">reading now…</span>"
+        elif sizes_read:
+            totals = lists.channel_sizes()["total"]
+            channels = (self.db.one("SELECT COUNT(*) AS n FROM channel_sizes") or {"n": 0})["n"]
+            sizes = (f"{plural(channels, 'channel')}, {totals['media_size'] / 1e9:,.1f} GB in "
+                     f"{plural(totals['videos'], 'video')}, read {esc(ago(float(sizes_read), now))}")
+        else:
+            sizes = "not read yet"
+        if lists.state["sizes"]["error"]:
+            sizes += f" <span class=\"bad\">{esc(lists.state['sizes']['error'])}</span>"
         return ("<div class=\"panel\"><h2>Lists</h2>"
                 "<p>Kept for the apps' pages (<code>/api/removed</code>, <code>/api/watch-later</code>, "
-                "<code>/api/channels/featured</code>).</p>"
+                "<code>/api/channels/featured</code>, <code>/api/channels/sizes</code>).</p>"
                 f"<ul class=\"plain\"><li><b>Removed from YouTube:</b> {removed}</li>"
-                f"<li><b>Watch Later:</b> {later}</li></ul>"
-                "<form method=\"post\" action=\"settings/lists\"><button class=\"quiet\">Read both again"
+                f"<li><b>Watch Later:</b> {later}</li>"
+                f"<li><b>Channel sizes:</b> {sizes}</li></ul>"
+                "<form method=\"post\" action=\"settings/lists\"><button class=\"quiet\">Read them again"
                 "</button></form><p class=\"hint\">Removed from YouTube is checked against TubeArchivist's "
                 "stats every 15 minutes and read whole when they change, and once a day. Watch Later is read "
-                "every minute while an app holds the stream, else every 10 minutes.</p></div>")
+                "every minute while an app holds the stream, else every 10 minutes. Channel sizes are read whole every "
+                "6 hours and 10 minutes after a download.</p></div>")
 
     def subnav(self) -> str:
         return ("<a class=\"button quiet\" href=\"./\">Back to the coordinator</a>"
@@ -1615,7 +1629,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 flash = ("bad", "The lists aren't kept.")
             else:
                 services.lists.read_again()
-                flash = ("ok", "Reading Removed from YouTube and Watch Later again; a big library takes a few minutes.")
+                flash = ("ok", "Reading Removed from YouTube, Watch Later and the channel sizes again; a big library takes a few minutes.")
         elif what == "links":
             if services.links is None:
                 flash = ("bad", "The link table isn't running.")

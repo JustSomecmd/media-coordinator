@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.9)
+# media-coordinator API contract (v0.10)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.10 (coordinator 0.13.0, asked for by the user on 2026-12-18):** `GET /api/channels/sizes`
+  (feature `channel_sizes`): every channel's downloaded size. Nothing in v0.9 changed.
 - **v0.9 (coordinator 0.11.0):** phase 6, from the Tubedroid chat's note of 2026-12-15.
   `PUT` and `GET /api/holdings`, `GET` and `POST /api/holdings/others` (feature `holdings`), and
   the events `held_video_handed_over` and `held_transcript_changed`, the first events meant for
@@ -118,6 +120,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
 | `POST /api/watch-later/changed` | `app` | (v0.7) The app changed Watch Later: count it again now. |
 | `GET /api/channels/featured?count=6&videos=10&seed=` | `app` | (v0.7) Channels picked at random, with their newest videos. |
+| `GET /api/channels/sizes?sort=size&order=desc` | `app` | (v0.10) Every channel's downloaded size (Lists, below). |
 | `GET /api/settings` | `app` | (v0.8) The shared settings (The account, below). |
 | `PATCH /api/settings` | `app` | (v0.8) Change some, each with when the device changed it. |
 | `GET /api/playlist-sessions` | `app` | (v0.8) The playlists being watched through, and where each is. |
@@ -165,6 +168,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
     `watch_later_changed` event. Listed while it has a TubeArchivist token;
   - `featured_channels` (v0.7): `GET /api/channels/featured`. Listed while it has a
+    TubeArchivist token;
+  - `channel_sizes` (v0.10): `GET /api/channels/sizes`. Listed while the coordinator has a
     TubeArchivist token;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
@@ -681,6 +686,29 @@ GET /api/channels/featured?count=6&videos=10&seed=2026-12-15
   channels stay the same), such as the date for one pick a day on every device. Without one, a
   new pick each time.
 - **Kept:** TubeArchivist's channel list 6 hours, each channel's newest videos 30 minutes.
+
+**Every channel's downloaded size** (feature `channel_sizes`, v0.10):
+
+```
+GET /api/channels/sizes?sort=size&order=desc
+→ {"channels": [{"channel_id": "UC…", "name": "…", "media_size": 2800000000, "videos": 4, "duration": 2400.0,
+                 "channel": {"channel_id": "UC…", "channel_name": "…", "channel_subscribed": true, …}}],
+   "total": {"media_size": 812345678901, "videos": 5321, "duration": 1234567.0},
+   "indexed": "2026-12-18T10:00:00+00:00"}
+```
+
+- **Every channel TubeArchivist has,** subscribed or not, with what its downloaded videos come to:
+  `media_size` in bytes (TubeArchivist's `media_size` of each video, summed), `videos`, and
+  `duration` in seconds. A channel with nothing downloaded is listed with 0. `channel` is
+  TubeArchivist's own channel object, as `GET /api/channel/` gives it, so apps keep their cards;
+  `null` for a channel only its videos name.
+- **`sort`:** `size` (the default), `name`, `videos` or `duration`; **`order`:** `desc` (the
+  default) or `asc`. `total` sums them all.
+- **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
+  reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
+  two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something
+  (several downloads read once), and with any whole read of Removed from YouTube. A deleted video
+  counts until the next read. `indexed` is when the last read ended, or `null` before the first.
 
 ### The account (v0.8)
 

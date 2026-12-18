@@ -125,6 +125,7 @@ def run_coordinator(cfg: config.Config) -> int:
         row = progress.store.row("youtube", youtube_id)
         return dict(row) if row is not None else None
     lists.progress_record = progress_record
+    events.listen(lists.downloaded)
     progress.after_ta_write = lambda youtube_id: lists.nudge_watch_later()
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
     services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings,

@@ -199,7 +199,7 @@ class ApiTest(Fixture):
 
     def test_the_calls(self):
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.9")
+        self.assertEqual(ping["contract"], "0.10")
         self.assertIn("holdings", ping["features"])
         status, answer = self.call("PUT", "/api/holdings", {"jrwi": [{"item_id": 300, "post_id": 300, "kind": "video"}],
                                                             "youtube_ids": [YT]})

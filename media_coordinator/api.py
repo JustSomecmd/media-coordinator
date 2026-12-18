@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.9"
+CONTRACT = "0.10"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -116,7 +116,7 @@ class ApiMixin:
         elif path == "/api/continue":
             if self.api_device("app") is not None:
                 self.api_continue()
-        elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured"):
+        elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured", "/api/channels/sizes"):
             if self.api_device("app") is not None:
                 self.api_lists(path)
         elif path in ("/api/holdings", "/api/holdings/others"):
@@ -260,6 +260,13 @@ class ApiMixin:
                 self.api_json(200, answer)
             elif path == "/api/watch-later/changed":
                 self.api_json(200, lists.read_watch_later())
+            elif path == "/api/channels/sizes":
+                try:
+                    answer = lists.channel_sizes(query.get("sort") or "size", query.get("order") or "desc")
+                except ValueError as err:
+                    self.api_error(400, "bad_request", str(err))
+                    return
+                self.api_json(200, answer)
             else:
                 try:
                     count = int(query.get("count") or 6)

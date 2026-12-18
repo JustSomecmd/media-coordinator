@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS removed_videos (
     since REAL
 );
 CREATE INDEX IF NOT EXISTS removed_published ON removed_videos(published);
+CREATE TABLE IF NOT EXISTS channel_sizes (
+    channel_id TEXT PRIMARY KEY,
+    name TEXT,
+    channel TEXT,
+    media_size INTEGER NOT NULL,
+    videos INTEGER NOT NULL,
+    duration REAL NOT NULL
+);
 """
 
 STATS_EVERY = 15 * 60.0          # the video stats' count of removed videos
@@ -63,6 +71,9 @@ CHANNEL_VIDEOS_KEEP = 1800.0
 FEATURED_MAX = 20
 FEATURED_VIDEOS_MAX = 25
 REMOVED_PAGE = 25
+SIZES_EVERY = 6 * 3600.0         # every channel's size, read whole
+SIZES_FIRST = 120.0              # after a start
+SIZES_AFTER_DOWNLOAD = 600.0     # after TubeArchivist downloads something (gathered)
 REMOVED_PAGE_MAX = 100
 
 
@@ -89,7 +100,9 @@ class Lists(threading.Thread):
         self.work: queue.Queue = queue.Queue()
         self.lock = threading.Lock()         # one TubeArchivist read of a list at a time
         self.state = {"removed": {"reading": False, "error": None},
-                      "watch_later": {"error": None}}
+                      "watch_later": {"error": None},
+                      "sizes": {"reading": False, "error": None}}
+        self.next_sizes = time.monotonic() + SIZES_FIRST
         self.next_stats = 0.0
         self.next_watch_later = 0.0
         self.channel_list: tuple[float, list[dict]] | None = None
@@ -116,8 +129,30 @@ class Lists(threading.Thread):
             self.read_removed(count)
 
     def _scan(self) -> list[dict]:
-        """Every video, keeping those marked inactive."""
+        """Every video, keeping those marked inactive; every channel's size counted on the way."""
         found: list[dict] = []
+        sizes: dict[str, list] = {}
+        self._each_video(lambda video: (found.append(video) if video.get("active") is False else None,
+                                        self._count(sizes, video)))
+        if not self.stopping.is_set():
+            self.store_sizes(sizes)
+        return found
+
+    @staticmethod
+    def _count(sizes: dict, video: dict) -> None:
+        channel_id, _ = _channel(video)
+        if not channel_id:
+            return
+        held = sizes.setdefault(channel_id, [0, 0, 0.0])
+        size = video.get("media_size")
+        held[0] += int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0
+        held[1] += 1
+        duration = (video.get("player") or {}).get("duration")
+        held[2] += float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
+
+    def _each_video(self, take) -> None:
+        """Every video TubeArchivist has, page by page, newest first; channel by channel past its
+        10,000-result window."""
         total = self.ta.video_count()
         if total < TA_RESULT_WINDOW:
             groups = [{}]
@@ -129,13 +164,72 @@ class Lists(threading.Thread):
             while not self.stopping.is_set():
                 data, paginate = self.ta.video_page(page, sort="published", order="desc", **query)
                 seen += len(data)
-                found += [video for video in data if video.get("active") is False]
+                for video in data:
+                    take(video)
                 hits = paginate.get("total_hits")
                 if not data or (hits is not None and seen >= min(int(hits), TA_RESULT_WINDOW)) \
                         or (hits is None and not paginate.get("last_page")):
                     break
                 page += 1
-        return found
+
+    # -- every channel's size ----------------------------------------------------------------
+
+    def read_sizes(self) -> None:
+        with self.lock:
+            self.state["sizes"]["reading"] = True
+            try:
+                sizes: dict[str, list] = {}
+                self._each_video(lambda video: self._count(sizes, video))
+                if not self.stopping.is_set():
+                    self.store_sizes(sizes)
+                self.state["sizes"]["error"] = None
+            except TAError as err:
+                self.state["sizes"]["error"] = str(err)
+                raise
+            finally:
+                self.state["sizes"]["reading"] = False
+
+    def store_sizes(self, sizes: dict[str, list]) -> None:
+        """Every channel TubeArchivist has, with what its downloaded videos come to (0 for none)."""
+        channels = {c["channel_id"]: c for c in self.ta.channels() if c.get("channel_id")}
+        conn = self.db.connect()
+        conn.execute("BEGIN")
+        try:
+            conn.execute("DELETE FROM channel_sizes")
+            for channel_id in set(channels) | set(sizes):
+                channel = channels.get(channel_id)
+                size, videos, duration = sizes.get(channel_id, (0, 0, 0.0))
+                name = (channel or {}).get("channel_name")
+                conn.execute("INSERT INTO channel_sizes(channel_id, name, channel, media_size, videos, duration) "
+                             "VALUES(?, ?, ?, ?, ?, ?)",
+                             (channel_id, name, json.dumps(channel, separators=(",", ":")) if channel else None,
+                              size, videos, duration))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self.db.set_meta("channel_sizes_read", str(self.clock()))
+
+    def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
+        column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
+                  "duration": "duration"}.get(sort)
+        if column is None or order not in ("asc", "desc"):
+            raise ValueError("sort is size, name, videos or duration; order asc or desc")
+        rows = self.db.all(f"SELECT * FROM channel_sizes ORDER BY {column} {order.upper()}, channel_id")
+        read = self.db.get_meta("channel_sizes_read")
+        channels = [{"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
+                     "videos": r["videos"], "duration": r["duration"],
+                     "channel": json.loads(r["channel"]) if r["channel"] else None} for r in rows]
+        return {"channels": channels,
+                "total": {"media_size": sum(c["media_size"] for c in channels),
+                          "videos": sum(c["videos"] for c in channels),
+                          "duration": sum(c["duration"] for c in channels)},
+                "indexed": iso(float(read)) if read else None}
+
+    def downloaded(self, event: dict) -> None:
+        """An events listener: a download changes a channel's size; read again a little later."""
+        if event.get("type") == "video_downloaded":
+            self.work.put(("sizes", time.monotonic() + SIZES_AFTER_DOWNLOAD))
 
     def read_removed(self, count: int | None = None) -> int:
         with self.lock:
@@ -308,6 +402,14 @@ class Lists(threading.Thread):
         while not self.stopping.is_set():
             now = time.monotonic()
             if self.ta.has_token():
+                if now >= self.next_sizes:
+                    self.next_sizes = now + SIZES_EVERY
+                    try:
+                        self.read_sizes()
+                    except TAError as err:
+                        log.info("Lists: channel sizes: %s", err)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Lists: channel sizes went wrong")
                 if now >= self.next_stats:
                     self.next_stats = now + STATS_EVERY
                     try:
@@ -326,16 +428,19 @@ class Lists(threading.Thread):
                         log.info("Lists: Watch Later: %s", err)
                     except Exception:  # noqa: BLE001
                         log.exception("Lists: Watch Later went wrong")
-            wait = min(self.next_stats, self.next_watch_later,
+            wait = min(self.next_stats, self.next_watch_later, self.next_sizes,
                        pending_watch_later if pending_watch_later is not None else float("inf")) - time.monotonic()
             try:
                 work = self.work.get(timeout=min(max(wait, 0.2), 30))
             except queue.Empty:
                 continue
-            if work[0] == "watch_later":
+            if work[0] == "sizes":
+                self.next_sizes = min(self.next_sizes, work[1])
+            elif work[0] == "watch_later":
                 pending_watch_later = work[1] if pending_watch_later is None else min(pending_watch_later, work[1])
             elif work[0] == "all":
                 self.next_watch_later = 0.0
+                self.next_sizes = time.monotonic() + 1
                 try:
                     self.read_removed()
                 except TAError as err:
