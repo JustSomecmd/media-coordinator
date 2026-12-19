@@ -226,9 +226,15 @@ class ProgressStore:
         return [self.shape(r) for r in rows[:limit]], len(rows) > limit
 
     def continue_watching(self, limit: int) -> list[dict]:
+        """TubeArchivist videos started and not finished, last played first. A JRWI episode's video
+        (an episode's YouTube upload, or a members-only video handed over to TubeArchivist, as the
+        link table knows them) is left out (0.13.1, the user's choice): it's the archive's, and
+        shows in the apps' JRWI section from the archiver's own Continue watching."""
+        jrwi = ("AND NOT EXISTS (SELECT 1 FROM jrwi_posts j WHERE j.youtube_id = progress.key) "
+                if self.db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='jrwi_posts'") else "")
         rows = self.db.all("SELECT * FROM progress WHERE kind='youtube' AND finished=0 AND position >= 10 "
-                           "AND (duration IS NULL OR position < duration - 1) ORDER BY updated_at DESC LIMIT ?",
-                           (limit,))
+                           "AND (duration IS NULL OR position < duration - 1) " + jrwi +
+                           "ORDER BY updated_at DESC LIMIT ?", (limit,))
         return [self.shape(r) for r in rows]
 
     # what the coordinator wrote, or would have

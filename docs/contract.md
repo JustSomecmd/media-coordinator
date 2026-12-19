@@ -458,7 +458,12 @@ PUT /api/progress
   again with `next_since` while `more` is `true`; the last ones come again, so skip what's held
   by ID and `updated_at`.
 - **`GET /api/continue?limit=12`:** `{"items": [...]}`: TubeArchivist videos 10 seconds or more
-  in and not finished, last played first (up to 50).
+  in and not finished, last played first (up to 50). Since coordinator 0.13.1, JRWI episodes'
+  videos are left out (an episode's YouTube upload, or a members-only video handed over to
+  TubeArchivist, as the link table knows them): they're the archive's, so apps show them in
+  their JRWI section from the archiver's own `GET /api/continue`. A JRWI upload the link table
+  hasn't matched yet (the archiver pairs new uploads at its checks, or when the coordinator tells
+  it of a download) can show until it's matched.
 - **On the stream:** every save that changes what's kept goes on `GET /api/stream` as
   `event: progress` with the answer's JSON, and no `id`: saves aren't kept as events (apps
   save every few seconds). An app that sees one from another device or player than its own,

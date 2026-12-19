@@ -175,7 +175,11 @@ class AppSaveTest(Fixture):
         self.save(youtube_id=Y1, position=600.0, duration=10800.0, updated_at="2026-12-02T15:00:00+00:00")
         self.save(youtube_id=Y2, position=120.0, duration=600.0, updated_at="2026-12-02T16:00:00+00:00")
         self.save(youtube_id="Watched0001", position=599.0, duration=600.0)
-        self.assertEqual([r["youtube_id"] for r in self.hub.store.continue_watching(10)], [Y2, Y1])
+        self.save(youtube_id="Plain000001", position=300.0, duration=900.0, updated_at="2026-12-02T14:00:00+00:00")
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM jrwi_posts WHERE youtube_id=?", (Y1,)))
+        # Y1 is a JRWI episode's YouTube upload (post 301): the archive's, so left out (0.13.1)
+        self.assertEqual([r["youtube_id"] for r in self.hub.store.continue_watching(10)], [Y2, "Plain000001"])
+        self.assertEqual([r["youtube_id"] for r in self.hub.store.continue_watching(1)], [Y2])
 
 
 class JrwiTest(Fixture):
