@@ -24,6 +24,9 @@ from .lists import Lists
 from .account import Account
 from .holdings import Holdings
 from .reindex import Reindexer
+from .subscribers import SubscriberWatch
+from .activity import Activity
+from .server_settings import ServerSettings
 from .progress import Progress, ProgressStore
 from .push import Pusher, Registrations
 from .notify import Ntfy
@@ -92,6 +95,12 @@ def open_database(data_dir: str) -> tuple[DB, str]:
 
 def run_coordinator(cfg: config.Config) -> int:
     db, db_path = open_database(cfg.data_dir)
+    server_settings = ServerSettings(db)
+    cfg = server_settings.resolve(cfg)
+    if not cfg.ta_url:
+        print("media-coordinator: TA_URL is required, such as http://tubearchivist:8000. Set it in the compose "
+              "file; once the coordinator has run with it, it can be changed on the Settings page.", file=sys.stderr)
+        return 2
     auth = Auth(cfg, db)
     if cfg.reset_password:
         auth.reset_password()
@@ -119,6 +128,10 @@ def run_coordinator(cfg: config.Config) -> int:
     account = Account(db, events, connections, cfg, watcher.stopping)
     holdings = Holdings(db, events, devices, watcher.stopping)
     reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
+    subscribers = SubscriberWatch(db, watcher.ta, watcher.stopping, say=watcher.say)
+    activity = Activity(notify=watcher.notify)
+    for part in (lists, links, reindex, subscribers):
+        part.activity = activity
     archiver.on_held = holdings.archiver_event
 
     def progress_record(youtube_id):
@@ -129,24 +142,36 @@ def run_coordinator(cfg: config.Config) -> int:
     progress.after_ta_write = lambda youtube_id: lists.nudge_watch_later()
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
     services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings,
-                            reindex)
+                            reindex, subscribers, activity, server_settings)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
+    server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass]
     backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
                       watcher.stopping)
+    backups.activity = activity
 
     def shut_down(signum, frame):
         log.info("Stopping")
         watcher.stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    restarting = []
+
+    def restart() -> None:
+        """The Settings page's Restart: stop as on SIGTERM, with an exit code Docker restarts on
+        (with `restart: unless-stopped`, `always` or `on-failure`)."""
+        restarting.append(True)
+        shut_down(None, None)
+
+    services.restart = restart
     signal.signal(signal.SIGTERM, shut_down)
     signal.signal(signal.SIGINT, shut_down)
 
     worker = threading.Thread(target=watcher.run, name="watcher", daemon=True)
     worker.start()
     backups.start()
-    for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex):
+    for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex,
+                   subscribers):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)
@@ -156,6 +181,9 @@ def run_coordinator(cfg: config.Config) -> int:
         watcher.stop()
         worker.join(10)
         server.server_close()
+    if restarting:
+        log.info("Restarting, as asked on the Settings page")
+        return 3
     return 0
 
 

@@ -32,6 +32,7 @@ import random
 import threading
 import time
 
+from .activity import NO_ACTIVITY
 from .events import Events, iso
 from .ta import TAError
 
@@ -98,6 +99,8 @@ class Lists(threading.Thread):
         self.streams_open = lambda: 0        # set once the web server exists
         self.progress_record = lambda youtube_id: None  # what the coordinator holds of a video's place
         self.work: queue.Queue = queue.Queue()
+        self.activity = NO_ACTIVITY
+        self.scan_key = "lists"
         self.lock = threading.Lock()         # one TubeArchivist read of a list at a time
         self.state = {"removed": {"reading": False, "error": None},
                       "watch_later": {"error": None},
@@ -109,6 +112,8 @@ class Lists(threading.Thread):
         self.channel_videos: dict[str, tuple[float, list[dict]]] = {}
         conn = db.connect()
         conn.executescript(SCHEMA)
+        if "subscribers" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
+            conn.execute("ALTER TABLE channel_sizes ADD COLUMN subscribers INTEGER")   # 0.14.0
 
     # -- Removed from YouTube --------------------------------------------------------------
 
@@ -154,6 +159,7 @@ class Lists(threading.Thread):
         """Every video TubeArchivist has, page by page, newest first; channel by channel past its
         10,000-result window."""
         total = self.ta.video_count()
+        self._read_so_far = 0
         if total < TA_RESULT_WINDOW:
             groups = [{}]
         else:
@@ -166,6 +172,9 @@ class Lists(threading.Thread):
                 seen += len(data)
                 for video in data:
                     take(video)
+                read_so_far = getattr(self, "_read_so_far", 0) + len(data)
+                self._read_so_far = read_so_far
+                self.activity.update(self.scan_key, done=read_so_far, total=total)
                 hits = paginate.get("total_hits")
                 if not data or (hits is not None and seen >= min(int(hits), TA_RESULT_WINDOW)) \
                         or (hits is None and not paginate.get("last_page")):
@@ -179,9 +188,12 @@ class Lists(threading.Thread):
             self.state["sizes"]["reading"] = True
             try:
                 sizes: dict[str, list] = {}
-                self._each_video(lambda video: self._count(sizes, video))
-                if not self.stopping.is_set():
-                    self.store_sizes(sizes)
+                self.scan_key = "sizes"
+                with self.activity.task("sizes", "Adding up every channel's downloaded size",
+                                        result="Added up every channel's downloaded size"):
+                    self._each_video(lambda video: self._count(sizes, video))
+                    if not self.stopping.is_set():
+                        self.store_sizes(sizes)
                 self.state["sizes"]["error"] = None
             except TAError as err:
                 self.state["sizes"]["error"] = str(err)
@@ -200,10 +212,12 @@ class Lists(threading.Thread):
                 channel = channels.get(channel_id)
                 size, videos, duration = sizes.get(channel_id, (0, 0, 0.0))
                 name = (channel or {}).get("channel_name")
-                conn.execute("INSERT INTO channel_sizes(channel_id, name, channel, media_size, videos, duration) "
-                             "VALUES(?, ?, ?, ?, ?, ?)",
+                subs = (channel or {}).get("channel_subs")
+                subs = subs if isinstance(subs, int) and not isinstance(subs, bool) else None
+                conn.execute("INSERT INTO channel_sizes(channel_id, name, channel, media_size, videos, duration, "
+                             "subscribers) VALUES(?, ?, ?, ?, ?, ?, ?)",
                              (channel_id, name, json.dumps(channel, separators=(",", ":")) if channel else None,
-                              size, videos, duration))
+                              size, videos, duration, subs))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -212,13 +226,15 @@ class Lists(threading.Thread):
 
     def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
-                  "duration": "duration"}.get(sort)
+                  "duration": "duration", "subscribers": "subscribers"}.get(sort)
         if column is None or order not in ("asc", "desc"):
-            raise ValueError("sort is size, name, videos or duration; order asc or desc")
-        rows = self.db.all(f"SELECT * FROM channel_sizes ORDER BY {column} {order.upper()}, channel_id")
+            raise ValueError("sort is size, name, videos, duration or subscribers; order asc or desc")
+        # A channel without a count (only its videos name it) goes last either way.
+        rows = self.db.all(f"SELECT * FROM channel_sizes ORDER BY ({column.split()[0]} IS NULL), "
+                           f"{column} {order.upper()}, channel_id")
         read = self.db.get_meta("channel_sizes_read")
         channels = [{"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
-                     "videos": r["videos"], "duration": r["duration"],
+                     "videos": r["videos"], "duration": r["duration"], "subscribers": r["subscribers"],
                      "channel": json.loads(r["channel"]) if r["channel"] else None} for r in rows]
         return {"channels": channels,
                 "total": {"media_size": sum(c["media_size"] for c in channels),
@@ -245,7 +261,10 @@ class Lists(threading.Thread):
                     if len(found) == count:
                         videos = found
                 if videos is None:
-                    videos = self._scan()
+                    self.scan_key = "removed"
+                    with self.activity.task("removed", "Reading every video for Removed from YouTube",
+                                            result="Read every video for Removed from YouTube"):
+                        videos = self._scan()
                 if self.stopping.is_set():
                     return 0
                 new = self.store_removed(videos)

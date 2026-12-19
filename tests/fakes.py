@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, urlsplit
 from xml.sax.saxutils import escape
@@ -87,6 +88,7 @@ class FakeTA:
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.playlists: list[dict] = []
         self.reindexed: list[list[str]] = []   # each POST /api/refresh/'s video IDs
+        self.reindexed_channels: list[list[str]] = []   # and its channel IDs
         self.result_window = 10_000          # Pagination.MAX_RESULTS
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
@@ -182,7 +184,11 @@ class FakeTA:
         handler.end_headers()
         handler.wfile.write(raw)
 
+    delay = 0.0   # seconds before each answer, to see slow work on the page
+
     def _handle(self, handler, method: str) -> None:
+        if self.delay:
+            time.sleep(self.delay)
         parsed = urlparse(handler.path)
         query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
         body = None
@@ -268,7 +274,10 @@ class FakeTA:
                 items.sort(key=lambda v: v.get("date_downloaded") or 0, reverse=query.get("order") != "asc")
             return self._page(items, query)
         if path == "/api/refresh/" and method == "POST":
-            self.reindexed.append(list((body or {}).get("video") or []))
+            if (body or {}).get("video"):
+                self.reindexed.append(list(body["video"]))
+            if (body or {}).get("channel"):
+                self.reindexed_channels.append(list(body["channel"]))
             return 200, {"task_id": f"reindex-{len(self.reindexed)}", "status": "PENDING"}
         if path == "/api/stats/video/":
             inactive = [v for v in self.videos.values() if v.get("active") is False]

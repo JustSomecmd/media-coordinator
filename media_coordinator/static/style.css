@@ -327,3 +327,13 @@ label.check span { flex: 1; }
 ul.writes li.save { margin-top: 10px; }
 ul.writes li.write { padding-left: 14px; }
 p.warn { border-left: 3px solid var(--warn); padding-left: 10px; }
+
+/* 0.14.0: the coordinator's other work in the bar, each with how far it has got */
+.now .job { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; }
+.now .job .job-text { color: var(--text); }
+.now .job progress { width: 140px; height: 6px; accent-color: var(--busy); }
+
+/* 0.14.0: the coordinator's own settings, each with where its value came from */
+.setting { display: flex; flex-direction: column; gap: 2px; }
+.setting .hint { margin-top: 0; }
+.setting input, .setting select { width: 100%; max-width: 30em; }

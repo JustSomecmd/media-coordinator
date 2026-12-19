@@ -44,6 +44,8 @@ def backup_now(db_path: str, folder: str, keep: int, stamp: str | None = None) -
 class Backups(threading.Thread):
     """Makes one copy a day, at `hour` local time, keeping the newest `keep`."""
 
+    activity = None   # set by the coordinator: the bar at the top of its page
+
     def __init__(self, db_path: str, folder: str, hour: int, keep: int, stopping: threading.Event):
         super().__init__(name="backups", daemon=True)
         self.db_path, self.folder, self.hour, self.keep = db_path, folder, hour, keep
@@ -61,8 +63,14 @@ class Backups(threading.Thread):
         if self.keep <= 0:
             return
         while not self.stopping.wait(self.seconds_until_next()):
+            if self.activity is not None:
+                self.activity.begin("backup", "Making the nightly copy of the database")
             try:
                 path = backup_now(self.db_path, self.folder, self.keep)
                 log.info("Nightly copy of the database: %s", path)
+                if self.activity is not None:
+                    self.activity.end("backup", "Made the nightly copy of the database")
             except (OSError, sqlite3.Error) as err:
                 log.error("The nightly copy of the database failed: %s", err)
+                if self.activity is not None:
+                    self.activity.end("backup", error=f"The nightly copy of the database failed: {err}")

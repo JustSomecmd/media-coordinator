@@ -277,3 +277,9 @@ class TubeArchivist:
         task/tasks.py adds the IDs before it looks)."""
         status, body = self._request("POST", "/api/refresh/", body={"video": list(video_ids)})
         self._expect(status, body, "asking for a reindex")
+
+    def reindex_channels(self, channel_ids: list[str]) -> None:
+        """POST /api/refresh/ with {"channel": [...]}: the channels' own details read from YouTube
+        again (name, banner, subscriber count), not their videos (`extract_videos` left out)."""
+        status, body = self._request("POST", "/api/refresh/", body={"channel": list(channel_ids)})
+        self._expect(status, body, "asking for a channel reindex")

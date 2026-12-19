@@ -24,6 +24,7 @@ import re
 import threading
 import time
 
+from .activity import NO_ACTIVITY
 from .ta import TAError
 
 log = logging.getLogger("media_coordinator")
@@ -61,6 +62,7 @@ class Reindexer(threading.Thread):
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.state = {"error": None, "last": None}
+        self.activity = NO_ACTIVITY
         db.connect().executescript(SCHEMA)
 
     # -- settings --------------------------------------------------------------------------
@@ -130,6 +132,9 @@ class Reindexer(threading.Thread):
             f"SELECT youtube_id FROM reindex_asked WHERE why=? AND youtube_id IN ({','.join('?' * len(ids))})",
             (why, *ids))} if ids else set()
         todo = [i for i in dict.fromkeys(ids) if i not in asked]
+        if todo:
+            self.activity.begin("reindex", f"Asking TubeArchivist to reindex {len(todo)} new "
+                                           f"download{'' if len(todo) == 1 else 's'}", done=0, total=len(todo))
         for start in range(0, len(todo), BATCH):
             part = todo[start:start + BATCH]
             self.ta.reindex_videos(part)
@@ -137,6 +142,10 @@ class Reindexer(threading.Thread):
             for youtube_id in part:
                 self.db.execute("INSERT OR REPLACE INTO reindex_asked(youtube_id, why, at) VALUES(?, ?, ?)",
                                 (youtube_id, why, now))
+            self.activity.update("reindex", done=start + len(part))
+        if todo:
+            self.activity.end("reindex", f"Asked TubeArchivist to reindex {len(todo)} new "
+                                         f"download{'' if len(todo) == 1 else 's'}")
         return len(todo)
 
     def daily_due(self, now: float) -> float | None:

@@ -30,6 +30,7 @@ from .devices import KINDS, Devices
 from .jellyfin import Jellyfin, JellyfinError
 from .notify import NtfyError, send as ntfy_send, split_topic
 from .events import Events
+from .server_settings import SPECS as SERVER_SPECS
 from .ta import TAError, TAUnreachable, TubeArchivist
 from .watcher import STATUS_LABELS, Watcher, parse_time
 
@@ -122,8 +123,8 @@ def until_text(ts: float, now: float) -> str:
     return f"in {int(delta // 3600)} h {int(delta % 3600 // 60)} min"
 
 
-def plural(count: int, word: str) -> str:
-    return f"{count} {word}" + ("" if count == 1 else "s")
+def plural(count: int, word: str, many: str | None = None) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {many or word + 's'}"
 
 
 def span_text(seconds: float) -> str:
@@ -223,8 +224,13 @@ class Services:
     """The connections beyond TubeArchivist, and the threads that hold them (phase 1)."""
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
-                 push=None, progress=None, lists=None, account=None, holdings=None, reindex=None):
+                 push=None, progress=None, lists=None, account=None, holdings=None, reindex=None,
+                 subscribers=None, activity=None, settings=None):
         self.connections = connections
+        self.subscribers = subscribers
+        self.activity = activity
+        self.server_settings = settings
+        self.restart = None   # set by the coordinator: stop with an exit code Docker restarts on
         self.reindex = reindex
         self.holdings = holdings
         self.lists = lists
@@ -291,15 +297,35 @@ class Page:
 
     def now_payload(self) -> dict:
         state = self.watcher.now_state()
-        tone, html = self.now_bar(state)
+        jobs = self.services.activity.snapshot() if self.services.activity else {"running": [], "recent": []}
+        tone, html = self.now_bar(state, jobs)
         return {"now": state["now"], "tone": tone, "html": html, "revision": state["revision"]}
 
-    def now_bar(self, n: dict) -> tuple[str, str]:
+    @staticmethod
+    def job_line(job: dict, now: float) -> str:
+        """One piece of background work: what, how far, since when."""
+        parts = [f"<span class=\"job-text\">{esc(job['text'])}</span>"]
+        if job.get("detail"):
+            parts.append(f"<span class=\"muted\">{esc(job['detail'])}</span>")
+        done, total = job.get("done"), job.get("total")
+        if isinstance(total, int) and total > 0 and isinstance(done, int):
+            share = max(0.0, min(1.0, done / total))
+            parts.append(f"<progress max=\"1\" value=\"{share:.3f}\"></progress>"
+                         f"<span class=\"muted\">{done:,} of {total:,}</span>")
+        parts.append(f"<span class=\"muted\">started {since_span(job['since'], now)}</span>")
+        return "<div class=\"job\">" + " ".join(parts) + "</div>"
+
+    def now_bar(self, n: dict, jobs: dict | None = None) -> tuple[str, str]:
+        """The bar: the watcher's own work first (feeds, TubeArchivist's queue), then whatever else the
+        coordinator is doing (lists, link table, reindexing, subscriber counts, backups), each with how
+        far it has got, then how the last of each went."""
+        jobs = jobs or {"running": [], "recent": []}
         now = n["now"]
         act = n["activity"]
         what = act.get("what")
         nxt = n["next"]
         idle = what in ("idle", "start")
+        running = jobs["running"]
         if not n["alive"]:
             tone, head = "bad", "Stopped: the watcher hasn't moved for 5 minutes. See the container's log."
         elif what == "no_token":
@@ -320,6 +346,11 @@ class Page:
             tone = "busy"
             head = (f"{verb}: <b>{esc(act.get('title'))}</b> "
                     f"<span class=\"muted\">{esc(act.get('channel'))}</span>")
+        elif running:
+            # The watcher waits; the bar leads with the other work, longest running first.
+            first = running[0]
+            tone, head = "busy", esc(first["text"])
+            running = running[1:] + [{**first, "text": "", "lead": True}]
         elif nxt:
             tone, head = "idle", f"Waiting. Next: {channel_ref(nxt)} {until_span(nxt['at'], now)}"
         else:
@@ -348,8 +379,23 @@ class Page:
         more = n["due"] - (1 if nxt and nxt["at"] <= now else 0)  # due now, besides the next one
         if more > 0 and not idle:
             sub.append(f"{plural(more, 'more feed')} due now")
+        lines = []
+        for job in running:
+            if job.get("lead"):
+                # The head's own progress, under it.
+                lines.insert(0, self.job_line({**job, "text": ""}, now).replace(
+                    "<span class=\"job-text\"></span> ", ""))
+            else:
+                lines.append(self.job_line({**job, "text": "Also: " + job["text"]}, now))
+        recent = [r for r in jobs["recent"] if now - r["at"] < 3600]
+        if recent and not running:
+            last_job = recent[0]
+            text = (f"<span class=\"bad\">{esc(_short(last_job['error']))}</span>" if last_job.get("error")
+                    else esc(last_job["text"]))
+            sub.append(f"{text} {since_span(last_job['at'], now)}")
         html = ("<span class=\"dot\" aria-hidden=\"true\"></span><div class=\"now-text\">"
                 f"<div class=\"now-head\">{head}</div>"
+                + "".join(lines) +
                 f"<div class=\"now-sub\">{' · '.join(sub) or '&nbsp;'}</div></div>")
         return tone, html
 
@@ -645,9 +691,88 @@ class Page:
         parts.append(self.progress_panel())
         parts.append(self.links_panel())
         parts.append(self.lists_panel())
+        parts.append(self.server_panel())
         parts.append(self.reindex_panel())
+        parts.append(self.subscribers_panel())
         parts.append(self.account_panel())
         return "".join(parts)
+
+    def server_panel(self) -> str:
+        store = self.services.server_settings
+        if store is None:
+            return ""
+        current = store.current(self.cfg)
+        rows = []
+        for spec in SERVER_SPECS:
+            value = current[spec.field]
+            source = store.sources.get(spec.field, "default")
+            whence = {"compose": "from the compose file", "saved": "set here", "default": "the default"}[source]
+            if spec.field in store.pending:
+                whence = "<span class=\"warn\">saved, used after a restart</span>"
+            hint = f"<span class=\"hint\">{esc(spec.hint)} " if spec.hint else "<span class=\"hint\">"
+            hint += f"<code>{spec.env}</code>, {whence}{'' if spec.live else '; read at start'}</span>"
+            if spec.kind == "bool":
+                checked = " checked" if value == "true" else ""
+                field = (f"<label class=\"check\"><input type=\"checkbox\" name=\"{spec.field}\"{checked}> "
+                         f"{esc(spec.label)}</label>")
+            elif spec.kind == "choice":
+                options = "".join(f"<option value=\"{v}\"{' selected' if v == value else ''}>{esc(t)}</option>"
+                                  for v, t in spec.choices)
+                field = f"<label>{esc(spec.label)}<select name=\"{spec.field}\">{options}</select></label>"
+            elif spec.kind == "url":
+                field = (f"<label>{esc(spec.label)}<input name=\"{spec.field}\" value=\"{esc(value)}\" "
+                         f"autocomplete=\"off\"{' required' if spec.field == 'ta_url' else ''}></label>")
+            else:
+                step = "1" if spec.kind == "whole" else "any"
+                field = (f"<label>{esc(spec.label)}<input type=\"number\" name=\"{spec.field}\" "
+                         f"value=\"{esc(value)}\" min=\"{spec.low:g}\" max=\"{spec.high:g}\" step=\"{step}\" "
+                         "style=\"width:8em\"></label>")
+            rows.append(f"<div class=\"setting\">{field}{hint}</div>")
+        restart = ""
+        if self.services.restart is not None:
+            restart = ("<form method=\"post\" action=\"actions/restart\" "
+                       "onsubmit=\"return confirm('Restart the coordinator now?')\">"
+                       "<button class=\"quiet\">Restart the coordinator</button></form>")
+        waiting = (f"<p class=\"warn\">{plural(len(store.pending), 'setting')} saved for the next start.</p>"
+                   if store.pending else "")
+        return ("<div class=\"panel\"><h2>Coordinator settings</h2>"
+                "<p>These were the compose file's. A value changed here is kept; a value changed in the compose "
+                "file is taken at the next start. Those read at start are used once the coordinator restarts.</p>"
+                f"{waiting}<form method=\"post\" action=\"settings/server\" class=\"stack\">{''.join(rows)}"
+                "<button>Save</button></form>" + restart +
+                "<p class=\"hint\">The rest stay in the compose file: the container's own (<code>WEB_PORT</code>, "
+                "<code>DATA_DIR</code>, <code>PUID</code>, <code>PGID</code>, <code>TZ</code>) and secrets. Restarting "
+                "needs Docker to start the container again, as <code>restart: unless-stopped</code> does.</p></div>")
+
+    def subscribers_panel(self) -> str:
+        watch = self.services.subscribers
+        if watch is None:
+            return ""
+        now = time.time()
+        tries = watch.tries()
+        rows = []
+        for r in watch.retries()[:10]:
+            name = esc(r["name"] or r["channel_id"])
+            if r["state"] == "waiting":
+                state = f"reindex {r['tries']} of {max(tries, r['tries'])} asked {since_span(r['asked'], now)}"
+            elif r["state"] == "fixed":
+                state = (f"<span class=\"ok\">{(r['after'] or 0):,} subscribers again</span> after "
+                         f"{plural(r['tries'], 'reindex', 'reindexes')}, {since_span(r['updated'], now)}")
+            else:
+                state = (f"<span class=\"bad\">still 0 after {plural(r['tries'], 'reindex', 'reindexes')}</span>, "
+                         f"{since_span(r['updated'], now)}")
+            rows.append(f"<li><b>{name}</b> <span class=\"muted\">(was {r['before']:,})</span>: {state}</li>")
+        listed = f"<ul class=\"plain\">{''.join(rows)}</ul>" if rows else ""
+        error = f"<p class=\"bad\">{esc(watch.state['error'])}</p>" if watch.state["error"] else ""
+        return ("<div class=\"panel\"><h2>Channels that lose their subscribers</h2>"
+                "<p>When a reindex leaves a channel that had more than 10,000 subscribers with 0, YouTube most "
+                "likely gave TubeArchivist no count. The coordinator asks TubeArchivist to reindex the channel "
+                "again after each reindex that still gives 0, up to this many times. 0 turns it off.</p>"
+                "<form method=\"post\" action=\"settings/subscribers\" class=\"row\">"
+                f"<label>Reindexes at most <input type=\"number\" name=\"tries\" min=\"0\" max=\"20\" "
+                f"value=\"{tries}\" style=\"width:5em\"></label><button>Save</button></form>"
+                f"{listed}{error}<p class=\"hint\">TubeArchivist's channels are read every 15 minutes; a reindex "
+                "that hasn't happened 6 hours after it was asked counts as a try.</p></div>")
 
     def reindex_panel(self) -> str:
         reindex = self.services.reindex
@@ -1214,6 +1339,14 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/restarting":
+            self.send_html(self.page.document(
+                "Restarting · Media coordinator",
+                "<div class=\"panel lone\"><h1>Restarting</h1><p>The coordinator stops and Docker starts it again, "
+                "which takes a few seconds. This page goes back to Settings once it's up.</p>"
+                "<p id=\"restarting\" class=\"muted\">Waiting for it…</p></div>",
+                nav=None, main_class="center"))
+            return
         if path == "/healthz":
             ok = self.watcher.summary()["alive"]
             self.send_text(200 if ok else 503, "ok" if ok else "the watcher has stopped moving")
@@ -1411,11 +1544,19 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
                                                                                      "links", "progress", "lists",
                                                                                      "account", "account/playlists",
-                                                                                     "reindex"):
+                                                                                     "reindex", "subscribers",
+                                                                                     "server"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
         if path.startswith("/devices/"):
             self.post_devices(path, form, session_id)
+            return
+        if path == "/actions/restart":
+            if self.page.services.restart is None:
+                self.send_text(404, "Not found")
+                return
+            self.redirect("restarting")
+            threading.Timer(0.5, self.page.services.restart).start()
             return
         if path == "/actions/check":
             self.watcher.request_check()
@@ -1504,7 +1645,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         conns = self.page.services.connections
         services = self.page.services
         flash = None
-        if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex"):
+        if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex", "subscribers",
+                                 "server"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -1603,6 +1745,33 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 changed = services.account.sync_jellyfin(write=services.account.bridge_on())
                 error = services.account.bridge_state["error"]
                 flash = ("bad", error) if error else ("ok", f"Read Jellyfin's playlist places: {plural(changed, 'change')}.")
+        elif what == "server":
+            store = services.server_settings
+            if store is None:
+                flash = ("bad", "These settings aren't kept here.")
+            else:
+                try:
+                    cfg, now_live, waiting = store.save(self.cfg, form)
+                    self.watcher.notify(revised=True)
+                    said = []
+                    if now_live:
+                        said.append("in use now: " + ", ".join(now_live))
+                    if waiting:
+                        said.append("used after a restart: " + ", ".join(waiting))
+                    flash = ("ok", ("Saved; " + "; ".join(said) + ".") if said else "Nothing changed.")
+                except ValueError as err:
+                    flash = ("bad", f"Nothing saved. {err}.")
+        elif what == "subscribers":
+            if services.subscribers is None:
+                flash = ("bad", "The subscriber watch isn't running.")
+            else:
+                try:
+                    tries = int(form.get("tries", "").strip() or "x")
+                    services.subscribers.set_tries(tries)
+                    flash = ("ok", f"Saved: up to {plural(tries, 'reindex', 'reindexes')} each." if tries
+                             else "Saved: off.")
+                except ValueError:
+                    flash = ("bad", "The tries should be a whole number from 0 to 20.")
         elif what == "reindex":
             if services.reindex is None:
                 flash = ("bad", "Reindexing isn't running.")

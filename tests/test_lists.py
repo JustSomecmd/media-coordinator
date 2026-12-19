@@ -146,6 +146,17 @@ class ChannelSizesTest(Fixture):
         with self.assertRaises(ValueError):
             self.lists.channel_sizes("colour")
 
+    def test_by_subscribers(self):
+        self.library(3, [])
+        subs = {"UC0": 500, "UC1": 2_000_000, "UC2": 0}
+        for channel in self.ta.channels:
+            channel["channel_subs"] = subs[channel["channel_id"]]
+        self.lists.read_sizes()
+        answer = self.lists.channel_sizes("subscribers")
+        self.assertEqual([(c["channel_id"], c["subscribers"]) for c in answer["channels"]],
+                         [("UC1", 2_000_000), ("UC0", 500), ("UC2", 0)])
+        self.assertEqual(self.lists.channel_sizes("subscribers", "asc")["channels"][0]["channel_id"], "UC2")
+
     def test_a_removed_scan_counts_them_too(self):
         self.library(45, list(range(40)))                      # more than the search holds: a whole read
         self.lists.check_removed()

@@ -107,8 +107,8 @@ def load() -> Config:
         raise ConfigError(f"ROLE should be coordinator or feeds, not {role!r}")
     ta_url = _url("TA_URL", _env("TA_URL"))
     coordinator_url = _url("COORDINATOR_URL", _env("COORDINATOR_URL"))
-    if role == "coordinator" and not ta_url:
-        raise ConfigError("TA_URL is required, such as http://tubearchivist:8000")
+    # TA_URL may also come from the Settings page since 0.14.0; the coordinator checks it once it has
+    # read what's saved (server_settings).
     if role == "feeds" and not coordinator_url:
         raise ConfigError("COORDINATOR_URL is required for ROLE=feeds, such as http://media-coordinator:8095")
 

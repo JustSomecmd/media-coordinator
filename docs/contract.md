@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.10, extended in coordinator 0.14.0 (2026-12-19):** `GET /api/channels/sizes` takes
+  `sort=subscribers` and gives each channel's `subscribers` (TubeArchivist's `channel_subs`).
+  Nothing else changed.
 - **v0.10 (coordinator 0.13.0, asked for by the user on 2026-12-18):** `GET /api/channels/sizes`
   (feature `channel_sizes`): every channel's downloaded size. Nothing in v0.9 changed.
 - **v0.9 (coordinator 0.11.0):** phase 6, from the Tubedroid chat's note of 2026-12-15.
@@ -697,6 +700,7 @@ GET /api/channels/featured?count=6&videos=10&seed=2026-12-15
 ```
 GET /api/channels/sizes?sort=size&order=desc
 → {"channels": [{"channel_id": "UC…", "name": "…", "media_size": 2800000000, "videos": 4, "duration": 2400.0,
+                 "subscribers": 251000,
                  "channel": {"channel_id": "UC…", "channel_name": "…", "channel_subscribed": true, …}}],
    "total": {"media_size": 812345678901, "videos": 5321, "duration": 1234567.0},
    "indexed": "2026-12-18T10:00:00+00:00"}
@@ -707,8 +711,13 @@ GET /api/channels/sizes?sort=size&order=desc
   `duration` in seconds. A channel with nothing downloaded is listed with 0. `channel` is
   TubeArchivist's own channel object, as `GET /api/channel/` gives it, so apps keep their cards;
   `null` for a channel only its videos name.
-- **`sort`:** `size` (the default), `name`, `videos` or `duration`; **`order`:** `desc` (the
-  default) or `asc`. `total` sums them all.
+- **`sort`:** `size` (the default), `name`, `videos`, `duration` or (0.14.0) `subscribers`;
+  **`order`:** `desc` (the default) or `asc`. `total` sums them all.
+- **`subscribers`** (0.14.0): TubeArchivist's `channel_subs`, the channel's YouTube subscriber
+  count as TubeArchivist read it at its last reindex of the channel; `null` for a channel only
+  its videos name, which sorts last either way. Since 0.14.0 the coordinator also asks
+  TubeArchivist to reindex a channel whose count went from over 10,000 to 0 at a reindex (a
+  setting on its page), so a 0 there is seldom YouTube's word.
 - **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something

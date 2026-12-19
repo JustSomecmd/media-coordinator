@@ -33,12 +33,22 @@ It's Python's standard library only, so the image has no packages of its own to 
 
 ## Settings
 
+Since 0.14.0 most of the coordinator's settings can also be changed on its Settings page
+(*Coordinator settings*): `TA_URL`, `TA_PUBLIC_URL`, `POLL_MINUTES`, `SYNC_MINUTES`, `AUTOSTART`,
+`FOLLOW_TA_TYPES`, `MAX_AGE_DAYS`, `GIVE_UP_HOURS`, `YOUTUBE_API_DAILY_LIMIT`, `BACKUP_HOUR` and
+`BACKUP_KEEP`. At each start, a value that's new in the compose file (the first start, or one
+changed there since) is taken and saved; otherwise the saved value counts, whether the compose file
+gave it before or the page changed it; otherwise the default. So after the first start, the compose
+file's lines for these can go. `TA_URL` and the last two are read at start: the page saves them,
+and its *Restart* button stops the coordinator so Docker starts it again (with
+`restart: unless-stopped`, as in the example). The rest below stay in the compose file.
+
 The coordinator:
 
 | Variable | Default | What it does |
 |---|---|---|
 | `ROLE` | coordinator | `coordinator` or `feeds` |
-| `TA_URL` | (required) | TubeArchivist's address as the coordinator reaches it, such as `http://tubearchivist:8000` |
+| `TA_URL` | (required once) | TubeArchivist's address as the coordinator reaches it, such as `http://tubearchivist:8000` |
 | `TA_TOKEN` | | Optional: an admin's API token, in place of adding it on the Settings page. One saved on the page wins. `TA_TOKEN_FILE` reads it from a file (Docker secrets) |
 | `TA_PUBLIC_URL` | | TubeArchivist's address as your browser opens it, for links on the page |
 | `POLL_MINUTES` | 5 | How often each feed is read |

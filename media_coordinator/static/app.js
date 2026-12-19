@@ -175,3 +175,25 @@
   setInterval(tick, 1000);
   listen();
 })();
+
+// 0.14.0: the restart page goes back to Settings once the coordinator answers again.
+(function () {
+  var note = document.getElementById("restarting");
+  if (!note) return;
+  var tries = 0;
+  function again() {
+    tries += 1;
+    fetch("healthz", {cache: "no-store"}).then(function (r) {
+      if (r.ok) { location.href = "settings"; } else { later(); }
+    }).catch(later);
+  }
+  function later() {
+    if (tries > 60) {
+      note.textContent = "It hasn't come back after a minute and a half. Docker may not start it again on its own " +
+        "(the compose file's restart setting); start it there.";
+      return;
+    }
+    setTimeout(again, 1500);
+  }
+  setTimeout(again, 2500);
+})();

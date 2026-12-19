@@ -31,6 +31,7 @@ import re
 import threading
 import time
 
+from .activity import NO_ACTIVITY
 from .archiver import Archiver, ArchiverError
 from .connections import Connections
 from .db import DB
@@ -356,6 +357,7 @@ class Linker(threading.Thread):
         self.ta = ta
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.work: queue.Queue = queue.Queue()
+        self.activity = NO_ACTIVITY
         self.state: dict = {"jellyfin": {"reading": False, "error": None},
                             "jrwi": {"reading": False, "error": None}}
         self._version = connections.version
@@ -394,7 +396,17 @@ class Linker(threading.Thread):
 
     # -- whole reads -----------------------------------------------------------------------
 
-    def read_jellyfin(self) -> None:
+    def read_jellyfin(self, *args, **kwargs):
+        with self.activity.task("links_jellyfin", "Reading Jellyfin's library for the link table",
+                                result="Read Jellyfin's library for the link table"):
+            return self._read_jellyfin(*args, **kwargs)
+
+    def read_archiver(self, *args, **kwargs):
+        with self.activity.task("links_jrwi", "Reading the archiver's posts for the link table",
+                                result="Read the archiver's posts for the link table"):
+            return self._read_archiver(*args, **kwargs)
+
+    def _read_jellyfin(self) -> None:
         client = self.jellyfin()
         if client is None:
             return
@@ -421,7 +433,7 @@ class Linker(threading.Thread):
         finally:
             state.update(reading=False)
 
-    def read_archiver(self) -> None:
+    def _read_archiver(self) -> None:
         client = self.archiver()
         if client is None:
             return
