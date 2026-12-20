@@ -24,6 +24,7 @@ from .lists import Lists
 from .account import Account
 from .holdings import Holdings
 from .reindex import Reindexer
+from .seen import Seen
 from .subscribers import SubscriberWatch
 from .activity import Activity
 from .server_settings import ServerSettings
@@ -129,8 +130,9 @@ def run_coordinator(cfg: config.Config) -> int:
     holdings = Holdings(db, events, devices, watcher.stopping)
     reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
     subscribers = SubscriberWatch(db, watcher.ta, watcher.stopping, say=watcher.say)
+    seen = Seen(db, events, watcher.ta, watcher.stopping)
     activity = Activity(notify=watcher.notify)
-    for part in (lists, links, reindex, subscribers):
+    for part in (lists, links, reindex, subscribers, seen):
         part.activity = activity
     archiver.on_held = holdings.archiver_event
 
@@ -139,10 +141,11 @@ def run_coordinator(cfg: config.Config) -> int:
         return dict(row) if row is not None else None
     lists.progress_record = progress_record
     events.listen(lists.downloaded)
+    events.listen(seen.downloaded)
     progress.after_ta_write = lambda youtube_id: lists.nudge_watch_later()
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
     services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings,
-                            reindex, subscribers, activity, server_settings)
+                            reindex, subscribers, activity, server_settings, seen)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
     server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass]
@@ -171,7 +174,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker.start()
     backups.start()
     for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex,
-                   subscribers):
+                   subscribers, seen):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)

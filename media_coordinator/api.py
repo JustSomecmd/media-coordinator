@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.11"
+CONTRACT = "0.12"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -126,6 +126,10 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_holdings(path, "GET", device)
+        elif path in ("/api/seen", "/api/seen/channels"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_seen(path, "GET", device)
         elif path in ("/api/settings", "/api/playlist-sessions", "/api/servers"):
             if self.api_device("app") is not None:
                 account = self.page.services.account
@@ -155,6 +159,10 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_holdings(path, "POST", device)
+        elif path == "/api/seen":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_seen(path, "POST", device)
         elif path == "/api/progress/writes":
             device = self.api_device("app")
             if device is not None:
@@ -187,6 +195,32 @@ class ApiMixin:
         self.api_json(200, {"date": day, "items": store.history(day), "days": days})
 
     # holdings (phase 6)
+
+    def api_seen(self, path: str, method: str, device: dict) -> None:
+        seen = self.page.services.seen
+        if seen is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        if path == "/api/seen/channels":
+            self.api_json(200, seen.channels())
+            return
+        if method == "GET":
+            ids = [v.strip() for v in (self.query().get("youtube_ids") or self.query().get("youtube_id") or "").split(",")
+                   if v.strip()]
+            if len(ids) > 500:
+                self.api_error(400, "bad_request", "At most 500 at once")
+                return
+            self.api_json(200, seen.which(ids))
+            return
+        body = self.read_json()
+        ids = body.get("youtube_ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(v, str) and 0 < len(v) <= 64 for v in ids):
+            self.api_error(400, "bad_request", "Send {\"youtube_ids\": [\"...\"]}")
+            return
+        if len(ids) > 500:
+            self.api_error(400, "bad_request", "At most 500 at once")
+            return
+        self.api_json(200, seen.opened(ids, device["name"]))
 
     def api_holdings(self, path: str, method: str, device: dict) -> None:
         holdings = self.page.services.holdings

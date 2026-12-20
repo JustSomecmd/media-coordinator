@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.11)
+# media-coordinator API contract (v0.12)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.12 (coordinator 0.16.0, from the Tubedroid chat's note of 2026-12-20, asked for by the
+  user):** seen videos (feature `seen_videos`): `POST /api/seen`, `GET /api/seen`,
+  `GET /api/seen/channels` and the event `seen_changed`. Nothing in v0.11 changed.
 - **v0.11 (coordinator 0.15.0, asked for by the user on 2026-12-20):** `GET /api/history`
   (feature `history`): what was watched on a day, in the order first played. Nothing in v0.10
   changed.
@@ -122,6 +125,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
 | `GET /api/history?date=2026-12-20` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). |
+| `POST /api/seen` | `app` | (v0.12) These videos' pages were opened (Seen videos, below). |
+| `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
+| `GET /api/seen/channels` | `app` | (v0.12) Each channel's unseen count, in one request. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
 | `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
@@ -171,6 +177,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     since v0.5 the `progress_writes_changed` event;
   - `progress_compare` (v0.6): `POST /api/progress/writes`;
   - `history` (v0.11): `GET /api/history`;
+  - `seen_videos` (v0.12): `/api/seen`, `/api/seen/channels` and the `seen_changed` event.
+    Listed while the coordinator has a TubeArchivist token;
   - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
     coordinator has a TubeArchivist token;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
@@ -753,6 +761,44 @@ GET /api/channels/sizes?sort=size&order=desc
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something
   (several downloads read once), and with any whole read of Removed from YouTube. A deleted video
   counts until the next read. `indexed` is when the last read ended, or `null` before the first.
+
+### Seen videos (v0.12)
+
+A video is seen once its video page has been opened in an app on any device. Playing it or
+marking it watched doesn't count (the user's choice). Kept per account, so every device's
+badges agree.
+
+```
+POST /api/seen  {"youtube_ids": ["dQw4w9WgXcQ"]}
+→ {"new": 1}
+
+GET /api/seen/channels
+→ {"since": "2026-12-20T15:00:00+00:00", "indexed": "2026-12-20T15:10:00+00:00", "unseen": 4,
+   "channels": [{"channel_id": "UC…", "unseen": 3}, {"channel_id": "UC…", "unseen": 1}]}
+
+GET /api/seen?youtube_ids=a,b
+→ {"seen": ["a"], "unseen": ["b"]}
+```
+
+- **`since`:** set when the feature first starts. Every video downloaded before it counts as seen,
+  so the first start marks everything already there as seen. The coordinator's Settings page has
+  "Mark everything seen", which sets it to now again and clears the list (a `seen_changed` event
+  then carries each channel's new count of 0).
+- **`POST /api/seen`:** sent as a video page opens. Up to 500 IDs; safe to send twice, and to send
+  later from an offline queue. `new` is how many weren't seen yet. The device comes from the token.
+- **`GET /api/seen/channels`:** every channel with unseen videos (none left out but those with 0),
+  most first, counted from TubeArchivist's downloads after `since` less the seen ones. `unseen` is
+  the total. `indexed` is when TubeArchivist's downloads were last read (`null` before the first
+  read): every 10 minutes, and 30 seconds after the coordinator sees a download, so a new download
+  shows within about a minute and a deleted one drops out at the next read.
+- **`GET /api/seen?youtube_ids=`** (up to 500): a video is seen if a device opened it, or if it
+  isn't a download after `since` (older, or not on the server).
+- **`seen_changed` event** (kept and numbered): `data: {"youtube_ids": [...], "device": "Pixel",
+  "channels": [{"channel_id": "UC…", "unseen": 2}]}`, when a device opens videos that changed a
+  count (with the IDs, at most 200, and the device), and when a read of TubeArchivist changes a
+  channel's count (`youtube_ids` empty, `device` `null`). `channels` carries those channels' new
+  counts, at most 40; an app that needs more asks `GET /api/seen/channels`. Opening a video that
+  was already seen, or isn't a new download, tells nothing.
 
 ### The account (v0.8)
 

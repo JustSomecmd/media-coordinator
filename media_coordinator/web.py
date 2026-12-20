@@ -225,8 +225,9 @@ class Services:
 
     def __init__(self, connections: Connections, jellyfin=None, archiver=None, ntfy=None, links=None,
                  push=None, progress=None, lists=None, account=None, holdings=None, reindex=None,
-                 subscribers=None, activity=None, settings=None):
+                 subscribers=None, activity=None, settings=None, seen=None):
         self.connections = connections
+        self.seen = seen
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -252,6 +253,8 @@ class Services:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes"]
+            if self.seen is not None:
+                extra += ["seen_videos"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.holdings is not None:
@@ -695,6 +698,7 @@ class Page:
         parts.append(self.lists_panel())
         parts.append(self.server_panel())
         parts.append(self.reindex_panel())
+        parts.append(self.seen_panel())
         parts.append(self.subscribers_panel())
         parts.append(self.account_panel())
         return "".join(parts)
@@ -775,6 +779,30 @@ class Page:
                 f"value=\"{tries}\" style=\"width:5em\"></label><button>Save</button></form>"
                 f"{listed}{error}<p class=\"hint\">TubeArchivist's channels are read every 15 minutes; a reindex "
                 "that hasn't happened 6 hours after it was asked counts as a try.</p></div>")
+
+    def seen_panel(self) -> str:
+        seen = self.services.seen
+        if seen is None:
+            return ""
+        now = time.time()
+        counts = seen.channels()
+        indexed = seen.indexed()
+        since = seen.since()
+        opened = seen.db.one("SELECT COUNT(*) AS n FROM seen_videos")["n"]
+        line = (f"{plural(counts['unseen'], 'unseen video')} in {plural(len(counts['channels']), 'channel')}, "
+                f"{plural(opened, 'video')} opened on a device. ")
+        line += f"Counted {esc(ago(indexed, now))}." if indexed else "Not counted yet."
+        if seen.state["error"]:
+            line += f" <span class=\"bad\">{esc(seen.state['error'])}</span>"
+        return ("<div class=\"panel\"><h2>Seen videos</h2>"
+                "<p>A video counts as seen once its page has been opened in an app on any device. Playing it or "
+                "marking it watched doesn't count. Everything downloaded before "
+                f"<b>{esc(time.strftime('%Y-%m-%d %H:%M', time.localtime(since)))}</b> counts as seen.</p>"
+                f"<p>{line}</p>"
+                "<form method=\"post\" action=\"settings/seen\"><input type=\"hidden\" name=\"mark_all\" value=\"1\">"
+                "<button>Mark everything seen</button></form>"
+                "<p class=\"hint\">Starts over from now: every video already downloaded counts as seen, and "
+                "the apps' channel badges go back to nothing new.</p></div>")
 
     def reindex_panel(self) -> str:
         reindex = self.services.reindex
@@ -1546,7 +1574,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
                                                                                      "links", "progress", "lists",
                                                                                      "account", "account/playlists",
-                                                                                     "reindex", "subscribers",
+                                                                                     "reindex", "subscribers", "seen",
                                                                                      "server"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
@@ -1648,7 +1676,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         services = self.page.services
         flash = None
         if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex", "subscribers",
-                                 "server"):
+                                 "server", "seen"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -1774,6 +1802,12 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                              else "Saved: off.")
                 except ValueError:
                     flash = ("bad", "The tries should be a whole number from 0 to 20.")
+        elif what == "seen":
+            if services.seen is None:
+                flash = ("bad", "Seen videos aren't kept here.")
+            elif form.get("mark_all"):
+                services.seen.mark_all()
+                flash = ("ok", "Every video downloaded until now counts as seen.")
         elif what == "reindex":
             if services.reindex is None:
                 flash = ("bad", "Reindexing isn't running.")
