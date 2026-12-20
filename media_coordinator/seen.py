@@ -280,6 +280,7 @@ class Seen(threading.Thread):
             if full:
                 self.db.set_meta("seen_read", str(self.clock()))
             after = self.counts()
+        self.note_newest(found)
         if full:
             self.check_unmarked(set(found))
         first = self.db.get_meta("seen_told")
@@ -288,6 +289,21 @@ class Seen(threading.Thread):
         if changed and first:
             self.tell([], None, sorted(changed))
         return added
+
+    def note_newest(self, found: dict[str, tuple[str | None, float]]) -> None:
+        """Each channel's newest download into the apps' channel list (0.19.0), so it's fresh within
+        the minute rather than at the list's next whole read."""
+        newest: dict[str, float] = {}
+        for channel_id, when in found.values():
+            if channel_id and when > newest.get(channel_id, 0.0):
+                newest[channel_id] = when
+        if not newest:
+            return
+        if "newest" not in {r[1] for r in self.db.all("PRAGMA table_info(channel_sizes)")}:
+            return
+        self.db.connect().executemany(
+            "UPDATE channel_sizes SET newest=? WHERE channel_id=? AND (newest IS NULL OR newest < ?)",
+            [(when, channel_id, when) for channel_id, when in newest.items()])
 
     def check_unmarked(self, downloads: set[str]) -> None:
         """Older videos marked unseen: dropped once TubeArchivist no longer has them."""

@@ -114,6 +114,8 @@ class Lists(threading.Thread):
         conn.executescript(SCHEMA)
         if "subscribers" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
             conn.execute("ALTER TABLE channel_sizes ADD COLUMN subscribers INTEGER")   # 0.14.0
+        if "newest" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
+            conn.execute("ALTER TABLE channel_sizes ADD COLUMN newest REAL")           # 0.19.0
 
     # -- Removed from YouTube --------------------------------------------------------------
 
@@ -148,12 +150,15 @@ class Lists(threading.Thread):
         channel_id, _ = _channel(video)
         if not channel_id:
             return
-        held = sizes.setdefault(channel_id, [0, 0, 0.0])
+        held = sizes.setdefault(channel_id, [0, 0, 0.0, None])
         size = video.get("media_size")
         held[0] += int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0
         held[1] += 1
         duration = (video.get("player") or {}).get("duration")
         held[2] += float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
+        when = video.get("date_downloaded")
+        if isinstance(when, (int, float)) and not isinstance(when, bool) and (held[3] is None or when > held[3]):
+            held[3] = float(when)
 
     def _each_video(self, take) -> None:
         """Every video TubeArchivist has, page by page, newest first; channel by channel past its
@@ -210,14 +215,14 @@ class Lists(threading.Thread):
             conn.execute("DELETE FROM channel_sizes")
             for channel_id in set(channels) | set(sizes):
                 channel = channels.get(channel_id)
-                size, videos, duration = sizes.get(channel_id, (0, 0, 0.0))
+                size, videos, duration, newest = sizes.get(channel_id, (0, 0, 0.0, None))
                 name = (channel or {}).get("channel_name")
                 subs = (channel or {}).get("channel_subs")
                 subs = subs if isinstance(subs, int) and not isinstance(subs, bool) else None
                 conn.execute("INSERT INTO channel_sizes(channel_id, name, channel, media_size, videos, duration, "
-                             "subscribers) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                             "subscribers, newest) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                              (channel_id, name, json.dumps(channel, separators=(",", ":")) if channel else None,
-                              size, videos, duration, subs))
+                              size, videos, duration, subs, newest))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -226,9 +231,9 @@ class Lists(threading.Thread):
 
     def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
-                  "duration": "duration", "subscribers": "subscribers"}.get(sort)
+                  "duration": "duration", "subscribers": "subscribers", "newest": "newest"}.get(sort)
         if column is None or order not in ("asc", "desc"):
-            raise ValueError("sort is size, name, videos, duration or subscribers; order asc or desc")
+            raise ValueError("sort is size, name, videos, duration, subscribers or newest; order asc or desc")
         # While TubeArchivist says 0, the last count above 0 the coordinator read, marked as kept
         # (0.18.0): TubeArchivist's API can't be given a count.
         kept = self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_subscribers'") \
@@ -250,6 +255,7 @@ class Lists(threading.Thread):
             entry = {"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
                      "videos": r["videos"], "duration": r["duration"], "subscribers": r["shown"],
                      "subscribers_kept": bool(r["kept"]),
+                     "newest_download": int(r["newest"]) if r["newest"] is not None else None,
                      "channel": json.loads(r["channel"]) if r["channel"] else None}
             if r["kept"]:
                 entry["subscribers_as_of"] = iso(float(r["kept_at"]))

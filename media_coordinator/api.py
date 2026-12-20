@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.13"
+CONTRACT = "0.14"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -192,7 +192,12 @@ class ApiMixin:
             self.api_error(400, "bad_request", "date should be like 2026-12-20")
             return
         days = [r["day"] for r in store.db.all("SELECT DISTINCT day FROM watch_history ORDER BY day DESC")]
-        self.api_json(200, {"date": day, "items": store.history(day), "days": days})
+        items = store.history(day)
+        videos = self.video_objects([item["youtube_id"] for item in items if item["kind"] == "youtube"])
+        if videos:
+            items = [{**item, "video": videos[item["youtube_id"]]}
+                     if item["kind"] == "youtube" and videos.get(item.get("youtube_id")) else item for item in items]
+        self.api_json(200, {"date": day, "items": items, "days": days})
 
     # holdings (phase 6)
 
@@ -520,7 +525,27 @@ class ApiMixin:
         except ValueError:
             self.api_error(400, "bad_request", "limit should be a number")
             return
-        self.api_json(200, {"items": hub.store.continue_watching(limit)})
+        items = hub.store.continue_watching(limit)
+        videos = self.video_objects([item["youtube_id"] for item in items])
+        if videos is not None:
+            # with video=1 (0.19.0): TubeArchivist's video on each, and those it no longer has left out
+            kept = []
+            for item in items:
+                if item["youtube_id"] not in videos:
+                    kept.append(item)            # couldn't be looked up: as before, without a video
+                elif videos[item["youtube_id"]] is not None:
+                    kept.append({**item, "video": videos[item["youtube_id"]]})
+            items = kept
+        self.api_json(200, {"items": items})
+
+    def video_objects(self, youtube_ids: list[str]) -> dict | None:
+        """With `video=1` and the feature on: TubeArchivist's video for each ID (None: it hasn't
+        got it; left out: it couldn't be asked). Otherwise None."""
+        lookup = self.page.services.videos
+        if (self.query().get("video") or "") not in ("1", "true") or lookup is None \
+                or not self.watcher.ta.has_token() or not youtube_ids:
+            return None
+        return lookup.get_many(youtube_ids)
 
     # UnifiedPush
 

@@ -25,6 +25,7 @@ from .account import Account
 from .holdings import Holdings
 from .reindex import Reindexer
 from .seen import Seen
+from .videos import VideoLookup
 from .subscribers import SubscriberWatch
 from .activity import Activity
 from .server_settings import ServerSettings
@@ -146,6 +147,7 @@ def run_coordinator(cfg: config.Config) -> int:
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)
     services = web.Services(connections, follower, archiver, ntfy, links, pusher, progress, lists, account, holdings,
                             reindex, subscribers, activity, server_settings, seen)
+    services.videos = VideoLookup(watcher.ta, db)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
     server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass]

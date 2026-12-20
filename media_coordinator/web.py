@@ -228,6 +228,7 @@ class Services:
                  subscribers=None, activity=None, settings=None, seen=None):
         self.connections = connections
         self.seen = seen
+        self.videos = None   # VideoLookup (0.19.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -255,6 +256,8 @@ class Services:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes"]
             if self.seen is not None:
                 extra += ["seen_videos", "seen_unmark"]
+            if self.videos is not None and self.progress is not None:
+                extra += ["video_objects"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.holdings is not None:

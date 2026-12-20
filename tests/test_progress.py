@@ -617,6 +617,28 @@ class ApiTest(Fixture):
         self.assertEqual(self.call("GET", "/api/progress?since=yesterday")[0], 400)
         self.assertEqual([i["youtube_id"] for i in self.call("GET", "/api/continue")[1]["items"]], [Y2])
 
+    def test_video_objects_with_continue_and_history(self):
+        """0.19.0: with video=1, TubeArchivist's video on each entry; ones it no longer has left out."""
+        from media_coordinator.videos import VideoLookup
+        self.server.RequestHandlerClass.page.services.videos = VideoLookup(self.watcher.ta, self.db)
+        self.assertIn("video_objects", self.call("GET", "/api/ping")[1]["features"])
+        gone = "Gone0000001"
+        self.call("PUT", "/api/progress", {"youtube_id": gone, "position": 30, "duration": 600})
+        self.call("PUT", "/api/progress", {"youtube_id": Y2, "position": 61.5, "duration": 600})
+        plain = self.call("GET", "/api/continue")[1]["items"]
+        self.assertEqual([(i["youtube_id"], "video" in i) for i in plain], [(Y2, False), (gone, False)])
+        items = self.call("GET", "/api/continue?video=1")[1]["items"]
+        self.assertEqual([i["youtube_id"] for i in items], [Y2])
+        self.assertEqual(items[0]["video"]["title"], "A video")
+        self.assertEqual(items[0]["video"]["player"]["position"], 61.5)   # the coordinator's place
+        asked = len(self.ta.requests)
+        self.call("GET", "/api/continue?video=1")                         # kept: TubeArchivist not asked
+        self.assertEqual(len(self.ta.requests), asked)
+        history = self.call("GET", "/api/history?video=1")[1]["items"]
+        by_id = {i["youtube_id"]: i for i in history}
+        self.assertEqual(by_id[Y2]["video"]["title"], "A video")
+        self.assertNotIn("video", by_id[gone])                            # history keeps it, without one
+
     def test_on_the_stream(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.request("GET", "/api/stream", headers={"Authorization": f"Bearer {self.token}"})

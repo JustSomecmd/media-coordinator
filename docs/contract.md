@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.13)
+# media-coordinator API contract (v0.14)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.14 (coordinator 0.19.0, from the Tubedroid chat's note of 2026-12-20 after its optimization
+  pass):** `newest_download` on each channel of `GET /api/channels/sizes`, and `sort=newest`;
+  with `video=1`, TubeArchivist's video object on the entries of `GET /api/continue` and
+  `GET /api/history` (feature `video_objects`). Nothing in v0.13 changed: without `video=1` both
+  answer as before.
 - **v0.13, extended in coordinator 0.18.0 (2026-12-20, asked for by the user):**
   `GET /api/channels/sizes` gives a channel's last subscriber count above 0 while TubeArchivist
   says 0, with `subscribers_kept` and `subscribers_as_of`. Nothing else changed.
@@ -129,8 +134,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `PUT /api/progress` | `app` | (v0.4) A save: a place in a TubeArchivist video or a Jellyfin item (Progress, below). |
 | `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
-| `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
-| `GET /api/history?date=2026-12-20` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). |
+| `GET /api/continue?limit=12&video=1` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. `video=1` (v0.14): with TubeArchivist's video on each. |
+| `GET /api/history?date=2026-12-20&video=1` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). `video=1` (v0.14): with TubeArchivist's video on its videos. |
 | `POST /api/seen` | `app` | (v0.12) These videos' pages were opened (Seen videos, below). |
 | `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
 | `GET /api/seen/channels` | `app` | (v0.12) Each channel's unseen count, in one request. |
@@ -187,6 +192,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `seen_videos` (v0.12): `/api/seen`, `/api/seen/channels` and the `seen_changed` event.
     Listed while the coordinator has a TubeArchivist token;
   - `seen_unmark` (v0.13): `POST /api/seen/unseen`. Listed with `seen_videos`;
+  - `video_objects` (v0.14): `video=1` on `GET /api/continue` and `GET /api/history`. Listed
+    while the coordinator has a TubeArchivist token;
   - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
     coordinator has a TubeArchivist token;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
@@ -494,6 +501,15 @@ PUT /api/progress
   for what it's playing, can say so ("another device saved newer"). An app that was away
   reads `GET /api/progress` for what it needs.
 
+**TubeArchivist's video on the entries (v0.14, feature `video_objects`):** with `video=1`,
+`GET /api/continue` and `GET /api/history` put TubeArchivist's own video object, as
+`GET /api/video/<id>/` gives it, on each TubeArchivist video as `video`, so an app draws its cards
+without asking TubeArchivist for each. The coordinator asks TubeArchivist four at once (at most 60
+for one answer) and keeps each answer 3 minutes. The coordinator's own place and watched mark are
+laid over the video's `player`. In Continue watching, a video TubeArchivist no longer has is left
+out; in the watch history it stays, without `video`. An entry whose video couldn't be asked
+(TubeArchivist unreachable) comes as before, without `video`, so an app looks that one up itself.
+
 **What was watched each day (v0.11):**
 
 ```
@@ -757,7 +773,12 @@ GET /api/channels/sizes?sort=size&order=desc
   `duration` in seconds. A channel with nothing downloaded is listed with 0. `channel` is
   TubeArchivist's own channel object, as `GET /api/channel/` gives it, so apps keep their cards;
   `null` for a channel only its videos name.
-- **`sort`:** `size` (the default), `name`, `videos`, `duration` or (0.14.0) `subscribers`;
+- **`newest_download`** (v0.14): when the channel's newest video was downloaded (TubeArchivist's
+  `date_downloaded`, seconds since 1970), `null` with nothing downloaded. Set at each whole read,
+  and kept fresh between them by the coordinator's minute's look at TubeArchivist's newest
+  downloads (a channel that's new to TubeArchivist gets it at the next whole read).
+- **`sort`:** `size` (the default), `name`, `videos`, `duration`, (0.14.0) `subscribers` or
+  (v0.14) `newest`;
   **`order`:** `desc` (the default) or `asc`. `total` sums them all.
 - **`subscribers`** (0.14.0): TubeArchivist's `channel_subs`, the channel's YouTube subscriber
   count as TubeArchivist read it at its last reindex of the channel; `null` for a channel only

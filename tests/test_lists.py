@@ -182,6 +182,22 @@ class ChannelSizesTest(Fixture):
         first = self.lists.channel_sizes("subscribers")["channels"][0]
         self.assertEqual((first["subscribers"], first["subscribers_kept"]), (1_900_000, False))
 
+    def test_each_channels_newest_download(self):
+        """0.19.0: newest_download on each channel, and sort=newest."""
+        self.library(3, [])
+        self.ta.add_channel("UCnone", "Nothing downloaded")
+        for n, video in enumerate(self.ta.videos.values()):
+            video["date_downloaded"] = 1_800_000_000 + n * 100   # vid00000002 (UC2) newest
+        self.lists.read_sizes()
+        answer = self.lists.channel_sizes("newest")
+        self.assertEqual([(c["channel_id"], c["newest_download"]) for c in answer["channels"]],
+                         [("UC2", 1_800_000_200), ("UC1", 1_800_000_100), ("UC0", 1_800_000_000), ("UCnone", None)])
+        from media_coordinator.seen import Seen
+        seen = Seen(self.db, self.events, self.lists.ta, threading.Event(), clock=lambda: 1_799_999_000.0)
+        self.ta.add_video("vid99999999", channel_id="UC0", downloaded=1_800_000_900)
+        seen.read(full=False)                                 # the minute's look keeps it fresh
+        self.assertEqual(self.lists.channel_sizes("newest")["channels"][0]["channel_id"], "UC0")
+
     def test_a_removed_scan_counts_them_too(self):
         self.library(45, list(range(40)))                      # more than the search holds: a whole read
         self.lists.check_removed()
@@ -297,7 +313,7 @@ class ApiTest(Fixture):
     def test_the_lists(self):
         self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.13")
+        self.assertEqual(ping["contract"], "0.14")
         for name in ("removed_list", "watch_later", "featured_channels", "channel_sizes"):
             self.assertIn(name, ping["features"])
         self.library(6, [4])
