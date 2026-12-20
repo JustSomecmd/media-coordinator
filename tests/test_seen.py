@@ -131,6 +131,16 @@ class SeenTest(Fixture):
         self.seen.mark_all()
         self.assertEqual(self.seen.channels()["channels"], [])
 
+    def test_a_download_tubearchivist_made_itself_is_noticed(self):
+        self.ta.add_video("new00000001", downloaded=int(START + 100), channel_id="UCa")
+        self.assertFalse(self.seen.newest_changed())       # the first look only notes it
+        self.assertFalse(self.seen.newest_changed())
+        self.ta.add_video("new00000002", downloaded=int(START + 200), channel_id="UCa")
+        self.assertTrue(self.seen.newest_changed())
+        self.assertFalse(self.seen.newest_changed())
+        del self.ta.videos["new00000002"]                  # the newest deleted: a change too
+        self.assertTrue(self.seen.newest_changed())
+
     def test_the_start_is_kept_across_restarts(self):
         again = Seen(self.db, self.events, self.seen.ta, self.stopping, clock=lambda: START + 5000)
         self.assertEqual(again.since(), START)

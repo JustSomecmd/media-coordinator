@@ -9,8 +9,9 @@ the account's list is kept here, so every device's badges agree.
   can set it to now again ("mark everything seen"), which also clears the list.
 - **Unseen per channel:** the downloads after `since` (TubeArchivist's own list newest first,
   `GET /api/video/?sort=downloaded`, `date_downloaded`) less the seen ones. Read whole every
-  10 minutes and 30 seconds after TubeArchivist downloads something, so a deleted video drops out
-  at the next read.
+  10 minutes, so a deleted video drops out at the next read, and at once when TubeArchivist's
+  newest download changes (0.17.1): its first page is looked at every minute, which catches
+  downloads TubeArchivist does by itself as well as those the coordinator queued.
 - **`seen_changed` event:** when a device opens unseen videos, and when a read changes a channel's
   count, with the channels' new counts.
 - **Unseen again (0.17.0, the Tubedroid chat's note of 2026-12-20):** `POST /api/seen/unseen` takes
@@ -59,6 +60,7 @@ CANDIDATES = ("(SELECT youtube_id, channel_id FROM seen_downloads UNION "
 
 READ_EVERY = 600.0
 READ_AFTER_DOWNLOAD = 30.0
+NEWEST_EVERY = 60.0          # a look at TubeArchivist's newest download
 PAGES_MAX = 400
 POST_MAX = 500
 EVENT_IDS_MAX = 200          # so an event fits UnifiedPush's 4 KB with its channels
@@ -264,6 +266,21 @@ class Seen(threading.Thread):
             if gone:
                 self.db.execute("DELETE FROM seen_unmarked WHERE youtube_id=?", (row["youtube_id"],))
 
+    def newest_changed(self) -> bool:
+        """One page of TubeArchivist's videos, newest downloaded first: has its newest changed since
+        the last look? The first look only notes it (the read at the start covers it)."""
+        data, _ = self.ta.video_page(1, sort="downloaded", order="desc")
+        newest = ""
+        for video in data:
+            if isinstance(video.get("date_downloaded"), (int, float)):
+                newest = f"{video['date_downloaded']}:{video.get('youtube_id') or ''}"
+                break
+        held = self.db.get_meta("seen_newest")
+        if held == newest:
+            return False
+        self.db.set_meta("seen_newest", newest)
+        return held is not None
+
     def downloaded(self, event: dict) -> None:
         """An events listener: a new download is unseen; read again shortly."""
         if event.get("type") == "video_downloaded":
@@ -271,7 +288,17 @@ class Seen(threading.Thread):
             self.wake.set()
 
     def run(self) -> None:
+        next_look = time.monotonic() + NEWEST_EVERY
         while not self.stopping.is_set():
+            if time.monotonic() >= next_look and self.ta.has_token():
+                next_look = time.monotonic() + NEWEST_EVERY
+                try:
+                    if self.newest_changed():
+                        self.next_read = 0.0
+                except TAError as err:
+                    log.info("Seen videos: newest download: %s", err)
+                except Exception:  # noqa: BLE001
+                    log.exception("Seen videos: newest download went wrong")
             if time.monotonic() >= self.next_read and self.ta.has_token():
                 self.next_read = time.monotonic() + READ_EVERY
                 try:
@@ -282,5 +309,5 @@ class Seen(threading.Thread):
                     log.info("Seen videos: %s", err)
                 except Exception:  # noqa: BLE001 - keep the thread going
                     log.exception("Seen videos went wrong")
-            self.wake.wait(max(1.0, min(60.0, self.next_read - time.monotonic())))
+            self.wake.wait(max(1.0, min(next_look, self.next_read) - time.monotonic()))
             self.wake.clear()
