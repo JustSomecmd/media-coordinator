@@ -50,6 +50,15 @@ from .links import LinkIndex, YOUTUBE_ID, post_row
 log = logging.getLogger("media_coordinator")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_history (
+    day TEXT NOT NULL,          -- the coordinator's local date of the play
+    kind TEXT NOT NULL,         -- youtube, jellyfin or jrwi
+    key TEXT NOT NULL,          -- the YouTube ID, the Jellyfin item, or the archiver's item
+    first_at REAL NOT NULL,     -- the first play that day
+    last_at REAL NOT NULL,
+    device TEXT,                -- the device of that first play
+    PRIMARY KEY (day, kind, key)
+);
 CREATE TABLE IF NOT EXISTS progress (
     kind TEXT NOT NULL,
     key TEXT NOT NULL,
@@ -94,6 +103,7 @@ CREATE INDEX IF NOT EXISTS client_writes_at ON client_writes(at);
 WRITE_COLUMNS = (("place", "REAL"), ("sent", "REAL"), ("watched", "INTEGER"),
                  ("jf_place", "REAL"), ("jf_played", "INTEGER"))   # 0.8.4: Jellyfin read back
 CLIENT_TARGETS = ("tubearchivist", "jellyfin", "archiver")
+HISTORY_DAYS = 30                  # (0.15.0) days of watch history kept
 LOG_DAYS = 30                      # how long the coordinator's writes and the apps' are kept
 LOG_ROWS = 100_000
 
@@ -248,6 +258,30 @@ class ProgressStore:
                          None if watched is None else int(watched), jf_place,
                          None if jf_played is None else int(jf_played)))
         self.trim("progress_writes")
+
+    # -- what was watched each day (0.15.0) ---------------------------------------------------
+
+    def note_played(self, kind: str, key: str, at: float, device: str | None) -> None:
+        """A play of a video or episode at a time: kept once a day, with the day's first play's time."""
+        day = time.strftime("%Y-%m-%d", time.localtime(at))
+        self.db.execute("INSERT INTO watch_history(day, kind, key, first_at, last_at, device) VALUES(?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(day, kind, key) DO UPDATE SET "
+                        "device=CASE WHEN excluded.first_at < first_at THEN excluded.device ELSE device END, "
+                        "first_at=MIN(first_at, excluded.first_at), last_at=MAX(last_at, excluded.last_at)",
+                        (day, kind, key, at, at, device))
+        self.db.execute("DELETE FROM watch_history WHERE day < ?",
+                        (time.strftime("%Y-%m-%d", time.localtime(self.clock() - HISTORY_DAYS * 86400)),))
+
+    def history(self, day: str) -> list[dict]:
+        rows = self.db.all("SELECT * FROM watch_history WHERE day=? ORDER BY first_at, kind, key", (day,))
+        out = []
+        for row in rows:
+            entry = {"kind": row["kind"], "first_played": iso(row["first_at"]), "last_played": iso(row["last_at"]),
+                     "device": row["device"]}
+            entry[{"youtube": "youtube_id", "jellyfin": "jellyfin_id", "jrwi": "jrwi_item"}[row["kind"]]] = (
+                int(row["key"]) if row["kind"] == "jrwi" else row["key"])
+            out.append(entry)
+        return out
 
     def trim(self, table: str) -> None:
         self.db.execute(f"DELETE FROM {table} WHERE at < ?", (self.clock() - LOG_DAYS * 86400,))
@@ -407,10 +441,15 @@ class Progress(threading.Thread):
         if duration is None:
             old = self.store.row(kind, key)
             duration = old["duration"] if old is not None else None
+        old = self.store.row(kind, key)
+        mark_only = body.get("finished") is not None and old is not None and \
+            abs(float(position) - (old["position"] or 0)) < 1    # a watched button, not a play
         if finished is None:
             finished = bool(is_watched(float(position), duration, self.watched_left()))
         record, changed = self.store.save(kind, key, float(position), duration, finished, updated_at,
                                           device["name"], player, "app")
+        if not mark_only:
+            self.played(kind, key, updated_at or self.clock(), device["name"])
         if changed:
             self.note_save(key, device["name"], player, record["position"], record["finished"])
         if changed and kind == "youtube":
@@ -488,6 +527,8 @@ class Progress(threading.Thread):
             return  # the coordinator's own save, back again
         finished = bool(item.get("finished"))
         place = item.get("position")
+        if isinstance(place, (int, float)) and place > 0:
+            self.played("jrwi", str(item_id), parse_time(stamp) or self.clock(), item.get("device"))
         self.note_save(f"archive {item_id}", f"{item.get('device') or 'The archive'}, in the archive",
                        item.get("player"), float(place) if isinstance(place, (int, float)) else 0.0, finished)
         done_youtube: set[str] = set()
@@ -644,6 +685,7 @@ class Progress(threading.Thread):
                 # TubeArchivist with the archive's rule (the archive's answer comes back as the
                 # coordinator's own save, which isn't copied again).
                 self.note_save(f"archive post {jrwi_post}", "Jellyfin", None, position, False)
+                self.played("youtube", row["youtube_id"], stamp, "Jellyfin")
                 body = {"position": position, "updated_at": iso(stamp), "device": DEVICE}
                 if before[1] and ticks == 0:
                     body["finished"] = False  # marked unplayed in Jellyfin
@@ -660,10 +702,25 @@ class Progress(threading.Thread):
                 position = duration or position
             record, changed = self.store.save(kind, key, position, duration, finished, stamp, "Jellyfin", None,
                                               "jellyfin")
+            if changed and not (played and ticks == 0):
+                self.played(kind, key, stamp, "Jellyfin")
             if changed:
                 self.note_save(key, "Jellyfin", None, record["position"], record["finished"])
             if changed and kind == "youtube":
                 self.plan_youtube(key, record, skip_jellyfin=item_id)
+
+    def played(self, kind: str, key: str, at: float, device: str | None) -> None:
+        """Into the day's watch history. A JRWI episode's video counts as its episode, so one played
+        both ways is listed once."""
+        if kind == "youtube":
+            row = self.links.db.one("SELECT item_id FROM jrwi_posts WHERE youtube_id=? AND item_id IS NOT NULL "
+                                    "LIMIT 1", (key,))
+            if row is not None:
+                kind, key = "jrwi", str(row["item_id"])
+        try:
+            self.store.note_played(kind, key, at, device)
+        except Exception:  # noqa: BLE001 - history is a nicety; a play is never lost over it
+            log.exception("Noting a play in the watch history went wrong")
 
     def jrwi_post_for(self, youtube_id: str) -> int | None:
         """The archive's post for a YouTube video: the episode's YouTube post, else a members-only

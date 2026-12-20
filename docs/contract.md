@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.10)
+# media-coordinator API contract (v0.11)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.11 (coordinator 0.15.0, asked for by the user on 2026-12-20):** `GET /api/history`
+  (feature `history`): what was watched on a day, in the order first played. Nothing in v0.10
+  changed.
 - **v0.10, extended in coordinator 0.14.0 (2026-12-19):** `GET /api/channels/sizes` takes
   `sort=subscribers` and gives each channel's `subscribers` (TubeArchivist's `channel_subs`).
   Nothing else changed.
@@ -118,6 +121,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. |
+| `GET /api/history?date=2026-12-20` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
 | `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
@@ -166,6 +170,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `progress` (v0.4): `/api/progress`, `/api/continue`, the stream's `progress` messages, and
     since v0.5 the `progress_writes_changed` event;
   - `progress_compare` (v0.6): `POST /api/progress/writes`;
+  - `history` (v0.11): `GET /api/history`;
   - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
     coordinator has a TubeArchivist token;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
@@ -472,6 +477,31 @@ PUT /api/progress
   save every few seconds). An app that sees one from another device or player than its own,
   for what it's playing, can say so ("another device saved newer"). An app that was away
   reads `GET /api/progress` for what it needs.
+
+**What was watched each day (v0.11):**
+
+```
+GET /api/history?date=2026-12-20
+→ {"date": "2026-12-20",
+   "items": [{"kind": "youtube", "youtube_id": "…", "first_played": "2026-12-20T09:12:30+00:00",
+              "last_played": "2026-12-20T09:40:02+00:00", "device": "Pixel"},
+             {"kind": "jrwi", "jrwi_item": 300, "first_played": "…", "last_played": "…", "device": "Desktop"},
+             {"kind": "jellyfin", "jellyfin_id": "8f2c…", "first_played": "…", "last_played": "…", "device": "Jellyfin"}],
+   "days": ["2026-12-20", "2026-12-19", …]}
+```
+
+- **One entry per thing played that day,** in the order it was first played, however often it
+  was played again: `first_played` and `last_played` that day, and the device of the first play.
+  `date` is the coordinator's own day (its `TZ`); left out, today. `days` lists the days kept,
+  newest first. Kept 30 days.
+- **What counts as played:** a save from an app (`PUT /api/progress`), a play in Jellyfin's own
+  clients, or an app's save of a JRWI episode in the archive past its start. A save that only
+  sets the watched mark (a watched button, the place unchanged) doesn't count, nor does Jellyfin
+  marking an item played on its own.
+- **`kind`:** `youtube` (a TubeArchivist video, by `youtube_id`), `jellyfin` (Jellyfin's own
+  movies and episodes, by `jellyfin_id`) or `jrwi` (the archiver's item, by `jrwi_item`). A JRWI
+  episode's YouTube upload played through TubeArchivist counts as its episode, so it's listed
+  once. Titles aren't included: apps look the IDs up as they do for Continue watching.
 
 **What the coordinator writes, and where.** Set on its Settings page, and given in the ping as
 `progress_writes`:

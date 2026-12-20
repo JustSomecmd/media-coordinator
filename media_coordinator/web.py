@@ -256,6 +256,8 @@ class Services:
             extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.holdings is not None:
             extra += ["holdings"]
+        if self.progress is not None:
+            extra += ["history"]
         if self.jellyfin is not None and self.connections.jellyfin():
             extra.append("jellyfin_events")
         return extra

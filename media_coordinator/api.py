@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.10"
+CONTRACT = "0.11"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -113,6 +113,9 @@ class ApiMixin:
         elif path == "/api/progress":
             if self.api_device("app") is not None:
                 self.api_progress_get()
+        elif path == "/api/history":
+            if self.api_device("app") is not None:
+                self.api_history()
         elif path == "/api/continue":
             if self.api_device("app") is not None:
                 self.api_continue()
@@ -166,6 +169,22 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # watch history (0.15.0)
+
+    def api_history(self) -> None:
+        store = self.page.services.progress.store if self.page.services.progress else None
+        if store is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        day = (self.query().get("date") or "").strip() or time.strftime("%Y-%m-%d")
+        try:
+            time.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            self.api_error(400, "bad_request", "date should be like 2026-12-20")
+            return
+        days = [r["day"] for r in store.db.all("SELECT DISTINCT day FROM watch_history ORDER BY day DESC")]
+        self.api_json(200, {"date": day, "items": store.history(day), "days": days})
 
     # holdings (phase 6)
 

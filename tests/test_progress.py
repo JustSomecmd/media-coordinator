@@ -446,6 +446,39 @@ class JrwiYoutubeThroughJellyfinTest(AppSessionTest):
         self.assertEqual(self.ta.progress_posts[-1][0], Y1)        # TubeArchivist gets the place too
         self.assertNotIn((Y1, True), self.ta.watched_posts)
 
+class HistoryTest(AppSessionTest):
+    """0.15.0: what was watched each day, in the order first played."""
+
+    def test_the_days_plays_in_order(self):
+        import time as _time
+        day = _time.strftime("%Y-%m-%d", _time.localtime(self.hub.clock()))
+        self.save(youtube_id="Plain000001", position=30.0, duration=900.0)
+        self.save(youtube_id=Y2, position=50.0, duration=900.0)
+        self.save(youtube_id="Plain000001", position=60.0, duration=900.0)          # again: listed once
+        self.save(youtube_id="Plain000002", position=60.0, duration=900.0, finished=True)   # a play to its end
+        self.hub.app_save("youtube", "Plain000002", {"position": 60.0, "finished": False}, {"name": "Desktop"})
+        self.save(youtube_id=Y1, position=10.0, duration=900.0)                     # a JRWI episode's upload
+        items = self.hub.store.history(day)
+        self.assertEqual([(i["kind"], i.get("youtube_id") or i.get("jrwi_item")) for i in items],
+                         [("youtube", "Plain000001"), ("youtube", Y2), ("youtube", "Plain000002"), ("jrwi", 300)])
+        self.assertEqual(items[0]["device"], "Pixel")
+        self.assertEqual(self.hub.store.history("1999-01-01"), [])
+
+    def test_a_watched_button_isnt_a_play(self):
+        import time as _time
+        day = _time.strftime("%Y-%m-%d", _time.localtime(self.hub.clock()))
+        self.save(youtube_id="Plain000003", position=0.0, duration=900.0, updated_at="2026-01-01T10:00:00+00:00")
+        self.hub.app_save("youtube", "Plain000003", {"position": 0.0, "finished": True}, {"name": "Pixel"})
+        self.assertEqual([i["youtube_id"] for i in self.hub.store.history(day)], [])
+
+    def test_a_late_save_counts_on_its_own_day(self):
+        self.save(youtube_id="Plain000004", position=20.0, duration=900.0, updated_at="2026-11-30T21:00:00+00:00")
+        import time as _time
+        day = _time.strftime("%Y-%m-%d", _time.localtime(_time.mktime(_time.strptime("2026-11-30 21:00", "%Y-%m-%d %H:%M"))
+                                                          - _time.timezone))
+        self.assertTrue(any(i.get("youtube_id") == "Plain000004" for i in self.hub.store.history(day)))
+
+
 class IdleStopTest(AppSessionTest):
     """Note 17 of claude/winchivist-notes.md (2026-12-13): "These Items Are Becoming Meta" was saved
     by the coordinator as watched, from Jellyfin, with no app's write beside it. Jellyfin stops a
