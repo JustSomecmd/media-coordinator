@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.12"
+CONTRACT = "0.13"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -159,7 +159,7 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_holdings(path, "POST", device)
-        elif path == "/api/seen":
+        elif path in ("/api/seen", "/api/seen/unseen"):
             device = self.api_device("app")
             if device is not None:
                 self.api_seen(path, "POST", device)
@@ -219,6 +219,12 @@ class ApiMixin:
             return
         if len(ids) > 500:
             self.api_error(400, "bad_request", "At most 500 at once")
+            return
+        if path == "/api/seen/unseen":
+            try:
+                self.api_json(200, seen.unseen_again(ids, device["name"]))
+            except TAError as err:
+                self.api_error(502, "ta_error", f"TubeArchivist couldn't be read: {err}")
             return
         self.api_json(200, seen.opened(ids, device["name"]))
 

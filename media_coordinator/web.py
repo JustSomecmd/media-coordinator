@@ -254,7 +254,7 @@ class Services:
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes"]
             if self.seen is not None:
-                extra += ["seen_videos"]
+                extra += ["seen_videos", "seen_unmark"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
         if self.holdings is not None:

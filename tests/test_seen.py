@@ -94,6 +94,43 @@ class SeenTest(Fixture):
         self.seen.read()
         self.assertEqual(self.seen.channels()["channels"], [])
 
+    def test_marking_a_new_download_unseen_again(self):
+        self.ta.add_video("new00000001", downloaded=int(START + 100), channel_id="UCa")
+        self.seen.read()
+        self.seen.opened(["new00000001"], "Pixel")
+        self.assertEqual(self.seen.channels()["channels"], [])
+        self.assertEqual(self.seen.unseen_again(["new00000001", "new00000001"], "Desktop"), {"changed": 1})
+        self.assertEqual(self.seen.unseen_again(["new00000001"], "Desktop"), {"changed": 0})   # already unseen
+        self.assertEqual(self.seen.channels()["channels"], [{"channel_id": "UCa", "unseen": 1}])
+        self.assertEqual(self.told()[-1]["data"], {"youtube_ids": ["new00000001"], "device": "Desktop",
+                                                   "channels": [{"channel_id": "UCa", "unseen": 1}]})
+        self.assertEqual(self.seen.opened(["new00000001"], "Pixel"), {"new": 1})   # opened anew: seen again
+        self.assertEqual(self.seen.channels()["channels"], [])
+
+    def test_marking_an_older_video_unseen(self):
+        self.ta.add_video("old00000001", downloaded=int(START - 100), channel_id="UCb")
+        self.seen.read()
+        self.assertEqual(self.seen.unseen_again(["old00000001", "notthere001"], "Pixel"), {"changed": 1})
+        self.assertEqual(self.seen.channels()["channels"], [{"channel_id": "UCb", "unseen": 1}])
+        self.assertEqual(self.seen.which(["old00000001"]), {"seen": [], "unseen": ["old00000001"]})
+        self.seen.read()                                     # kept across reads while TubeArchivist has it
+        self.assertEqual(self.seen.channels()["unseen"], 1)
+        self.assertEqual(self.seen.opened(["old00000001"], "Pixel"), {"new": 1})
+        self.assertEqual(self.told()[-1]["data"]["channels"], [{"channel_id": "UCb", "unseen": 0}])
+        self.assertEqual(self.seen.channels()["channels"], [])
+        # marked again, then deleted from TubeArchivist: dropped at the next read
+        self.seen.unseen_again(["old00000001"], "Pixel")
+        del self.ta.videos["old00000001"]
+        self.seen.read()
+        self.assertEqual(self.seen.channels()["channels"], [])
+
+    def test_mark_everything_seen_clears_unseen_marks(self):
+        self.ta.add_video("old00000001", downloaded=int(START - 100), channel_id="UCb")
+        self.seen.unseen_again(["old00000001"], "Pixel")
+        self.now[0] = START + 10
+        self.seen.mark_all()
+        self.assertEqual(self.seen.channels()["channels"], [])
+
     def test_the_start_is_kept_across_restarts(self):
         again = Seen(self.db, self.events, self.seen.ta, self.stopping, clock=lambda: START + 5000)
         self.assertEqual(again.since(), START)
@@ -138,6 +175,7 @@ class ApiTest(Fixture):
         self.seen.read()
         _, ping = self.call("GET", "/api/ping")
         self.assertIn("seen_videos", ping["features"])
+        self.assertIn("seen_unmark", ping["features"])
         self.assertEqual(self.call("POST", "/api/seen", {"youtube_ids": ["new00000001"]}), (200, {"new": 1}))
         self.assertEqual(self.call("POST", "/api/seen", {"youtube_ids": "x"})[0], 400)
         status, answer = self.call("GET", "/api/seen/channels")
@@ -145,6 +183,9 @@ class ApiTest(Fixture):
         self.assertTrue(answer["since"].startswith("2027-01-15"))
         status, answer = self.call("GET", "/api/seen?youtube_ids=new00000001,new00000002")
         self.assertEqual(answer, {"seen": ["new00000001"], "unseen": ["new00000002"]})
+        self.assertEqual(self.call("POST", "/api/seen/unseen", {"youtube_ids": ["new00000001"]}), (200, {"changed": 1}))
+        self.assertEqual(self.call("GET", "/api/seen?youtube_ids=new00000001")[1]["unseen"], ["new00000001"])
+        self.call("POST", "/api/seen", {"youtube_ids": ["new00000001"]})
         panel = self.server.RequestHandlerClass.page.seen_panel()
         self.assertIn("1 unseen video in 1 channel, 1 video opened on a device", panel)
         self.assertIn("Mark everything seen", panel)

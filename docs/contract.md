@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.12)
+# media-coordinator API contract (v0.13)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.13 (coordinator 0.17.0, from the Tubedroid chat's second note of 2026-12-20, asked for by
+  the user):** `POST /api/seen/unseen` (feature `seen_unmark`): a video counts as unseen again.
+  Nothing in v0.12 changed.
 - **v0.12 (coordinator 0.16.0, from the Tubedroid chat's note of 2026-12-20, asked for by the
   user):** seen videos (feature `seen_videos`): `POST /api/seen`, `GET /api/seen`,
   `GET /api/seen/channels` and the event `seen_changed`. Nothing in v0.11 changed.
@@ -128,6 +131,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `POST /api/seen` | `app` | (v0.12) These videos' pages were opened (Seen videos, below). |
 | `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
 | `GET /api/seen/channels` | `app` | (v0.12) Each channel's unseen count, in one request. |
+| `POST /api/seen/unseen` | `app` | (v0.13) These videos count as unseen again. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
 | `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
@@ -179,6 +183,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `history` (v0.11): `GET /api/history`;
   - `seen_videos` (v0.12): `/api/seen`, `/api/seen/channels` and the `seen_changed` event.
     Listed while the coordinator has a TubeArchivist token;
+  - `seen_unmark` (v0.13): `POST /api/seen/unseen`. Listed with `seen_videos`;
   - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
     coordinator has a TubeArchivist token;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
@@ -799,6 +804,24 @@ GET /api/seen?youtube_ids=a,b
   channel's count (`youtube_ids` empty, `device` `null`). `channels` carries those channels' new
   counts, at most 40; an app that needs more asks `GET /api/seen/channels`. Opening a video that
   was already seen, or isn't a new download, tells nothing.
+
+**Unseen again (v0.13, feature `seen_unmark`):**
+
+```
+POST /api/seen/unseen  {"youtube_ids": ["dQw4w9WgXcQ"]}
+→ {"changed": 1}
+```
+
+- **The videos count as unseen again,** as if no device had opened them, until a device opens their
+  page anew (`POST /api/seen`, which then counts them in `new`). Up to 500 IDs; the device comes
+  from the token. `changed` counts those that were seen; one already unseen isn't counted.
+- **Older videos too:** a video downloaded before `since` is seen by its date alone. Marked unseen,
+  it's looked up in TubeArchivist and kept with its channel, counted in `GET /api/seen/channels`
+  and answered `unseen` by `GET /api/seen`, until it's opened again, TubeArchivist no longer has
+  it (checked at each read), or "Mark everything seen" clears it. A video TubeArchivist doesn't
+  have is ignored and not counted. If TubeArchivist can't be reached for that lookup, the answer
+  is `502` with code `ta_error`, and the app sends it again later.
+- **`seen_changed`** as for opened videos: the IDs, the device and the changed channels' new counts.
 
 ### The account (v0.8)
 

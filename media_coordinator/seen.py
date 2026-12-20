@@ -13,6 +13,11 @@ the account's list is kept here, so every device's badges agree.
   at the next read.
 - **`seen_changed` event:** when a device opens unseen videos, and when a read changes a channel's
   count, with the channels' new counts.
+- **Unseen again (0.17.0, the Tubedroid chat's note of 2026-12-20):** `POST /api/seen/unseen` takes
+  the seen mark off, until a device opens the page anew. A video downloaded before `since` is seen
+  by its date alone, so one marked unseen is kept in `seen_unmarked` with its channel (looked up in
+  TubeArchivist) and counted there until it's opened, deleted from TubeArchivist, or everything is
+  marked seen.
 """
 
 from __future__ import annotations
@@ -39,7 +44,18 @@ CREATE TABLE IF NOT EXISTS seen_downloads (
     downloaded REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS seen_downloads_channel ON seen_downloads(channel_id);
+CREATE TABLE IF NOT EXISTS seen_unmarked (
+    youtube_id TEXT PRIMARY KEY,
+    channel_id TEXT,
+    at REAL NOT NULL,
+    device TEXT
+);
 """
+
+# what counts as unseen if no device opened it: new downloads, and older videos marked unseen
+CANDIDATES = ("(SELECT youtube_id, channel_id FROM seen_downloads UNION "
+              "SELECT youtube_id, channel_id FROM seen_unmarked WHERE youtube_id NOT IN "
+              "(SELECT youtube_id FROM seen_downloads))")
 
 READ_EVERY = 600.0
 READ_AFTER_DOWNLOAD = 30.0
@@ -76,7 +92,7 @@ class Seen(threading.Thread):
         return float(value) if value else None
 
     def counts(self, channel_ids: list[str] | None = None) -> dict[str, int]:
-        sql = ("SELECT d.channel_id AS channel_id, COUNT(*) AS unseen FROM seen_downloads d "
+        sql = (f"SELECT d.channel_id AS channel_id, COUNT(*) AS unseen FROM {CANDIDATES} d "
                "WHERE d.channel_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM seen_videos s WHERE s.youtube_id = d.youtube_id)")
         args: tuple = ()
         if channel_ids is not None:
@@ -101,7 +117,7 @@ class Seen(threading.Thread):
             return {"seen": [], "unseen": []}
         marks = ",".join("?" * len(youtube_ids))
         unseen = {row["youtube_id"] for row in self.db.all(
-            f"SELECT d.youtube_id FROM seen_downloads d WHERE d.youtube_id IN ({marks}) "
+            f"SELECT d.youtube_id FROM {CANDIDATES} d WHERE d.youtube_id IN ({marks}) "
             "AND NOT EXISTS (SELECT 1 FROM seen_videos s WHERE s.youtube_id = d.youtube_id)", tuple(youtube_ids))}
         return {"seen": [y for y in youtube_ids if y not in unseen], "unseen": [y for y in youtube_ids if y in unseen]}
 
@@ -110,21 +126,65 @@ class Seen(threading.Thread):
     def opened(self, youtube_ids: list[str], device: str | None) -> dict:
         now = self.clock()
         new: list[str] = []
+        ids = list(dict.fromkeys(youtube_ids))
+        if ids:
+            marks = ",".join("?" * len(ids))
+            was_unmarked = [(r["youtube_id"], r["channel_id"]) for r in self.db.all(
+                f"SELECT youtube_id, channel_id FROM seen_unmarked WHERE youtube_id IN ({marks}) "
+                "AND channel_id IS NOT NULL", tuple(ids))]
+        else:
+            was_unmarked = []
         with self.lock:
             for youtube_id in dict.fromkeys(youtube_ids):
                 cur = self.db.execute("INSERT OR IGNORE INTO seen_videos(youtube_id, at, device) VALUES(?, ?, ?)",
                                       (youtube_id, now, device))
                 if cur.rowcount:
                     new.append(youtube_id)
+                self.db.execute("DELETE FROM seen_unmarked WHERE youtube_id=?", (youtube_id,))
         if not new:
             return {"new": 0}
         marks = ",".join("?" * len(new))
         touched = [row["channel_id"] for row in self.db.all(
             f"SELECT DISTINCT channel_id FROM seen_downloads WHERE youtube_id IN ({marks}) AND channel_id IS NOT NULL",
             tuple(new))]
+        touched += [c for y, c in was_unmarked if y in new and c not in touched]
         if touched:   # only a video that was unseen changes a count
             self.tell(new, device, touched)
         return {"new": len(new)}
+
+    def unseen_again(self, youtube_ids: list[str], device: str | None) -> dict:
+        """Take the seen mark off: the videos count as unseen until a device opens their page anew.
+        A video TubeArchivist doesn't have is ignored."""
+        changed: list[str] = []
+        channels: list[str] = []
+        for youtube_id in dict.fromkeys(youtube_ids):
+            with self.lock:
+                download = self.db.one("SELECT channel_id FROM seen_downloads WHERE youtube_id=?", (youtube_id,))
+                marked = self.db.one("SELECT channel_id FROM seen_unmarked WHERE youtube_id=?", (youtube_id,))
+            if download is None and marked is None:
+                video = self.ta.video(youtube_id)    # outside the lock: a request to TubeArchivist
+                if not video:
+                    continue
+                channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
+                channel_id = channel.get("channel_id") or video.get("channel_id")
+                with self.lock:
+                    self.db.execute("INSERT OR IGNORE INTO seen_unmarked(youtube_id, channel_id, at, device) "
+                                    "VALUES(?, ?, ?, ?)", (youtube_id, channel_id, self.clock(), device))
+                    self.db.execute("DELETE FROM seen_videos WHERE youtube_id=?", (youtube_id,))
+                changed.append(youtube_id)
+                if channel_id and channel_id not in channels:
+                    channels.append(channel_id)
+                continue
+            with self.lock:
+                cur = self.db.execute("DELETE FROM seen_videos WHERE youtube_id=?", (youtube_id,))
+            if cur.rowcount:
+                changed.append(youtube_id)
+                channel_id = (download or marked)["channel_id"]
+                if channel_id and channel_id not in channels:
+                    channels.append(channel_id)
+        if changed and channels:
+            self.tell(changed, device, channels)
+        return {"changed": len(changed)}
 
     def tell(self, youtube_ids: list[str], device: str | None, channel_ids: list[str]) -> None:
         counts = self.counts(channel_ids)
@@ -139,6 +199,7 @@ class Seen(threading.Thread):
             now = self.clock()
             self.db.set_meta("seen_since", str(now))
             self.db.execute("DELETE FROM seen_videos")
+            self.db.execute("DELETE FROM seen_unmarked")
             self.db.execute("DELETE FROM seen_downloads WHERE downloaded < ?", (now,))
         changed = [c for c, n in before.items() if n]
         if changed:
@@ -184,11 +245,24 @@ class Seen(threading.Thread):
                             "(SELECT youtube_id FROM seen_downloads)", (self.clock() - 30 * 86400,))
             self.db.set_meta("seen_read", str(self.clock()))
             after = self.counts()
+        self.check_unmarked(set(found))
         first = self.db.get_meta("seen_told")
         self.db.set_meta("seen_told", "1")
         changed = [c for c in set(before) | set(after) if before.get(c, 0) != after.get(c, 0)]
         if changed and first:
             self.tell([], None, sorted(changed))
+
+    def check_unmarked(self, downloads: set[str]) -> None:
+        """Older videos marked unseen: dropped once TubeArchivist no longer has them."""
+        for row in self.db.all("SELECT youtube_id FROM seen_unmarked ORDER BY at LIMIT 500"):
+            if row["youtube_id"] in downloads or self.stopping.is_set():
+                continue
+            try:
+                gone = self.ta.video(row["youtube_id"]) is None
+            except TAError:
+                return
+            if gone:
+                self.db.execute("DELETE FROM seen_unmarked WHERE youtube_id=?", (row["youtube_id"],))
 
     def downloaded(self, event: dict) -> None:
         """An events listener: a new download is unseen; read again shortly."""
