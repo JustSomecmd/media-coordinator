@@ -229,13 +229,31 @@ class Lists(threading.Thread):
                   "duration": "duration", "subscribers": "subscribers"}.get(sort)
         if column is None or order not in ("asc", "desc"):
             raise ValueError("sort is size, name, videos, duration or subscribers; order asc or desc")
+        # While TubeArchivist says 0, the last count above 0 the coordinator read, marked as kept
+        # (0.18.0): TubeArchivist's API can't be given a count.
+        kept = self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_subscribers'") \
+            and "real_subs" in {r[1] for r in self.db.all("PRAGMA table_info(channel_subscribers)")}
+        if kept:
+            effective = "(CASE WHEN s.subscribers = 0 AND k.real_subs > 0 THEN k.real_subs ELSE s.subscribers END)"
+            select = (f"SELECT s.*, {effective} AS shown, (s.subscribers = 0 AND k.real_subs > 0) AS kept, "
+                      "k.real_at AS kept_at FROM channel_sizes s LEFT JOIN channel_subscribers k "
+                      "ON k.channel_id = s.channel_id")
+        else:
+            select = "SELECT s.*, s.subscribers AS shown, 0 AS kept, NULL AS kept_at FROM channel_sizes s"
+        column = "shown" if column == "subscribers" else "s." + column
         # A channel without a count (only its videos name it) goes last either way.
-        rows = self.db.all(f"SELECT * FROM channel_sizes ORDER BY ({column.split()[0]} IS NULL), "
-                           f"{column} {order.upper()}, channel_id")
+        rows = self.db.all(f"{select} ORDER BY ({column.split()[0]} IS NULL), "
+                           f"{column} {order.upper()}, s.channel_id")
         read = self.db.get_meta("channel_sizes_read")
-        channels = [{"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
-                     "videos": r["videos"], "duration": r["duration"], "subscribers": r["subscribers"],
-                     "channel": json.loads(r["channel"]) if r["channel"] else None} for r in rows]
+        channels = []
+        for r in rows:
+            entry = {"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
+                     "videos": r["videos"], "duration": r["duration"], "subscribers": r["shown"],
+                     "subscribers_kept": bool(r["kept"]),
+                     "channel": json.loads(r["channel"]) if r["channel"] else None}
+            if r["kept"]:
+                entry["subscribers_as_of"] = iso(float(r["kept_at"]))
+            channels.append(entry)
         return {"channels": channels,
                 "total": {"media_size": sum(c["media_size"] for c in channels),
                           "videos": sum(c["videos"] for c in channels),

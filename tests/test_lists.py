@@ -157,6 +157,31 @@ class ChannelSizesTest(Fixture):
                          [("UC1", 2_000_000), ("UC0", 500), ("UC2", 0)])
         self.assertEqual(self.lists.channel_sizes("subscribers", "asc")["channels"][0]["channel_id"], "UC2")
 
+    def test_a_kept_count_while_tubearchivist_says_0(self):
+        """0.18.0: TubeArchivist's API can't be given a count, so the list keeps the last real one."""
+        from media_coordinator.subscribers import SubscriberWatch
+        self.library(3, [])
+        subs = {"UC0": 500, "UC1": 2_000_000, "UC2": 0}
+        for channel in self.ta.channels:
+            channel["channel_subs"] = subs[channel["channel_id"]]
+        watch = SubscriberWatch(self.db, self.lists.ta, threading.Event(), clock=lambda: 1_900_000_000.0)
+        watch.set_tries(0)
+        watch.check()
+        self.ta.channels[1]["channel_subs"] = 0             # UC1 drops to 0 at a reindex
+        watch.check()
+        self.lists.read_sizes()
+        answer = self.lists.channel_sizes("subscribers")
+        self.assertEqual([(c["channel_id"], c["subscribers"], c["subscribers_kept"]) for c in answer["channels"]],
+                         [("UC1", 2_000_000, True), ("UC0", 500, False), ("UC2", 0, False)])
+        self.assertTrue(answer["channels"][0]["subscribers_as_of"].startswith("2030-03-17"))
+        self.assertNotIn("subscribers_as_of", answer["channels"][1])
+        self.assertEqual(self.lists.channel_sizes("name", "asc")["channels"][0]["name"], "Channel 0")
+        self.ta.channels[1]["channel_subs"] = 1_900_000     # a real count again: TubeArchivist's
+        watch.check()
+        self.lists.read_sizes()
+        first = self.lists.channel_sizes("subscribers")["channels"][0]
+        self.assertEqual((first["subscribers"], first["subscribers_kept"]), (1_900_000, False))
+
     def test_a_removed_scan_counts_them_too(self):
         self.library(45, list(range(40)))                      # more than the search holds: a whole read
         self.lists.check_removed()

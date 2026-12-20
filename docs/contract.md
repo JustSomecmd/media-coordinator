@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.13, extended in coordinator 0.18.0 (2026-12-20, asked for by the user):**
+  `GET /api/channels/sizes` gives a channel's last subscriber count above 0 while TubeArchivist
+  says 0, with `subscribers_kept` and `subscribers_as_of`. Nothing else changed.
 - **v0.13 (coordinator 0.17.0, from the Tubedroid chat's second note of 2026-12-20, asked for by
   the user):** `POST /api/seen/unseen` (feature `seen_unmark`): a video counts as unseen again.
   Nothing in v0.12 changed.
@@ -761,6 +764,14 @@ GET /api/channels/sizes?sort=size&order=desc
   its videos name, which sorts last either way. Since 0.14.0 the coordinator also asks
   TubeArchivist to reindex a channel whose count went from over 10,000 to 0 at a reindex (a
   setting on its page), so a 0 there is seldom YouTube's word.
+- **Kept counts** (0.18.0): TubeArchivist's API can't be given a count (`POST /api/channel/<id>/`
+  takes only `channel_subscribed` and `channel_overwrites`), so while TubeArchivist says 0 for a
+  channel the coordinator once read above 0, `subscribers` is that last count, `subscribers_kept`
+  is `true` and `subscribers_as_of` says when the coordinator last read it (its read of
+  TubeArchivist's channels, every 15 minutes, so the count is as old as TubeArchivist's reindex
+  before it). Otherwise `subscribers_kept` is `false` and `subscribers_as_of` is left out.
+  `sort=subscribers` sorts by the count given. `channel.channel_subs` stays TubeArchivist's own,
+  so an app shows `subscribers` (and may mark a kept one as old).
 - **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something

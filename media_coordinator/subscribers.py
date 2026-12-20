@@ -10,6 +10,11 @@ and the next is asked.
 
 TubeArchivist's channel list is read every 15 minutes (`GET /api/channel/`, `channel_subs` and
 `channel_last_refresh`); the reindex is its own (`POST /api/refresh/` with the channel).
+
+TubeArchivist's API can't be given a count: `POST /api/channel/<id>/` takes only `channel_subscribed`
+and `channel_overwrites` (v0.6.1, `ChannelUpdateSerializer`). So since 0.18.0 the coordinator keeps
+each channel's last count above 0 (`real_subs`, with when it was read), and the apps' channel list
+(`GET /api/channels/sizes`) gives that, marked as kept, while TubeArchivist says 0.
 """
 
 from __future__ import annotations
@@ -52,6 +57,15 @@ TRIES_MAX = 20
 KEEP_DONE = 30 * 24 * 3600.0
 
 
+def add_real_columns(conn) -> None:
+    """0.18.0: the last count above 0, kept for the apps while TubeArchivist says 0."""
+    have = {row[1] for row in conn.execute("PRAGMA table_info(channel_subscribers)")}
+    if "real_subs" not in have:
+        conn.execute("ALTER TABLE channel_subscribers ADD COLUMN real_subs INTEGER")
+        conn.execute("ALTER TABLE channel_subscribers ADD COLUMN real_at REAL")
+        conn.execute("UPDATE channel_subscribers SET real_subs=subs, real_at=seen WHERE subs > 0")
+
+
 class SubscriberWatch(threading.Thread):
     def __init__(self, db, ta, stopping: threading.Event, say=None, clock=time.time):
         super().__init__(name="subscribers", daemon=True)
@@ -63,7 +77,9 @@ class SubscriberWatch(threading.Thread):
         self.activity = NO_ACTIVITY
         self.wake = threading.Event()
         self.state = {"error": None, "read": None}
-        db.connect().executescript(SCHEMA)
+        conn = db.connect()
+        conn.executescript(SCHEMA)
+        add_real_columns(conn)
 
     def tries(self) -> int:
         held = self.db.get_meta("subscriber_retries")
@@ -132,8 +148,14 @@ class SubscriberWatch(threading.Thread):
                 done["started"] += 1
             # Keep the last real count, so a drop to 0 is measured against it, not against an earlier 0.
             if subs > 0 or before is None:
-                self.db.execute("INSERT OR REPLACE INTO channel_subscribers(channel_id, name, subs, last_refresh, seen) "
-                                "VALUES(?, ?, ?, ?, ?)", (channel_id, name, subs, refresh, now))
+                # the last count above 0 stays in real_subs, never set back to 0 (0.18.0)
+                self.db.execute("INSERT INTO channel_subscribers(channel_id, name, subs, last_refresh, seen, real_subs, "
+                                "real_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id) DO UPDATE SET "
+                                "name=excluded.name, subs=excluded.subs, last_refresh=excluded.last_refresh, "
+                                "seen=excluded.seen, real_subs=COALESCE(excluded.real_subs, real_subs), "
+                                "real_at=COALESCE(excluded.real_at, real_at)",
+                                (channel_id, name, subs, refresh, now, subs if subs > 0 else None,
+                                 now if subs > 0 else None))
             else:
                 self.db.execute("UPDATE channel_subscribers SET name=?, last_refresh=?, seen=? WHERE channel_id=?",
                                 (name, refresh, now, channel_id))
