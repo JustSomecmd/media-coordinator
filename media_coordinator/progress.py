@@ -188,6 +188,7 @@ class ProgressStore:
         self.db = db
         self.events = events
         self.clock = clock
+        self.history_trimmed = ""
         conn = db.connect()
         conn.executescript(SCHEMA)
         have = {r[1] for r in conn.execute("PRAGMA table_info(progress_writes)")}
@@ -269,8 +270,10 @@ class ProgressStore:
                         "device=CASE WHEN excluded.first_at < first_at THEN excluded.device ELSE device END, "
                         "first_at=MIN(first_at, excluded.first_at), last_at=MAX(last_at, excluded.last_at)",
                         (day, kind, key, at, at, device))
-        self.db.execute("DELETE FROM watch_history WHERE day < ?",
-                        (time.strftime("%Y-%m-%d", time.localtime(self.clock() - HISTORY_DAYS * 86400)),))
+        oldest = time.strftime("%Y-%m-%d", time.localtime(self.clock() - HISTORY_DAYS * 86400))
+        if oldest != self.history_trimmed:   # once a day, not at every save (0.18.1)
+            self.history_trimmed = oldest
+            self.db.execute("DELETE FROM watch_history WHERE day < ?", (oldest,))
 
     def history(self, day: str) -> list[dict]:
         rows = self.db.all("SELECT * FROM watch_history WHERE day=? ORDER BY first_at, kind, key", (day,))

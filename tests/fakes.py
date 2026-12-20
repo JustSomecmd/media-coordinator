@@ -93,6 +93,7 @@ class FakeTA:
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
         self._ids = itertools.count(1)
+        self.requests: list[str] = []        # every path asked, in order
         self.server: _Server | None = None
         self.port: int | None = None
 
@@ -106,9 +107,11 @@ class FakeTA:
                 pass
 
             def do_GET(self):
+                fake.requests.append(self.path)
                 fake._handle(self, "GET")
 
             def do_POST(self):
+                fake.requests.append(self.path)
                 fake._handle(self, "POST")
 
         self.server = _Server(("127.0.0.1", port), Handler)

@@ -172,7 +172,12 @@ class Reindexer(threading.Thread):
             run = self.daily_due(now)
             starts = []
             if settings["after_hours"]:
-                starts.append(max(settings["after_since"] or now, now - LOOK_BACK_MAX))
+                # Only back to where the last run's "due" line was (less an hour), not the whole
+                # look-back each time: what's older was asked already (0.18.1).
+                done_to = self.db.get_meta("reindex_after_done")
+                after_start = max(settings["after_since"] or now, now - LOOK_BACK_MAX,
+                                  float(done_to) - 3600 if done_to else 0.0)
+                starts.append(after_start)
             if run is not None:
                 last = settings["daily_last"]
                 daily_start = max(last if last is not None else run - 24 * 3600, run - LOOK_BACK_MAX)
@@ -184,6 +189,7 @@ class Reindexer(threading.Thread):
                 due_before = now - settings["after_hours"] * 3600
                 ids = [i for i, when in downloads if (settings["after_since"] or now) <= when <= due_before]
                 done["after"] = self.ask(ids, "after")
+                self.db.set_meta("reindex_after_done", str(due_before))
             if run is not None:
                 ids = [i for i, when in downloads if daily_start <= when <= run]
                 done["daily"] = self.ask(ids, "daily")

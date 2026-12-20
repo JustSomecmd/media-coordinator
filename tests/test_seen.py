@@ -141,6 +141,34 @@ class SeenTest(Fixture):
         del self.ta.videos["new00000002"]                  # the newest deleted: a change too
         self.assertTrue(self.seen.newest_changed())
 
+    def test_the_minutes_look_reads_new_downloads_alone(self):
+        """0.18.1: a new download is read alone; a whole read only when the total doesn't add up."""
+        for i in range(7):
+            self.ta.add_video(f"new0000000{i}", downloaded=int(START + 100 + i), channel_id="UCa")
+        self.seen.follow()                                   # first look: a whole read
+        self.assertEqual(self.seen.channels()["unseen"], 7)
+        asked = len(self.ta.requests)
+        self.seen.follow()                                   # nothing changed: one request
+        self.assertEqual(len(self.ta.requests) - asked, 1)
+        self.ta.add_video("new00000009", downloaded=int(START + 500), channel_id="UCb")
+        asked = len(self.ta.requests)
+        self.seen.follow()                                   # the look, and one page of what's new
+        self.assertEqual(len(self.ta.requests) - asked, 2)
+        self.assertEqual(self.seen.channels()["unseen"], 8)
+        del self.ta.videos["new00000002"]                    # a deletion: the total is off, so a whole read
+        self.seen.follow()
+        self.assertEqual(self.seen.channels()["unseen"], 7)
+        self.ta.add_video("new0000000x", downloaded=int(START + 600), channel_id="UCb")
+        del self.ta.videos["new00000003"]                    # one new and one gone in the same minute
+        self.seen.follow()
+        self.assertEqual(self.seen.channels()["channels"], [{"channel_id": "UCa", "unseen": 5},
+                                                            {"channel_id": "UCb", "unseen": 2}])
+
+    def test_unseen_again_asks_tubearchivist_only_about_youtube_ids(self):
+        asked = len(self.ta.requests)
+        self.assertEqual(self.seen.unseen_again(["not a video id", "x" * 64], "Pixel"), {"changed": 0})
+        self.assertEqual(len(self.ta.requests), asked)
+
     def test_the_start_is_kept_across_restarts(self):
         again = Seen(self.db, self.events, self.seen.ta, self.stopping, clock=lambda: START + 5000)
         self.assertEqual(again.since(), START)
@@ -178,6 +206,26 @@ class ApiTest(Fixture):
         answer = json.loads(response.read() or b"null")
         conn.close()
         return response.status, answer
+
+    def raw(self, request: bytes) -> bytes:
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            out = b""
+            while chunk := sock.recv(65536):
+                out += chunk
+        return out
+
+    def test_bad_form_bodies_are_answered_at_once(self):
+        """0.18.1: a negative length read nothing, and a huge chunk isn't read into memory."""
+        answer = self.raw(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\npassword=a")
+        self.assertTrue(answer.startswith(b"HTTP/1."))
+        answer = self.raw(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1."))
+        answer = self.raw(b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                          b"7fffffff\r\npassword=a")
+        self.assertTrue(answer.startswith(b"HTTP/1."))
 
     def test_the_calls(self):
         self.ta.add_video("new00000001", downloaded=int(START + 100), channel_id="UCa")

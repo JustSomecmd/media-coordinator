@@ -805,9 +805,11 @@ GET /api/seen?youtube_ids=a,b
 - **`GET /api/seen/channels`:** every channel with unseen videos (none left out but those with 0),
   most first, counted from TubeArchivist's downloads after `since` less the seen ones. `unseen` is
   the total. `indexed` is when TubeArchivist's downloads were last read (`null` before the first
-  read): every 10 minutes, and as soon as TubeArchivist's newest download changes (since 0.17.1 its
-  first page is looked at every minute, so downloads TubeArchivist makes by itself count too). A new
-  download shows within about a minute, and a deleted one drops out within 10 minutes.
+  read): TubeArchivist's first page is looked at every minute (since 0.17.1), so downloads
+  TubeArchivist makes by itself count too. Since 0.18.1 a new download is read alone, and the
+  downloads are read whole when TubeArchivist's total isn't what the new ones make it (a video
+  deleted), at the start and every 6 hours. A new download shows within about a minute, and a
+  deleted one drops out within about a minute too.
 - **`GET /api/seen?youtube_ids=`** (up to 500): a video is seen if a device opened it, or if it
   isn't a download after `since` (older, or not on the server).
 - **`seen_changed` event** (kept and numbered): `data: {"youtube_ids": [...], "device": "Pixel",

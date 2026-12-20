@@ -52,6 +52,24 @@ class Fixture(unittest.TestCase):
 
 
 class AfterHoursTest(Fixture):
+    def test_later_runs_read_only_the_newest_stretch(self):
+        """0.18.1: a run reads back to the last run's line (less an hour), not to the setting's start."""
+        self.reindex.set(6, None)
+        for i in range(12):                                  # four pages, over 12 hours
+            self.download(f"vid{i:08d}", at(17, 12, 30) + i * HOUR)
+        self.now[0] = at(18, 6)
+        self.reindex.run_once()
+        self.assertEqual(len(self.asked()), 12)
+        pages = len(self.ta.requests)
+        self.now[0] = at(18, 6, 10)
+        self.reindex.run_once()
+        self.assertEqual(len(self.asked()), 12)              # nothing new to ask
+        self.assertLess(len(self.ta.requests) - pages, 4)    # not all four pages again
+        self.download("vid99999999", at(18, 1))
+        self.now[0] = at(18, 7, 10)
+        self.reindex.run_once()
+        self.assertIn("vid99999999", self.asked())
+
     def test_each_once_its_hours_after(self):
         self.download("old00000001", at(16, 9))          # before the setting: never
         self.reindex.set(6, None)

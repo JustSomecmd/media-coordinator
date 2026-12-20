@@ -1346,6 +1346,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 while self.rfile.readline(65537).strip():
                     pass
                 break
+            if size > limit - len(out) + 1:
+                break   # past the limit: not read into memory (0.18.1)
             out += self.rfile.read(size)
             self.rfile.readline(3)
         return out[:limit]
@@ -1354,8 +1356,11 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             raw = self.read_chunked(65536)
         else:
-            length = min(int(self.headers.get("Content-Length") or 0), 65536)
-            raw = self.rfile.read(length) if length else b""
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length > 0 else b""   # a negative length would read to the end
         try:
             fields = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=20)
         except (UnicodeDecodeError, ValueError):

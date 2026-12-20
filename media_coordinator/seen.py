@@ -8,10 +8,11 @@ the account's list is kept here, so every device's badges agree.
   it counts as seen, so the first start marks everything already there as seen. The Settings page
   can set it to now again ("mark everything seen"), which also clears the list.
 - **Unseen per channel:** the downloads after `since` (TubeArchivist's own list newest first,
-  `GET /api/video/?sort=downloaded`, `date_downloaded`) less the seen ones. Read whole every
-  10 minutes, so a deleted video drops out at the next read, and at once when TubeArchivist's
-  newest download changes (0.17.1): its first page is looked at every minute, which catches
-  downloads TubeArchivist does by itself as well as those the coordinator queued.
+  `GET /api/video/?sort=downloaded`, `date_downloaded`) less the seen ones. TubeArchivist's first
+  page is looked at every minute (0.17.1), which catches downloads TubeArchivist does by itself as
+  well as those the coordinator queued. Since 0.18.1 a new download is read alone (the pages down
+  to the newest already held), and the downloads are read whole only when TubeArchivist's total
+  isn't what the new ones make it (a video deleted), at the start, and every 6 hours.
 - **`seen_changed` event:** when a device opens unseen videos, and when a read changes a channel's
   count, with the channels' new counts.
 - **Unseen again (0.17.0, the Tubedroid chat's note of 2026-12-20):** `POST /api/seen/unseen` takes
@@ -24,6 +25,7 @@ the account's list is kept here, so every device's badges agree.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 
@@ -58,8 +60,9 @@ CANDIDATES = ("(SELECT youtube_id, channel_id FROM seen_downloads UNION "
               "SELECT youtube_id, channel_id FROM seen_unmarked WHERE youtube_id NOT IN "
               "(SELECT youtube_id FROM seen_downloads))")
 
-READ_EVERY = 600.0
+READ_EVERY = 6 * 3600.0     # a whole read; the minute's look catches the rest (0.18.1)
 READ_AFTER_DOWNLOAD = 30.0
+YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")   # only these are looked up in TubeArchivist
 NEWEST_EVERY = 60.0          # a look at TubeArchivist's newest download
 PAGES_MAX = 400
 POST_MAX = 500
@@ -79,6 +82,7 @@ class Seen(threading.Thread):
         self.lock = threading.Lock()
         self.activity = NO_ACTIVITY
         self.next_read = 0.0
+        self.next_look = 0.0
         self.state = {"error": None}
         db.connect().executescript(SCHEMA)
         if not self.db.get_meta("seen_since"):
@@ -164,6 +168,8 @@ class Seen(threading.Thread):
                 download = self.db.one("SELECT channel_id FROM seen_downloads WHERE youtube_id=?", (youtube_id,))
                 marked = self.db.one("SELECT channel_id FROM seen_unmarked WHERE youtube_id=?", (youtube_id,))
             if download is None and marked is None:
+                if not YOUTUBE_ID.fullmatch(youtube_id):
+                    continue    # no YouTube ID, so TubeArchivist can't have it: not asked (0.18.1)
                 video = self.ta.video(youtube_id)    # outside the lock: a request to TubeArchivist
                 if not video:
                     continue
@@ -209,10 +215,17 @@ class Seen(threading.Thread):
 
     # -- reading TubeArchivist -----------------------------------------------------------------
 
-    def read(self) -> None:
+    def read(self, full: bool = True) -> int:
+        """TubeArchivist's downloads after `since`, newest first. A whole read replaces the table, so
+        deleted videos drop out; a read of what's new (0.18.1) stops at the newest already held and
+        only adds. Answers how many downloads were added."""
         since = self.since()
+        with self.lock:
+            held = self.db.one("SELECT MAX(downloaded) AS newest, COUNT(*) AS n FROM seen_downloads")
+        stop_at = since if full or not held["n"] else max(since, float(held["newest"]))
         found: dict[str, tuple[str | None, float]] = {}
-        with self.activity.task("seen", "Counting unseen videos") as job:
+        reached_end = False
+        with self.activity.task("seen", "Counting unseen videos" if full else "Counting new downloads as unseen") as job:
             page = 1
             while not self.stopping.is_set():
                 data, paginate = self.ta.video_page(page, sort="downloaded", order="desc")
@@ -221,38 +234,60 @@ class Seen(threading.Thread):
                     when = video.get("date_downloaded")
                     if not isinstance(when, (int, float)):
                         continue
-                    if when < since:
+                    # the newest held can share its second with one not held yet, so not "<="
+                    if when < stop_at:
                         done = True
                         break
                     channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
                     if video.get("youtube_id"):
                         found[video["youtube_id"]] = (channel.get("channel_id") or video.get("channel_id"), float(when))
-                job.update("seen", detail=f"{len(found)} downloaded since the start")
-                if done or not paginate.get("last_page") or page >= PAGES_MAX \
-                        or page >= int(paginate.get("last_page") or 0):
+                job.update("seen", detail=f"{len(found)} downloaded since the start" if full
+                           else f"{len(found)} new")
+                last = int(paginate.get("last_page") or 0)
+                if done or not last or page >= last:
+                    reached_end = True
+                    break
+                if page >= PAGES_MAX:
+                    log.info("Seen videos: stopped after %d pages of downloads", PAGES_MAX)
                     break
                 page += 1
             else:
-                return
+                return 0
+        oldest = min((when for _, when in found.values()), default=None)
         with self.lock:
             if float(self.db.get_meta("seen_since") or 0) != since:
-                return    # marked all seen meanwhile: read again later
+                return 0  # marked all seen meanwhile: read again later
             before = self.counts()
-            self.db.execute("DELETE FROM seen_downloads")
-            for youtube_id, (channel_id, when) in found.items():
-                self.db.execute("INSERT INTO seen_downloads(youtube_id, channel_id, downloaded) VALUES(?, ?, ?)",
-                                (youtube_id, channel_id, when))
-            # seen videos no longer on the server and from before the start need no keeping
-            self.db.execute("DELETE FROM seen_videos WHERE at < ? AND youtube_id NOT IN "
-                            "(SELECT youtube_id FROM seen_downloads)", (self.clock() - 30 * 86400,))
-            self.db.set_meta("seen_read", str(self.clock()))
+            held_ids = {r["youtube_id"] for r in self.db.all("SELECT youtube_id FROM seen_downloads")}
+            added = len(set(found) - held_ids)
+            conn = self.db.connect()
+            conn.execute("BEGIN")
+            try:
+                if full:
+                    # a read cut short at PAGES_MAX replaces only what it covered
+                    floor = since if reached_end or oldest is None else oldest
+                    conn.execute("DELETE FROM seen_downloads WHERE downloaded >= ?", (floor,))
+                conn.executemany("INSERT OR REPLACE INTO seen_downloads(youtube_id, channel_id, downloaded) "
+                                 "VALUES(?, ?, ?)", [(y, c, w) for y, (c, w) in found.items()])
+                if full:
+                    # seen videos no longer on the server and from before the start need no keeping
+                    conn.execute("DELETE FROM seen_videos WHERE at < ? AND youtube_id NOT IN "
+                                 "(SELECT youtube_id FROM seen_downloads)", (self.clock() - 30 * 86400,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            if full:
+                self.db.set_meta("seen_read", str(self.clock()))
             after = self.counts()
-        self.check_unmarked(set(found))
+        if full:
+            self.check_unmarked(set(found))
         first = self.db.get_meta("seen_told")
         self.db.set_meta("seen_told", "1")
         changed = [c for c in set(before) | set(after) if before.get(c, 0) != after.get(c, 0)]
         if changed and first:
             self.tell([], None, sorted(changed))
+        return added
 
     def check_unmarked(self, downloads: set[str]) -> None:
         """Older videos marked unseen: dropped once TubeArchivist no longer has them."""
@@ -266,48 +301,71 @@ class Seen(threading.Thread):
             if gone:
                 self.db.execute("DELETE FROM seen_unmarked WHERE youtube_id=?", (row["youtube_id"],))
 
-    def newest_changed(self) -> bool:
-        """One page of TubeArchivist's videos, newest downloaded first: has its newest changed since
-        the last look? The first look only notes it (the read at the start covers it)."""
-        data, _ = self.ta.video_page(1, sort="downloaded", order="desc")
+    def look(self) -> tuple[str, int]:
+        """One page of TubeArchivist's videos, newest downloaded first: its newest download, and how
+        many videos TubeArchivist has in all (`paginate.total_hits`)."""
+        data, paginate = self.ta.video_page(1, sort="downloaded", order="desc")
         newest = ""
         for video in data:
             if isinstance(video.get("date_downloaded"), (int, float)):
                 newest = f"{video['date_downloaded']}:{video.get('youtube_id') or ''}"
                 break
+        return newest, int(paginate.get("total_hits") or 0)
+
+    def newest_changed(self) -> bool:
+        """Has TubeArchivist's newest download changed since the last look? The first look only
+        notes it (the read at the start covers it)."""
+        newest, _ = self.look()
         held = self.db.get_meta("seen_newest")
         if held == newest:
             return False
         self.db.set_meta("seen_newest", newest)
         return held is not None
 
+    def follow(self) -> None:
+        """The minute's look (0.18.1): a new download is read alone (what's new, stopping at the newest
+        held); a whole read only when TubeArchivist's total isn't what the new ones make it, as
+        when a video was deleted."""
+        newest, total = self.look()
+        held_newest = self.db.get_meta("seen_newest")
+        held_total = self.db.get_meta("seen_total")
+        if held_newest == newest and held_total == str(total):
+            return
+        if held_newest is None or held_total is None:
+            self.read(full=True)
+        else:
+            added = self.read(full=False) if held_newest != newest else 0
+            if int(held_total) + added != total:
+                self.read(full=True)
+        self.db.set_meta("seen_newest", newest)
+        self.db.set_meta("seen_total", str(total))
+
     def downloaded(self, event: dict) -> None:
-        """An events listener: a new download is unseen; read again shortly."""
+        """An events listener: a new download is unseen; look again shortly."""
         if event.get("type") == "video_downloaded":
-            self.next_read = min(self.next_read, time.monotonic() + READ_AFTER_DOWNLOAD)
+            self.next_look = min(self.next_look, time.monotonic() + READ_AFTER_DOWNLOAD)
             self.wake.set()
 
     def run(self) -> None:
-        next_look = time.monotonic() + NEWEST_EVERY
+        self.next_look = time.monotonic() + NEWEST_EVERY
         while not self.stopping.is_set():
-            if time.monotonic() >= next_look and self.ta.has_token():
-                next_look = time.monotonic() + NEWEST_EVERY
-                try:
-                    if self.newest_changed():
-                        self.next_read = 0.0
-                except TAError as err:
-                    log.info("Seen videos: newest download: %s", err)
-                except Exception:  # noqa: BLE001
-                    log.exception("Seen videos: newest download went wrong")
-            if time.monotonic() >= self.next_read and self.ta.has_token():
-                self.next_read = time.monotonic() + READ_EVERY
-                try:
-                    self.read()
+            try:
+                if time.monotonic() >= self.next_read and self.ta.has_token():
+                    self.next_read = time.monotonic() + READ_EVERY
+                    self.next_look = time.monotonic() + NEWEST_EVERY
+                    self.read(full=True)
+                    newest, total = self.look()
+                    self.db.set_meta("seen_newest", newest)
+                    self.db.set_meta("seen_total", str(total))
                     self.state["error"] = None
-                except TAError as err:
-                    self.state["error"] = str(err)
-                    log.info("Seen videos: %s", err)
-                except Exception:  # noqa: BLE001 - keep the thread going
-                    log.exception("Seen videos went wrong")
-            self.wake.wait(max(1.0, min(next_look, self.next_read) - time.monotonic()))
+                elif time.monotonic() >= self.next_look and self.ta.has_token():
+                    self.next_look = time.monotonic() + NEWEST_EVERY
+                    self.follow()
+                    self.state["error"] = None
+            except TAError as err:
+                self.state["error"] = str(err)
+                log.info("Seen videos: %s", err)
+            except Exception:  # noqa: BLE001 - keep the thread going
+                log.exception("Seen videos went wrong")
+            self.wake.wait(max(1.0, min(self.next_look, self.next_read) - time.monotonic()))
             self.wake.clear()
