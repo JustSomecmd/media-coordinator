@@ -66,6 +66,14 @@ def message_for(event: dict, ta_public_url: str | None = None) -> dict | None:
     if kind == "video_removed":
         return {"title": f"Removed from YouTube: {channel}" if channel else "Removed from YouTube",
                 "message": title, "tags": ["wastebasket"], "click": click}
+    if kind == "vpn_server_changed":
+        to = data.get("to") or {}
+        where = ", ".join(part for part in (to.get("city"), to.get("country")) if part)
+        address = to.get("public_ip") or "a new address"
+        return {"title": "New VPN server for TubeArchivist",
+                "message": f"{address}{' in ' + where if where else ''} ({data.get('why') or 'asked'}, "
+                           f"{data.get('by') or ''})".replace(", )", ")"),
+                "tags": ["globe_with_meridians"]}
     if kind in ("channel_subscribed", "channel_unsubscribed"):
         verb = "Subscribed to" if kind == "channel_subscribed" else "Unsubscribed from"
         return {"title": "TubeArchivist", "message": f"{verb} {data.get('channel') or data.get('channel_id')}",

@@ -97,6 +97,7 @@ class FakeTA:
         self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
         self.no_thumb: set[str] = set()      # in the library without a thumbnail file
         self.task_results: list[dict] = []  # /api/task/by-name/ (stored task results)
+        self.started: list[str] = []         # POST /api/task/by-name/<name>/ (0.21.0)
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.playlists: list[dict] = []
         self.reindexed: list[list[str]] = []   # each POST /api/refresh/'s video IDs
@@ -333,8 +334,16 @@ class FakeTA:
             else:
                 item["status"] = body["status"]
             return 200, body
+        if parts[:3] == ["api", "task", "by-name"] and len(parts) == 4 and method == "POST":
+            if parts[3] not in ("download_pending", "update_subscribed", "run_backup", "thumbnail_check",
+                                "resync_metadata"):   # TASK_CONFIG's api_start
+                return 404, {"error": "can not start task through this endpoint"}
+            self.started.append(parts[3])
+            return 200, {"task_id": f"task-{next(self._ids)}", "status": "PENDING", "task_name": parts[3]}
         if path == "/api/download/" and method == "GET":
             items = [item for item in self.queue.values() if item["status"] == query.get("filter", item["status"])]
+            if query.get("error") in ("true", "false"):   # DownloadListQuerySerializer's error
+                items = [i for i in items if bool(i.get("message")) == (query["error"] == "true")]
             return 200, {"data": items, "paginate": {"total_hits": len(items), "last_page": False}}
         if path == "/api/download/" and method == "POST":
             autostart = query.get("autostart") == "true"
@@ -714,3 +723,69 @@ class FakeJellyfin(_JsonFake):
                                                                      "LastPlayedDate")}
             return 200, {**(body or {}), "ItemId": item_id}
         return 404, None
+
+
+class FakeGluetun:
+    """Gluetun's control server (v3.41, with an API key role): GET and PUT /v1/vpn/status and
+    GET /v1/publicip/ip. Each start of the VPN takes the next address from `addresses`."""
+
+    def __init__(self, key: str = "gluetun-key", addresses: list[str] | None = None):
+        self.key = key
+        self.addresses = list(addresses or ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"])
+        self.address = self.addresses.pop(0)
+        self.status = "running"
+        self.calls: list[tuple[str, str, object]] = []
+        self.lock = threading.Lock()
+
+    def start(self, port: int = 0) -> "FakeGluetun":
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body):
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def handle_any(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"null") if length else None
+                with fake.lock:
+                    fake.calls.append((method, self.path, body))
+                    if self.headers.get("X-API-Key") != fake.key:
+                        self.answer(401, {"error": "unauthorized"})
+                        return
+                    if self.path == "/v1/vpn/status" and method == "GET":
+                        self.answer(200, {"status": fake.status})
+                    elif self.path == "/v1/vpn/status" and method == "PUT":
+                        if body == {"status": "running"} and fake.status != "running":
+                            fake.address = fake.addresses.pop(0) if fake.addresses else fake.address
+                        fake.status = body["status"]
+                        self.answer(200, {"outcome": body["status"]})
+                    elif self.path == "/v1/publicip/ip" and method == "GET":
+                        running = fake.status == "running"
+                        self.answer(200, {"public_ip": fake.address if running else "",
+                                          "country": "Sweden" if running else "",
+                                          "city": "Stockholm" if running else ""})
+                    else:
+                        self.answer(404, {"error": "not found"})
+
+            def do_GET(self):
+                self.handle_any("GET")
+
+            def do_PUT(self):
+                self.handle_any("PUT")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()

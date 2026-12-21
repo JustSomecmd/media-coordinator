@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.15)
+# media-coordinator API contract (v0.16)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.16 (coordinator 0.21.0, asked for by the user on 2026-12-22):** a new VPN server for
+  TubeArchivist's gluetun: `GET /api/vpn`, `POST /api/vpn/switch`, the event
+  `vpn_server_changed` (feature `vpn_switch`). The coordinator also does it by itself when
+  YouTube blocks TubeArchivist. Nothing in v0.15 changed.
 - **v0.15 (coordinator 0.20.0, asked for by the user on 2026-12-21):** the coordinator keeps its own
   rule for when a TubeArchivist video counts as watched, starting as the archive's:
   `GET` and `PUT /api/watched-rule`, `watched_rule` in the ping, the event `watched_rule_changed`
@@ -145,6 +149,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
 | `GET /api/seen/channels` | `app` | (v0.12) Each channel's unseen count, in one request. |
 | `POST /api/seen/unseen` | `app` | (v0.13) These videos count as unseen again. |
+| `GET /api/vpn` | `app` | (v0.16) TubeArchivist's VPN: its state, address and last new server (TubeArchivist's VPN, below). |
+| `POST /api/vpn/switch` | `app` | (v0.16) Pick a new VPN server now. |
 | `GET /api/watched-rule` | `app` | (v0.15) When a TubeArchivist video counts as watched (Progress, below). |
 | `PUT /api/watched-rule` | `app` | (v0.15) Change it. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
@@ -198,6 +204,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `history` (v0.11): `GET /api/history`;
   - `watched_rule` (v0.15): `/api/watched-rule`, `watched_rule` in the ping and the
     `watched_rule_changed` event;
+  - `vpn_switch` (v0.16): `/api/vpn`, `/api/vpn/switch` and the `vpn_server_changed` event.
+    Listed while gluetun is set up on the coordinator's Settings page;
   - `seen_videos` (v0.12): `/api/seen`, `/api/seen/channels` and the `seen_changed` event.
     Listed while the coordinator has a TubeArchivist token;
   - `seen_unmark` (v0.13): `POST /api/seen/unseen`. Listed with `seen_videos`;
@@ -445,7 +453,8 @@ PUT /api/push
   (Android spec AND_3) requires messages encrypted as Web Push messages are (RFC 8291,
   `aes128gcm`); the connector decrypts them.
 - **`types`:** which events to push, of `video_found`, `video_downloaded`, `video_failed`,
-  `ta_blocked`, `channel_subscribed`, `channel_unsubscribed` and `jellyfin_item_added`. Left out,
+  `ta_blocked`, `channel_subscribed`, `channel_unsubscribed`, `jellyfin_item_added`, `video_removed`,
+  `held_video_handed_over`, `held_transcript_changed` and (v0.16) `vpn_server_changed`. Left out,
   `video_downloaded`, `video_failed`, `ta_blocked` and `jellyfin_item_added`.
 - **One endpoint per device** (per token). A new `PUT` replaces it; `DELETE /api/push` takes it
   away, and so does taking back the device's token.
@@ -1039,6 +1048,43 @@ POST /api/holdings/others  {"youtube_ids": [...], "jellyfin_ids": [...], "jrwi_i
   `kinds` says which of a JRWI item's versions (empty for the others); `updated` is when that
   device last sent its list, so an app can say how sure it is.
 - **No event:** apps ask when a page opens.
+
+### TubeArchivist's VPN (v0.16)
+
+TubeArchivist runs behind gluetun, whose control server can stop and start the VPN; gluetun then
+picks a server at random from what its own settings allow (it can't be given one). The coordinator
+uses that (feature `vpn_switch`, listed while gluetun's address and API key are set on its Settings
+page).
+
+```
+GET /api/vpn
+→ {"status": "running", "address": {"public_ip": "203.0.113.2", "country": "…", "city": "…"},
+   "switching": false, "error": null, "attempts": 2,
+   "spell": {"started": 1766400000.0, "last_block": …, "used": 1, "last_switch": …} | null,
+   "last": {"at": "2026-12-22T10:00:00+00:00", "why": "bot detection", "by": "automatic, 1 of 2",
+            "from": {"public_ip": "203.0.113.1", …}, "to": {"public_ip": "203.0.113.2", …},
+            "tries": 1, "seconds": 9.4, "same_address": false} | null}
+
+POST /api/vpn/switch
+→ 202 {"started": true}            (409 with code "busy" while one is under way)
+```
+
+- **A switch:** the VPN is stopped and started again, and the coordinator waits (up to 90 seconds)
+  for it to run on an address. If it comes back on the same address it tries again, three times at
+  most. Then it starts TubeArchivist's download queue again (and the subscription rescan, if bot
+  detection had stopped that), with any downloads that failed with 403 moved to the front.
+- **By itself:** when YouTube's bot detection stops a TubeArchivist task (the `ta_blocked` event),
+  or a download fails with HTTP 403 (TubeArchivist's message on the queue item, looked at every
+  2 minutes), at most `attempts` switches (a setting on the coordinator's page, 2 unless changed,
+  0 for never) for one spell of blocks. A spell ends when TubeArchivist downloads something after a
+  switch, or after 6 hours without a block. Blocks within 3 minutes of a switch count as the same.
+  `spell` shows the current one.
+- **`vpn_server_changed` event** (kept and numbered): `data: {"why", "by", "from", "to",
+  "same_address"}`, as in `last`. `why` is `bot detection`, `HTTP 403` or `asked`; `by` is
+  `automatic, N of M`, the device's name, or `the web page`. It can go to ntfy and UnifiedPush
+  (not by default).
+- **During a switch** TubeArchivist's own pages and API stay reachable; only its way out to the
+  internet drops for a few seconds, so a download running then can fail and is tried again.
 
 ## Notifications
 

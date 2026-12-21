@@ -199,6 +199,28 @@ class TubeArchivist:
         status, body = self._request("POST", f"/api/download/{quote(video_id)}/", body={"status": "priority"})
         self._expect(status, body, "moving a video to the front of the queue")
 
+    def queue_errors(self, max_pages: int = 20) -> list[dict]:
+        """(0.21.0) The download queue's items whose last try failed, with TubeArchivist's `message`
+        (a failed download keeps it, and TubeArchivist skips such items until it's cleared)."""
+        items: list[dict] = []
+        page = 1
+        while page <= max_pages:
+            status, body = self._request("GET", "/api/download/", {"filter": "pending", "error": "true", "page": page})
+            body = self._expect(status, body, "reading the download queue's errors") or {}
+            data = body.get("data") or []
+            items += [item for item in data if isinstance(item, dict)]
+            last = int((body.get("paginate") or {}).get("last_page") or 0)
+            if not data or not last or page >= last:
+                break
+            page += 1
+        return items
+
+    def start_task(self, name: str) -> None:
+        """(0.21.0) Starts one of TubeArchivist's tasks that its API may start (download_pending,
+        update_subscribed): POST /api/task/by-name/<name>/. One that's already running isn't doubled."""
+        status, body = self._request("POST", f"/api/task/by-name/{quote(name)}/")
+        self._expect(status, body, f"starting {name}")
+
     def task_results(self) -> list[dict]:
         """Every task result TubeArchivist keeps (a day's worth, in Redis). Admin-only.
 

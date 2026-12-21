@@ -21,6 +21,7 @@ NTFY_TYPES = {
     "jellyfin_item_added": "Something new is in Jellyfin",
     "channel_subscribed": "A channel is subscribed or unsubscribed in TubeArchivist",
     "video_removed": "A video is found removed from YouTube",
+    "vpn_server_changed": "TubeArchivist's VPN gets a new server",
 }
 NTFY_DEFAULT = ["video_downloaded", "video_failed", "ta_blocked"]
 
@@ -100,6 +101,23 @@ class Connections:
 
     def set_media_path(self, path: str | None) -> None:
         self._set(archiver_media_path=path or None)
+
+    # gluetun (0.21.0): TubeArchivist's VPN, for a new server when YouTube blocks it
+
+    def gluetun(self) -> dict | None:
+        url, key = self._get("gluetun_url"), self._get("gluetun_key")
+        if not url or not key:
+            return None
+        return {"url": url, "key": key}
+
+    def gluetun_url(self) -> str | None:
+        return self._get("gluetun_url")
+
+    def set_gluetun(self, url: str | None, key: str | None, keep_key: bool = False) -> None:
+        values = {"gluetun_url": url or None}
+        if not keep_key:
+            values["gluetun_key"] = key or None
+        self._set(**values)
 
     # ntfy
 

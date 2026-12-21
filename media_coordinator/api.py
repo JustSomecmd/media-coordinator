@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from urllib.parse import parse_qs, unquote
 
@@ -19,12 +20,13 @@ from .progress import CLIENT_TARGETS, parse_time
 from .account import AccountError
 from .holdings import HoldingsError
 from .ta import TAError
+from .vpn import GluetunError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.15"
+CONTRACT = "0.16"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -113,6 +115,9 @@ class ApiMixin:
         elif path == "/api/progress":
             if self.api_device("app") is not None:
                 self.api_progress_get()
+        elif path == "/api/vpn":
+            if self.api_device("app") is not None:
+                self.api_vpn()
         elif path == "/api/watched-rule":
             device = self.api_device("app")
             if device is not None:
@@ -167,6 +172,10 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_seen(path, "POST", device)
+        elif path == "/api/vpn/switch":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_vpn_switch(device)
         elif path == "/api/progress/writes":
             device = self.api_device("app")
             if device is not None:
@@ -181,6 +190,47 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # TubeArchivist's VPN (0.21.0)
+
+    def vpn_state(self, live: bool = True) -> dict | None:
+        vpn = self.page.services.vpn
+        if vpn is None or not self.page.services.connections.gluetun():
+            return None
+        answer = {"status": None, "address": None, "switching": vpn.state["switching"],
+                  "error": vpn.state["error"], "attempts": vpn.attempts(), "spell": vpn.spell(),
+                  "last": (vpn.history() or [None])[0]}
+        if live and not vpn.state["switching"]:
+            try:
+                client = vpn.client()
+                answer["status"] = client.status()
+                answer["address"] = client.public_ip()
+            except GluetunError as err:
+                answer["error"] = str(err)
+        return answer
+
+    def api_vpn(self) -> None:
+        state = self.vpn_state()
+        if state is None:
+            self.api_error(404, "not_found", "Gluetun isn't set up on the coordinator's Settings page")
+            return
+        self.api_json(200, state)
+
+    def api_vpn_switch(self, device: dict) -> None:
+        vpn = self.page.services.vpn
+        if vpn is None or not self.page.services.connections.gluetun():
+            self.api_error(404, "not_found", "Gluetun isn't set up on the coordinator's Settings page")
+            return
+        if vpn.state["switching"]:
+            self.api_error(409, "busy", "A new server is already being picked")
+            return
+        def go():
+            try:
+                vpn.switch("asked", device["name"])
+            except GluetunError:
+                pass   # said in the log and in GET /api/vpn's error
+        threading.Thread(target=go, name="vpn-switch", daemon=True).start()
+        self.api_json(202, {"started": True})
 
     # the watched rule for TubeArchivist videos (0.20.0)
 

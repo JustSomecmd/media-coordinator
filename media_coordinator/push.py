@@ -52,7 +52,7 @@ RECORD_SIZE = 4096
 TTL = 86400                 # how long the push server may hold a message for a phone that's off
 PUSH_TYPES = ["video_found", "video_downloaded", "video_failed", "ta_blocked", "channel_subscribed",
               "channel_unsubscribed", "jellyfin_item_added", "video_removed", "held_video_handed_over",
-              "held_transcript_changed"]
+              "held_transcript_changed", "vpn_server_changed"]
 DEFAULT_TYPES = ["video_downloaded", "video_failed", "ta_blocked", "jellyfin_item_added"]
 
 
