@@ -263,7 +263,7 @@ class Services:
         if self.holdings is not None:
             extra += ["holdings"]
         if self.progress is not None:
-            extra += ["history"]
+            extra += ["history", "watched_rule"]
         if self.jellyfin is not None and self.connections.jellyfin():
             extra.append("jellyfin_events")
         return extra
@@ -542,7 +542,23 @@ class Page:
             plugin_html = ("<p class=\"hint\">When switching to On, also turn off the TubeArchivist plugin's playback "
                            "sync in Jellyfin (Dashboard, Plugins, TubeArchivistMetadata), so the two don't race. "
                            f"The coordinator can't check it: {esc(plugin.get('why') or 'unknown')}.</p>")
-        rule = hub.watched_left()
+        rule = hub.watched_rule()
+        where = {"saved": f"set {('by ' + rule['device'] + ' ') if rule['device'] else ''}"
+                          f"{('on ' + rule['updated'][:10]) if rule['updated'] else ''}".strip(),
+                 "default": "the archive's default, until the archiver has been read"}[rule["source"]]
+        rule_html = (
+            "<h3>When a TubeArchivist video counts as watched</h3>"
+            "<form method=\"post\" action=\"settings/watched\" class=\"stack\">"
+            f"<label>Seconds left <input type=\"number\" name=\"left_seconds\" min=\"0\" max=\"3600\" step=\"1\" "
+            f"value=\"{rule['left_seconds']:g}\"></label>"
+            f"<label>Or, for a shorter video, the last <input type=\"number\" name=\"short_percent\" min=\"0\" "
+            f"max=\"50\" step=\"0.5\" value=\"{rule['short_percent']:g}\"> % of it</label>"
+            "<button>Save</button></form>"
+            f"<p class=\"hint\">Now: watched with {rule['left_seconds']:.0f} seconds or less left, or the last "
+            f"{rule['short_percent']:g}% of something shorter ({esc(where)}). 0 means within a second of the end. "
+            "The coordinator's own rule, which the apps can change too; it started as the archive's. JRWI "
+            "episodes keep the archive's rule, and Jellyfin's own movies and episodes too "
+            f"({hub.watched_left():.0f} seconds now).</p>")
         until = time.time()
         _, summary = compare(self.db, until - 7 * 86400, until)
 
@@ -571,9 +587,7 @@ class Page:
         return ("<div class=\"panel\"><h2>Progress</h2>"
                 "<form method=\"post\" action=\"settings/progress\" class=\"stack\">"
                 f"<fieldset><legend>Writing to the other servers</legend>{choices}</fieldset>"
-                "<button>Save</button></form>" + plugin_html +
-                f"<p class=\"hint\">Watched when {rule:.0f} seconds or less are left (or the last 5% of something "
-                "shorter), the archive's rule from its Settings.</p>" + compared + written + "</div>")
+                "<button>Save</button></form>" + plugin_html + rule_html + compared + written + "</div>")
 
     def links_panel(self) -> str:
         linker = self.services.links
@@ -1535,6 +1549,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_progress_put(device)
+        elif path == "/api/watched-rule" and method == "PUT":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_watched_rule("PUT", device)
         elif path == "/api/holdings" and method == "PUT":
             device = self.api_device("app")
             if device is not None:
@@ -1582,7 +1600,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         if path.startswith("/settings/") and path[len("/settings/"):].split("/")[0] in ("jellyfin", "archiver", "ntfy",
                                                                                      "links", "progress", "lists",
                                                                                      "account", "account/playlists",
-                                                                                     "reindex", "subscribers", "seen",
+                                                                                     "reindex", "subscribers", "seen", "watched",
                                                                                      "server"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
@@ -1684,7 +1702,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         services = self.page.services
         flash = None
         if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex", "subscribers",
-                                 "server", "seen"):
+                                 "server", "seen", "watched"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -1810,6 +1828,17 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                              else "Saved: off.")
                 except ValueError:
                     flash = ("bad", "The tries should be a whole number from 0 to 20.")
+        elif what == "watched":
+            hub = services.progress
+            try:
+                left = float(form.get("left_seconds", ""))
+                share = float(form.get("short_percent", ""))
+                if hub is None:
+                    raise ValueError("progress isn't kept here")
+                hub.save_rule(left, share, "the web page")
+                flash = ("ok", f"Saved: watched with {left:.0f} seconds left, or the last {share:g}% of a shorter video.")
+            except ValueError as err:
+                flash = ("bad", f"Nothing saved: {err}.")
         elif what == "seen":
             if services.seen is None:
                 flash = ("bad", "Seen videos aren't kept here.")

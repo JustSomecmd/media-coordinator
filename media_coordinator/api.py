@@ -24,7 +24,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.14"
+CONTRACT = "0.15"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -113,6 +113,10 @@ class ApiMixin:
         elif path == "/api/progress":
             if self.api_device("app") is not None:
                 self.api_progress_get()
+        elif path == "/api/watched-rule":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_watched_rule("GET", device)
         elif path == "/api/history":
             if self.api_device("app") is not None:
                 self.api_history()
@@ -177,6 +181,34 @@ class ApiMixin:
                     self.api_links(body)
         else:
             self.api_error(404, "not_found", "No such endpoint")
+
+    # the watched rule for TubeArchivist videos (0.20.0)
+
+    def api_watched_rule(self, method: str, device: dict) -> None:
+        hub = self.page.services.progress
+        if hub is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        if method == "PUT":
+            body = self.read_json()
+            if not isinstance(body, dict):
+                self.api_error(400, "bad_request", "Send {\"left_seconds\": 120, \"short_percent\": 5}")
+                return
+            old = hub.watched_rule()
+            values = {}
+            for field in ("left_seconds", "short_percent"):
+                value = body.get(field, old[field])
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    self.api_error(400, "bad_request", f"{field} should be a number")
+                    return
+                values[field] = float(value)
+            try:
+                hub.save_rule(values["left_seconds"], values["short_percent"], device["name"])
+            except ValueError as err:
+                self.api_error(400, "bad_request", str(err))
+                return
+        rule = hub.watched_rule()
+        self.api_json(200, {key: rule[key] for key in ("left_seconds", "short_percent", "source", "updated", "device")})
 
     # watch history (0.15.0)
 
@@ -611,6 +643,8 @@ class ApiMixin:
         answer = {"name": "media-coordinator", "version": VERSION, "contract": CONTRACT, "features": features}
         if self.page.services.progress is not None:
             answer["progress_writes"] = self.page.services.progress.mode()
+            rule = self.page.services.progress.watched_rule()   # (v0.15)
+            answer["watched_rule"] = {"left_seconds": rule["left_seconds"], "short_percent": rule["short_percent"]}
         if self.bearer() is not None:
             device = self.devices.verify(self.bearer(), self.client_address[0])
             if device is None:

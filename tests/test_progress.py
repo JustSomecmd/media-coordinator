@@ -479,6 +479,39 @@ class HistoryTest(AppSessionTest):
         self.assertTrue(any(i.get("youtube_id") == "Plain000004" for i in self.hub.store.history(day)))
 
 
+class WatchedRuleTest(AppSessionTest):
+    """0.20.0: the coordinator's own rule for TubeArchivist videos, the archive's at first."""
+
+    def test_starts_as_the_archives_then_stays(self):
+        self.db.set_meta("archiver_watched_left", "90")
+        rule = self.hub.watched_rule()
+        self.assertEqual((rule["left_seconds"], rule["short_percent"], rule["source"]), (90.0, 5.0, "saved"))
+        self.db.set_meta("archiver_watched_left", "300")            # the archive changes later
+        self.assertEqual(self.hub.watched_rule()["left_seconds"], 90.0)
+        self.assertEqual(self.hub.watched_left(), 300.0)            # JRWI keeps the archive's own
+
+    def test_the_default_before_the_archiver_is_read(self):
+        rule = self.hub.watched_rule()
+        self.assertEqual((rule["left_seconds"], rule["source"]), (120.0, "default"))
+        self.assertIsNone(self.db.get_meta("watched_rule"))
+
+    def test_a_saved_rule_decides_tubearchivist_videos_only(self):
+        self.db.set_meta("archiver_watched_left", "120")
+        self.hub.save_rule(600, 20, "Pixel")
+        record = self.hub.app_save("youtube", "Plain000009", {"position": 4000 - 500, "duration": 4000},
+                                      PIXEL)
+        self.assertTrue(record["finished"])                          # 500 s left of 4000, under 600
+        record = self.hub.app_save("youtube", "Plain000008", {"position": 1000 - 190, "duration": 1000},
+                                      PIXEL)
+        self.assertTrue(record["finished"])                          # 20% of 1000 s is 200 s
+        record = self.hub.app_save("jellyfin", "jf-film", {"position": 6000 - 500, "duration": 6000}, PIXEL)
+        self.assertFalse(record["finished"])                         # Jellyfin's own: the archive's 120 s
+        told = [e for e in self.events.after(0, 100) if e["type"] == "watched_rule_changed"]
+        self.assertEqual(told[-1]["data"], {"left_seconds": 600.0, "short_percent": 20.0, "device": "Pixel"})
+        with self.assertRaises(ValueError):
+            self.hub.save_rule(5000, 5, "Pixel")
+
+
 class IdleStopTest(AppSessionTest):
     """Note 17 of claude/winchivist-notes.md (2026-12-13): "These Items Are Becoming Meta" was saved
     by the coordinator as watched, from Jellyfin, with no app's write beside it. Jellyfin stops a
@@ -639,6 +672,19 @@ class ApiTest(Fixture):
         self.assertEqual(by_id[Y2]["video"]["title"], "A video")
         self.assertNotIn("video", by_id[gone])                            # history keeps it, without one
 
+    def test_the_watched_rule_calls(self):
+        """0.20.0: GET and PUT /api/watched-rule, and the rule in the ping."""
+        self.db.set_meta("archiver_watched_left", "120")
+        ping = self.call("GET", "/api/ping")[1]
+        self.assertIn("watched_rule", ping["features"])
+        self.assertEqual(ping["watched_rule"], {"left_seconds": 120.0, "short_percent": 5.0})
+        status, rule = self.call("PUT", "/api/watched-rule", {"left_seconds": 60})
+        self.assertEqual((status, rule["left_seconds"], rule["short_percent"], rule["device"]), (200, 60.0, 5.0, "Pixel"))
+        self.assertEqual(self.call("GET", "/api/watched-rule")[1]["left_seconds"], 60.0)
+        self.assertEqual(self.call("PUT", "/api/watched-rule", {"left_seconds": "a minute"})[0], 400)
+        self.assertEqual(self.call("PUT", "/api/watched-rule", {"short_percent": 90})[0], 400)
+        self.assertEqual(self.call("PUT", "/api/watched-rule", [1])[0], 400)
+
     def test_on_the_stream(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.request("GET", "/api/stream", headers={"Authorization": f"Bearer {self.token}"})
@@ -657,7 +703,13 @@ class ApiTest(Fixture):
     def test_settings(self):
         page = self.browser.get("/settings")[2]
         self.assertIn('value="log" checked', page)
-        self.assertIn("Watched when 120 seconds or less are left", page)
+        self.assertIn("Now: watched with 120 seconds or less left", page)
+        self.browser.post("/settings/watched", {"left_seconds": "300", "short_percent": "10"})
+        page = self.browser.get("/settings")[2]
+        self.assertIn("Now: watched with 300 seconds or less left, or the last 10%", page)
+        self.assertEqual(self.hub.watched_rule()["device"], "the web page")
+        self.browser.post("/settings/watched", {"left_seconds": "-5", "short_percent": "10"})
+        self.assertEqual(self.hub.watched_rule()["left_seconds"], 300.0)   # refused
         self.browser.post("/settings/progress", {"mode": "on"})
         self.assertEqual(self.hub.mode(), "on")
         self.assertEqual(self.call("GET", "/api/ping")[1]["progress_writes"], "on")

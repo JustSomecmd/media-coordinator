@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import collections
 import itertools
+import json
 import logging
 import queue
 import threading
@@ -111,6 +112,9 @@ MODES = ("off", "log", "on")
 DEFAULT_MODE = "log"
 DEVICE = "media-coordinator"       # the device name on the coordinator's saves to the archiver
 WATCHED_LEFT_DEFAULT = 120.0       # the archive's default, used until its ping has been read
+SHORT_PERCENT_DEFAULT = 5.0         # the archive's share of a short video (fixed there)
+LEFT_MAX = 3600.0                   # the coordinator's own rule (0.20.0): seconds left, 0 to an hour
+PERCENT_MAX = 50.0                  # and the share of a shorter video, 0 to half
 ARCHIVER_EVERY = 15
 ARCHIVER_OVERLAP = 6 * 3600.0  # (0.9.1) look back this far for archive saves sent later with an older time
 ECHO_SECONDS = 120
@@ -157,13 +161,15 @@ def clock_text(seconds: float) -> str:
     return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
 
 
-def is_watched(position: float | None, duration: float | None, watched_left: float) -> bool | None:
-    """The archive's rule (its contract v0.22): watched when what's left is at most `watched_left`
-    seconds, or 5% of the length when that's shorter; at most a second when `watched_left` is 0.
-    None when there's no length to go by."""
+def is_watched(position: float | None, duration: float | None, watched_left: float,
+               short_percent: float = 5.0) -> bool | None:
+    """The archive's rule (its contract v0.22), and the coordinator's own for TubeArchivist videos
+    since 0.20.0: watched when what's left is at most `watched_left` seconds, or `short_percent` of
+    the length when that's shorter; at most a second when either is 0. None when there's no length
+    to go by."""
     if position is None or not duration or duration <= 0:
         return None
-    window = 1.0 if watched_left <= 0 else min(watched_left, 0.05 * duration)
+    window = 1.0 if watched_left <= 0 or short_percent <= 0 else min(watched_left, short_percent / 100 * duration)
     return duration - position <= window
 
 
@@ -406,11 +412,50 @@ class Progress(threading.Thread):
         self.store.note_write("save", key, text + (", watched" if finished else ""), self.mode(), None)
 
     def watched_left(self) -> float:
+        """The archive's rule, for JRWI episodes and Jellyfin's own items."""
         value = self.db.get_meta("archiver_watched_left")
         try:
             return float(value) if value is not None else WATCHED_LEFT_DEFAULT
         except ValueError:
             return WATCHED_LEFT_DEFAULT
+
+    # -- the coordinator's own rule for TubeArchivist videos (0.20.0) ----------------------------
+
+    def watched_rule(self) -> dict:
+        """When a TubeArchivist video counts as watched: kept by the coordinator, set on its page or
+        by an app. Until one is saved it's the archive's (`watched_left`, and its 5%), saved as the
+        coordinator's own as soon as the archiver's ping has been read, so a later change in the
+        archive no longer moves it."""
+        raw = self.db.get_meta("watched_rule")
+        if raw:
+            try:
+                rule = json.loads(raw)
+                return {"left_seconds": float(rule["left_seconds"]), "short_percent": float(rule["short_percent"]),
+                        "source": "saved", "updated": rule.get("updated"), "device": rule.get("device")}
+            except (ValueError, KeyError, TypeError):
+                pass
+        if self.db.get_meta("archiver_watched_left") is not None:
+            self.save_rule(self.watched_left(), SHORT_PERCENT_DEFAULT, "the archive", tell=False)
+            return self.watched_rule()
+        return {"left_seconds": WATCHED_LEFT_DEFAULT, "short_percent": SHORT_PERCENT_DEFAULT,
+                "source": "default", "updated": None, "device": None}
+
+    def save_rule(self, left_seconds: float, short_percent: float, device: str | None, tell: bool = True) -> dict:
+        if not (0 <= left_seconds <= LEFT_MAX) or not (0 <= short_percent <= PERCENT_MAX):
+            raise ValueError(f"seconds left is 0 to {LEFT_MAX:.0f}, the share 0 to {PERCENT_MAX:.0f}%")
+        self.db.set_meta("watched_rule", json.dumps({"left_seconds": float(left_seconds),
+                                                     "short_percent": float(short_percent),
+                                                     "updated": iso(self.clock()), "device": device}))
+        rule = self.watched_rule()
+        if tell and self.store.events is not None:
+            self.store.events.add("watched_rule_changed", {"left_seconds": rule["left_seconds"],
+                                                           "short_percent": rule["short_percent"],
+                                                           "device": device})
+        return rule
+
+    def ta_watched(self, position: float | None, duration: float | None) -> bool | None:
+        rule = self.watched_rule()
+        return is_watched(position, duration, rule["left_seconds"], rule["short_percent"])
 
     # -- saves from the apps ---------------------------------------------------------------
 
@@ -448,7 +493,8 @@ class Progress(threading.Thread):
         mark_only = body.get("finished") is not None and old is not None and \
             abs(float(position) - (old["position"] or 0)) < 1    # a watched button, not a play
         if finished is None:
-            finished = bool(is_watched(float(position), duration, self.watched_left()))
+            finished = bool(self.ta_watched(float(position), duration) if kind == "youtube"
+                            else is_watched(float(position), duration, self.watched_left()))
         record, changed = self.store.save(kind, key, float(position), duration, finished, updated_at,
                                           device["name"], player, "app")
         if not mark_only:
@@ -700,7 +746,8 @@ class Progress(threading.Thread):
                 continue
             duration = self.item_duration(item_id)
             kind, key = ("youtube", row["youtube_id"]) if row is not None and row["youtube_id"] else ("jellyfin", item_id)
-            finished = played or bool(is_watched(position, duration, self.watched_left()))
+            finished = played or bool(self.ta_watched(position, duration) if kind == "youtube"
+                                      else is_watched(position, duration, self.watched_left()))
             if played:
                 position = duration or position
             record, changed = self.store.save(kind, key, position, duration, finished, stamp, "Jellyfin", None,

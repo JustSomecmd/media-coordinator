@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.14)
+# media-coordinator API contract (v0.15)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.15 (coordinator 0.20.0, asked for by the user on 2026-12-21):** the coordinator keeps its own
+  rule for when a TubeArchivist video counts as watched, starting as the archive's:
+  `GET` and `PUT /api/watched-rule`, `watched_rule` in the ping, the event `watched_rule_changed`
+  (feature `watched_rule`). Nothing else changed: JRWI episodes and Jellyfin's own items keep the
+  archive's rule.
 - **v0.14 (coordinator 0.19.0, from the Tubedroid chat's note of 2026-12-20 after its optimization
   pass):** `newest_download` on each channel of `GET /api/channels/sizes`, and `sort=newest`;
   with `video=1`, TubeArchivist's video object on the entries of `GET /api/continue` and
@@ -140,6 +145,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
 | `GET /api/seen/channels` | `app` | (v0.12) Each channel's unseen count, in one request. |
 | `POST /api/seen/unseen` | `app` | (v0.13) These videos count as unseen again. |
+| `GET /api/watched-rule` | `app` | (v0.15) When a TubeArchivist video counts as watched (Progress, below). |
+| `PUT /api/watched-rule` | `app` | (v0.15) Change it. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
 | `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
@@ -189,6 +196,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     since v0.5 the `progress_writes_changed` event;
   - `progress_compare` (v0.6): `POST /api/progress/writes`;
   - `history` (v0.11): `GET /api/history`;
+  - `watched_rule` (v0.15): `/api/watched-rule`, `watched_rule` in the ping and the
+    `watched_rule_changed` event;
   - `seen_videos` (v0.12): `/api/seen`, `/api/seen/channels` and the `seen_changed` event.
     Listed while the coordinator has a TubeArchivist token;
   - `seen_unmark` (v0.13): `POST /api/seen/unseen`. Listed with `seen_videos`;
@@ -211,6 +220,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 - **`progress_writes` (v0.4):** `off`, `log` or `on`: whether the coordinator writes places and
   watched marks to TubeArchivist, Jellyfin and the archiver (Progress, below). Present with the
   `progress` feature. Apps go on writing those themselves unless it's `on`.
+- **`watched_rule` (v0.15):** `{"left_seconds", "short_percent"}`, when a TubeArchivist video
+  counts as watched (Progress, below). Present with the `progress` feature.
 
   Features that depend on a connection come and go with it, so an app reads them from each ping
   rather than once.
@@ -474,10 +485,41 @@ PUT /api/progress
   characters); `updated_at`, for a save made earlier (offline), with a UTC offset; `finished`,
   `true` or `false` to decide it outright (a watched button), or left out for the coordinator
   to decide. `device` comes from the token.
-- **Watched:** a save without `finished` is watched when what's left is at most the archiver's
-  `watched_left` seconds (from its ping, 120 until it's been read), or the last 5% of
-  something shorter; and not watched further back, so playing a watched video again from
-  earlier takes the mark off. The answer's `finished` says what was decided.
+- **Watched:** a save without `finished` is watched when what's left is at most the rule's
+  seconds, or its share of something shorter; and not watched further back, so playing a watched
+  video again from earlier takes the mark off. The answer's `finished` says what was decided.
+  For a TubeArchivist video the rule is the coordinator's own (v0.15, below); for Jellyfin's own
+  movies and episodes it's the archive's (`watched_left` from its ping, 120 until it's been read,
+  and 5%).
+
+**The watched rule for TubeArchivist videos (v0.15, feature `watched_rule`):**
+
+```
+GET /api/watched-rule
+→ {"left_seconds": 120.0, "short_percent": 5.0, "source": "saved",
+   "updated": "2026-12-21T10:00:00+00:00", "device": "the archive"}
+
+PUT /api/watched-rule  {"left_seconds": 60}
+→ the same, as saved, with "device": "Pixel"
+```
+
+- **The coordinator's own:** watched when at most `left_seconds` are left, or the last
+  `short_percent` of a video where that's shorter (0 for either: within a second of the end).
+  It decides every TubeArchivist video: saves from the apps without `finished`, and plays of
+  TubeArchivist's copies in Jellyfin's own clients. JRWI episodes keep the archive's rule, as the
+  archive decides them, and so do Jellyfin's own movies and episodes.
+- **Where it starts:** with the archive's (`watched_left` from the archiver's ping, and 5%),
+  saved as the coordinator's own the first time the coordinator has read the archiver's ping, so
+  a later change in the archive doesn't move it. `source` is `saved` from then on (`device` is
+  `the archive` for that first copy), or `default` (120 and 5, nothing saved) before the
+  archiver's ping has been read.
+- **`PUT`:** either field or both; one left out keeps its value. `left_seconds` 0 to 3600,
+  `short_percent` 0 to 50; anything else is `400`. It applies to saves from then on; marks
+  already given aren't decided again. The coordinator's Settings page changes it too.
+- **In the ping:** `watched_rule: {"left_seconds", "short_percent"}` beside `progress_writes`, so
+  an app can say "N minutes left" by the same rule without asking.
+- **`watched_rule_changed` event** (kept and numbered): `data: {"left_seconds", "short_percent",
+  "device"}`, when it's changed (not for the first copy from the archive).
 - **Older saves:** a save whose `updated_at` is older than what's kept changes nothing, and the
   answer is what's kept, so a late offline save can't undo a play since on another device.
 - **The answer** is what's kept after the save. `source` is `app`, or `jellyfin` for a place
