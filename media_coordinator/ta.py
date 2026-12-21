@@ -171,8 +171,10 @@ class TubeArchivist:
 
     def thumbnail(self, video_id: str) -> tuple[bytes, str] | None:
         """The thumbnail TubeArchivist keeps for a video in its library, with its type; None if it has none."""
+        # Not "image/*" alone: the thumbnail view is a DRF APIView, whose content negotiation knows
+        # only JSON and HTML and answers 406 to anything else, before the view runs (0.19.1).
         status, raw, content_type = self._exchange("GET", f"/media/thumb/video/{quote(video_id)}.jpg",
-                                                   accept="image/*")
+                                                   accept="image/jpeg, */*;q=0.5")
         if status == 404:
             return None
         if status != 200 or not content_type.startswith("image/"):

@@ -69,6 +69,18 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _acceptable(accept: str | None) -> bool:
+    """DRF's DefaultContentNegotiation with JSONRenderer and BrowsableAPIRenderer: an Accept header
+    has to allow application/json or text/html (a missing header allows anything)."""
+    if not accept:
+        return True
+    for part in accept.split(","):
+        kind = part.split(";")[0].strip().lower()
+        if kind in ("*/*", "application/*", "application/json", "text/*", "text/html"):
+            return True
+    return False
+
+
 class FakeTA:
     def __init__(self, token: str = "secret-token", page_size: int = 2):
         self.tokens = {token: True}          # token -> whether its user is an admin
@@ -208,6 +220,11 @@ class FakeTA:
             given = (handler.headers.get("Authorization") or "").removeprefix("Token ")
             if given not in self.tokens:
                 self._send(handler, 401, {"detail": "Invalid token."})
+                return
+            if not _acceptable(handler.headers.get("Accept")):
+                # Every TubeArchivist view is a DRF APIView, thumbnails included: its content
+                # negotiation runs first and knows only JSON and HTML (v0.6.1, DRF 3.18.3).
+                self._send(handler, 406, {"detail": "Could not satisfy the request Accept header."})
                 return
             if parsed.path.startswith("/api/download/") and not self.tokens[given]:
                 self._send(handler, 403, {"detail": "You do not have permission to perform this action."})
