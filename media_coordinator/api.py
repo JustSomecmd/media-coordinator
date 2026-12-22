@@ -26,7 +26,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.17"
+CONTRACT = "0.18"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -151,7 +151,12 @@ class ApiMixin:
                 elif path == "/api/settings":
                     self.api_json(200, account.settings())
                 elif path == "/api/playlist-sessions":
-                    self.api_json(200, {"sessions": account.sessions()})
+                    sessions = account.sessions()
+                    lookup = self.page.services.videos
+                    if (self.query().get("video") or "") in ("1", "true") and lookup is not None \
+                            and self.watcher.ta.has_token():
+                        sessions = lookup.session_videos(sessions)   # (0.23.0)
+                    self.api_json(200, {"sessions": sessions})
                 else:
                     self.api_json(200, account.servers())
         else:

@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.17)
+# media-coordinator API contract (v0.18)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,12 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.18 (coordinator 0.23.0, from the Tubedroid chat's two notes of 2026-12-22, asked for by the
+  user):** `GET /api/playlist-sessions?video=1` gives each session the video to carry on with,
+  its number and the playlist's name (feature `playlist_session_videos`); the `tubearchivist`
+  part of each link in `/api/links` gains `thumb_url`, TubeArchivist's path to its thumbnail.
+  Nothing in v0.17 changed: without `video=1` the sessions answer as before, and an app that
+  doesn't know `thumb_url` ignores it.
 - **v0.17 (coordinator 0.22.0, from the Tubedroid chat's note of 2026-12-22, asked for by the
   user):** every video ID TubeArchivist holds for a channel in one request,
   `GET /api/channels/<channel ID>/videos` (feature `channel_videos`). Nothing in v0.16 changed,
@@ -167,7 +173,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/channels/<channel ID>/videos?type=` | `app` | (v0.17) Every video ID TubeArchivist holds for a channel (Lists, below). |
 | `GET /api/settings` | `app` | (v0.8) The shared settings (The account, below). |
 | `PATCH /api/settings` | `app` | (v0.8) Change some, each with when the device changed it. |
-| `GET /api/playlist-sessions` | `app` | (v0.8) The playlists being watched through, and where each is. |
+| `GET /api/playlist-sessions?video=1` | `app` | (v0.8) The playlists being watched through, and where each is. `video=1` (v0.18): with the video to carry on with. |
 | `PUT /api/playlist-sessions/{playlistId}` | `app` | (v0.8) One playlist's place. |
 | `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
 | `PUT /api/holdings` | `app` | (v0.9) This device's whole list of downloads, replacing the last (Downloads across devices, below). |
@@ -230,6 +236,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
+  - `playlist_session_videos` (v0.18): `video=1` on `GET /api/playlist-sessions`. Listed while
+    the coordinator has a TubeArchivist token;
   - `server_addresses` (v0.8): `GET /api/servers`;
   - `holdings` (v0.9): `/api/holdings`, `/api/holdings/others`, and the events
     `held_video_handed_over` and `held_transcript_changed`.
@@ -419,7 +427,12 @@ POST /api/links  {"youtube_ids": ["…"], "jellyfin_ids": ["…"], "jrwi_posts":
 - **`youtube_id`:** the YouTube video it is or has: the one asked, a Jellyfin item's, or the
   JRWI item's YouTube version. `null` when there's none.
 - **`tubearchivist`:** set when TubeArchivist has the video; `null` when it doesn't or isn't
-  known. `channel_id` when known.
+  known. `channel_id` when known. `thumb_url` (v0.18): TubeArchivist's own path to the video's
+  thumbnail (its `vid_thumb_url`, such as `/cache/videos/…`), to fetch from TubeArchivist with the
+  app's own token, or `null` when not known. It comes from the coordinator's whole read of
+  TubeArchivist's videos (the channels' sizes, below: every 6 hours, with new downloads added
+  within a minute) or from its own lookup of a video, so a video TubeArchivist has had a few
+  minutes has it. A video in that read also counts as held by TubeArchivist without a lookup.
 - **`jellyfin`:** every Jellyfin item for it: TubeArchivist's copy (`source` `tubearchivist`,
   matched by the TubeArchivist plugin's provider ID, else TubeArchivist's file name) and the
   archiver's video (`source` `jrwi`, matched by `ProviderIds.jrwi`, else `[jrwi-<post>]` in the
@@ -997,6 +1010,24 @@ PUT /api/playlist-sessions/PL…
 - **`playlist_session_changed` event** (kept and numbered): `data: {"session": {...}, "device":
   "Pixel"}`, once per note that changed what's kept. `device` is `Jellyfin` for a note read from
   Jellyfin's copy (below).
+- **The video to carry on with (v0.18, feature `playlist_session_videos`):** with `video=1`,
+  each session not yet `done` gains:
+  - **`video`:** TubeArchivist's own video object (as `video=1` on `/api/continue` gives it, with
+    the coordinator's place and watched mark laid over its `player`): the session's `videoId`
+    while it isn't watched, else the next downloaded entry after it in the playlist's order (as
+    TubeArchivist lists `playlist_entries`). `null` when there's none left, so the playlist is
+    done.
+  - **`number`** and **`count`:** that video's place among the playlist's downloaded entries,
+    counted from 1 (`null` with no `video`, or when the session's video isn't among them), and
+    how many downloaded entries there are.
+  - **`playlist`:** `{"name", "channel_name"}`, TubeArchivist's `playlist_name` and
+    `playlist_channel`.
+  - **A playlist TubeArchivist no longer has:** `video`, `number`, `count` and `playlist` all
+    `null`.
+  - **Left as it is,** without these fields: a `done` session, and one whose playlist or video
+    TubeArchivist couldn't be asked about just then, so an app asks TubeArchivist for it as now.
+  - **Cost:** the playlists are asked of TubeArchivist four at once, and the videos as for
+    `/api/continue`; each answer is kept 3 minutes.
 - **Jellyfin's copy:** the apps kept these in the Jellyfin user's display preferences
   (`/DisplayPreferences/tubedroid?client=tubedroid`, `CustomPrefs.playlistSessions`). The
   coordinator reads that copy as soon as it's signed in to Jellyfin and merges it in, so no place

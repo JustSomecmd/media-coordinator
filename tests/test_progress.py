@@ -672,6 +672,47 @@ class ApiTest(Fixture):
         self.assertEqual(by_id[Y2]["video"]["title"], "A video")
         self.assertNotIn("video", by_id[gone])                            # history keeps it, without one
 
+    def test_playlist_sessions_with_their_video(self):
+        """0.23.0: GET /api/playlist-sessions?video=1, each session with the video to carry on with."""
+        from media_coordinator.videos import VideoLookup
+        page = self.server.RequestHandlerClass.page
+        page.services.videos = VideoLookup(self.watcher.ta, self.db)
+        sessions = [
+            {"playlistId": "PLa", "playlistName": "A", "videoId": "pla00000001", "updatedAt": 3, "done": False},
+            {"playlistId": "PLb", "playlistName": "B", "videoId": "plb00000001", "updatedAt": 2, "done": False},
+            {"playlistId": "PLgone", "playlistName": "G", "videoId": "x", "updatedAt": 1, "done": False},
+            {"playlistId": "PLc", "playlistName": "C", "videoId": "plc00000002", "updatedAt": 0, "done": True}]
+        page.services.account = type("A", (), {"sessions": lambda self: sessions})()
+        self.assertIn("playlist_session_videos", self.call("GET", "/api/ping")[1]["features"])
+
+        def playlist(pid, entries):
+            self.ta.add_playlist(pid, "Name " + pid)
+            self.ta.playlists[-1].update({"playlist_channel": "Chan", "playlist_entries": [
+                {"youtube_id": vid, "idx": n, "downloaded": down, "title": vid, "uploader": None}
+                for n, (vid, down) in enumerate(entries)]})
+        playlist("PLa", [("pla00000000", True), ("pla00000001", True), ("pla00000002", True)])
+        playlist("PLb", [("plb00000001", True), ("plb0skipped", False), ("plb00000003", True)])
+        for vid in ("pla00000000", "pla00000001", "pla00000002", "plb00000001", "plb00000003"):
+            self.ta.add_video(vid)
+        self.ta.videos["plb00000001"]["player"]["watched"] = True           # watched: on to the next downloaded
+        plain = self.call("GET", "/api/playlist-sessions")[1]["sessions"]
+        self.assertNotIn("video", plain[0])
+        got = {s["playlistId"]: s for s in self.call("GET", "/api/playlist-sessions?video=1")[1]["sessions"]}
+        self.assertEqual((got["PLa"]["video"]["youtube_id"], got["PLa"]["number"], got["PLa"]["count"]),
+                         ("pla00000001", 2, 3))
+        self.assertEqual(got["PLa"]["playlist"], {"name": "Name PLa", "channel_name": "Chan"})
+        self.assertEqual((got["PLb"]["video"]["youtube_id"], got["PLb"]["number"], got["PLb"]["count"]),
+                         ("plb00000003", 2, 2))
+        self.assertEqual((got["PLgone"]["video"], got["PLgone"]["playlist"]), (None, None))
+        self.assertNotIn("video", got["PLc"])                                # done: as it is
+        # the last one watched (the coordinator's mark): nothing left
+        self.call("PUT", "/api/progress", {"youtube_id": "pla00000001", "position": 600, "duration": 600})
+        page.services.videos = VideoLookup(self.watcher.ta, self.db)
+        sessions[0]["videoId"] = "pla00000002"
+        self.ta.videos["pla00000002"]["player"]["watched"] = True
+        got = {s["playlistId"]: s for s in self.call("GET", "/api/playlist-sessions?video=1")[1]["sessions"]}
+        self.assertEqual((got["PLa"]["video"], got["PLa"]["number"], got["PLa"]["count"]), (None, None, 3))
+
     def test_the_watched_rule_calls(self):
         """0.20.0: GET and PUT /api/watched-rule, and the rule in the ping."""
         self.db.set_meta("archiver_watched_left", "120")

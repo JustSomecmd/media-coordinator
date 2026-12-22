@@ -262,6 +262,8 @@ class Services:
                 extra += ["video_objects"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
+            if ta_ready and self.videos is not None:
+                extra += ["playlist_session_videos"]
         if self.holdings is not None:
             extra += ["holdings"]
         if self.progress is not None:

@@ -158,6 +158,15 @@ class TubeArchivist:
             return None
         return self._expect(status, body, "looking up a video")
 
+    def playlist(self, playlist_id: str) -> dict | None:
+        """(0.23.0) GET /api/playlist/<id>/ (PlaylistApiView): the playlist with its
+        `playlist_entries` (`youtube_id`, `idx`, `downloaded`, ...) in the playlist's order; None
+        when TubeArchivist hasn't got it."""
+        status, body = self._request("GET", f"/api/playlist/{quote(playlist_id)}/")
+        if status == 404:
+            return None
+        return self._expect(status, body, "looking up a playlist")
+
     def set_progress(self, video_id: str, position: float) -> dict:
         """POST /api/video/<id>/progress/: TubeArchivist keeps a place over 5 seconds, and marks the
         video watched itself once the place passes its own rule (calc_is_watched)."""

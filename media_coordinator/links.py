@@ -28,6 +28,7 @@ import logging
 import posixpath
 import queue
 import re
+import sqlite3
 import threading
 import time
 
@@ -150,7 +151,10 @@ class LinkIndex:
     def __init__(self, db: DB, clock=time.time):
         self.db = db
         self.clock = clock
-        db.connect().executescript(SCHEMA)
+        conn = db.connect()
+        conn.executescript(SCHEMA)
+        if "thumb_url" not in {row[1] for row in conn.execute("PRAGMA table_info(ta_videos)")}:
+            conn.execute("ALTER TABLE ta_videos ADD COLUMN thumb_url TEXT")   # 0.23.0
 
     # -- Jellyfin --------------------------------------------------------------------------
 
@@ -252,17 +256,30 @@ class LinkIndex:
                      "channel_id=COALESCE(excluded.channel_id, ta_videos.channel_id), checked=excluded.checked",
                      (youtube_id, channel_id, stamp))
 
-    def ta_answer(self, youtube_id: str, present: bool, channel_id: str | None = None) -> None:
-        self.db.execute("INSERT INTO ta_videos(youtube_id, present, channel_id, checked) VALUES(?, ?, ?, ?) "
+    def ta_answer(self, youtube_id: str, present: bool, channel_id: str | None = None,
+                  thumb_url: str | None = None) -> None:
+        self.db.execute("INSERT INTO ta_videos(youtube_id, present, channel_id, checked, thumb_url) "
+                        "VALUES(?, ?, ?, ?, ?) "
                         "ON CONFLICT(youtube_id) DO UPDATE SET present=excluded.present, "
-                        "channel_id=COALESCE(excluded.channel_id, ta_videos.channel_id), checked=excluded.checked",
-                        (youtube_id, 1 if present else 0, channel_id, self.clock()))
+                        "channel_id=COALESCE(excluded.channel_id, ta_videos.channel_id), checked=excluded.checked, "
+                        "thumb_url=COALESCE(excluded.thumb_url, ta_videos.thumb_url)",
+                        (youtube_id, 1 if present else 0, channel_id, self.clock(), thumb_url))
+
+    def whole_read(self, youtube_id: str) -> dict | None:
+        """(0.23.0) The video's line in the lists' whole read of TubeArchivist (`channel_videos`), if
+        that table is there and has it."""
+        try:
+            return self.db.one("SELECT channel_id, thumb_url FROM channel_videos WHERE youtube_id=?", (youtube_id,))
+        except sqlite3.OperationalError:
+            return None
 
     def ta_state(self, youtube_id: str) -> bool | None:
         """True or False from a recent answer, None when TubeArchivist has to be asked."""
         row = self.db.one("SELECT present, checked FROM ta_videos WHERE youtube_id=?", (youtube_id,))
         if row is None or row["checked"] < self.clock() - TA_KEEP:
             if self.db.one("SELECT 1 FROM jf_items WHERE youtube_id=? LIMIT 1", (youtube_id,)):
+                return True
+            if self.whole_read(youtube_id) is not None:   # (0.23.0) the lists' whole read has it
                 return True
             return None
         return bool(row["present"])
@@ -329,9 +346,13 @@ class LinkIndex:
             jellyfin = self._jellyfin_entries("id=?", (jellyfin_id,))
 
         ta = None
+        listed = self.whole_read(youtube_id) if youtube_id else None
         if youtube_id and self.ta_state(youtube_id):
-            row = self.db.one("SELECT channel_id FROM ta_videos WHERE youtube_id=?", (youtube_id,))
-            ta = {"youtube_id": youtube_id, "channel_id": row["channel_id"] if row else None}
+            row = self.db.one("SELECT channel_id, thumb_url FROM ta_videos WHERE youtube_id=?", (youtube_id,))
+            ta = {"youtube_id": youtube_id,
+                  "channel_id": (row["channel_id"] if row else None) or (listed["channel_id"] if listed else None),
+                  # (0.23.0) TubeArchivist's own path to its thumbnail, from a lookup or the whole read
+                  "thumb_url": (row["thumb_url"] if row else None) or (listed["thumb_url"] if listed else None)}
 
         jrwi = None
         if posts:
@@ -550,7 +571,9 @@ class Linker(threading.Thread):
                     with self._ta_lock:
                         video = self.ta.video(youtube_id)
                     channel = ((video or {}).get("channel") or {}).get("channel_id") if video else None
-                    self.index.ta_answer(youtube_id, video is not None and bool(video.get("youtube_id")), channel)
+                    thumb = (video or {}).get("vid_thumb_url")
+                    self.index.ta_answer(youtube_id, video is not None and bool(video.get("youtube_id")), channel,
+                                         thumb if isinstance(thumb, str) and thumb else None)
                 except Exception as err:  # noqa: BLE001 - an answer without TubeArchivist's part
                     log.debug("Links: TubeArchivist about %s: %s", youtube_id, err)
             if self.connections.archiver() and not self.index.jrwi_known(youtube_id):

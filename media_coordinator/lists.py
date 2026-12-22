@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS channel_videos (
     youtube_id TEXT PRIMARY KEY,   -- (0.22.0) every video TubeArchivist holds, with its channel
     channel_id TEXT NOT NULL,
     published REAL,                -- its `published`, as seconds since 1970, for the order
-    vid_type TEXT
+    vid_type TEXT,
+    thumb_url TEXT                 -- (0.23.0) its `vid_thumb_url`, for the link table
 );
 CREATE INDEX IF NOT EXISTS channel_videos_channel ON channel_videos(channel_id, published);
 CREATE TABLE IF NOT EXISTS removed_videos (
@@ -114,7 +115,9 @@ def video_row(video: dict) -> tuple | None:
         except ValueError:
             when = None
     kind = video.get("vid_type")
-    return video_id, channel_id, when, kind if kind in VIDEO_TYPES else None
+    thumb = video.get("vid_thumb_url")
+    return (video_id, channel_id, when, kind if kind in VIDEO_TYPES else None,
+            thumb if isinstance(thumb, str) and thumb else None)
 
 
 class Lists(threading.Thread):
@@ -146,6 +149,8 @@ class Lists(threading.Thread):
             conn.execute("ALTER TABLE channel_sizes ADD COLUMN subscribers INTEGER")   # 0.14.0
         if "newest" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
             conn.execute("ALTER TABLE channel_sizes ADD COLUMN newest REAL")           # 0.19.0
+        if "thumb_url" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_videos)")}:
+            conn.execute("ALTER TABLE channel_videos ADD COLUMN thumb_url TEXT")       # 0.23.0
 
     # -- Removed from YouTube --------------------------------------------------------------
 
@@ -252,8 +257,8 @@ class Lists(threading.Thread):
         try:
             if videos is not None:
                 conn.execute("DELETE FROM channel_videos")
-                conn.executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type) "
-                                 "VALUES(?, ?, ?, ?)", videos)
+                conn.executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type, "
+                                 "thumb_url) VALUES(?, ?, ?, ?, ?)", videos)
             conn.execute("DELETE FROM channel_sizes")
             for channel_id in set(channels) | set(sizes):
                 channel = channels.get(channel_id)
@@ -292,7 +297,7 @@ class Lists(threading.Thread):
         rows = [row for row in (video_row(v) for v in videos) if row]
         if rows:
             self.db.connect().executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, "
-                                          "vid_type) VALUES(?, ?, ?, ?)", rows)
+                                          "vid_type, thumb_url) VALUES(?, ?, ?, ?, ?)", rows)
 
     def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",

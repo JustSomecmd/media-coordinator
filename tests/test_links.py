@@ -73,7 +73,7 @@ class Fixture(unittest.TestCase):
         self.archiver.add_post(298, 300, "audio")
         self.archiver.add_post(301, 300, "youtube", youtube_id=Y1)
         self.archiver.add_post(500, 500, "video", youtube_id=Y3, title="YouTube only")
-        self.ta.videos[Y1] = {"youtube_id": Y1, "title": "x"}
+        self.ta.videos[Y1] = {"youtube_id": Y1, "title": "x", "vid_thumb_url": f"/media/thumb/video/{Y1}.jpg"}
         self.ta.videos[Y2] = {"youtube_id": Y2, "title": "y"}
         answer = Jellyfin(self.jf.url, None, "dev").sign_in("coord", "pw")
         self.connections.set_jellyfin(self.jf.url, answer["token"], answer["user_id"], answer["user_name"])
@@ -101,7 +101,7 @@ class IndexTest(Fixture):
             self.read()
         by_youtube = self.index.resolve(youtube_id=Y1)
         self.assertEqual(by_youtube["youtube_id"], Y1)
-        self.assertEqual(by_youtube["tubearchivist"], {"youtube_id": Y1, "channel_id": None})
+        self.assertEqual(by_youtube["tubearchivist"], {"youtube_id": Y1, "channel_id": None, "thumb_url": None})
         self.assertEqual({(j["id"], j["source"]) for j in by_youtube["jellyfin"]},
                          {("jf-ta1", "tubearchivist"), ("jf-arch", "jrwi")})
         self.assertEqual(by_youtube["jrwi"]["item_id"], 300)
@@ -167,6 +167,20 @@ class IndexTest(Fixture):
         calls = len(self.ta.calls) + len(self.archiver.calls)
         self.linker.look_up([Y1, Y4])   # answers are kept
         self.assertEqual(len(self.ta.calls) + len(self.archiver.calls), calls)
+        # 0.23.0: TubeArchivist's own thumbnail path, from the lookup
+        self.assertEqual(link["tubearchivist"]["thumb_url"], f"/media/thumb/video/{Y1}.jpg")
+
+    def test_the_lists_whole_read_answers_for_tubearchivist(self):
+        """0.23.0: a video the lists' whole read has needs no lookup, and brings its thumbnail."""
+        from media_coordinator.lists import SCHEMA as LISTS_SCHEMA
+        self.db.connect().executescript(LISTS_SCHEMA)
+        self.db.execute("INSERT INTO channel_videos(youtube_id, channel_id, published, vid_type, thumb_url) "
+                        "VALUES(?, ?, 0, 'videos', ?)", (Y2, CHAN, "/cache/videos/x/" + Y2 + ".jpg"))
+        calls = len(self.ta.calls)
+        self.linker.look_up([Y2])
+        self.assertEqual(len(self.ta.calls), calls)
+        ta = self.index.resolve(youtube_id=Y2)["tubearchivist"]
+        self.assertEqual(ta, {"youtube_id": Y2, "channel_id": CHAN, "thumb_url": "/cache/videos/x/" + Y2 + ".jpg"})
 
     def test_a_new_server_starts_over(self):
         self.read()

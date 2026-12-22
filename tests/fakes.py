@@ -319,6 +319,9 @@ class FakeTA:
         if path == "/api/playlist/" and method == "GET":
             items = [p for p in self.playlists if not query.get("type") or p["playlist_type"] == query["type"]]
             return self._page(items, query)
+        if parts[:2] == ["api", "playlist"] and len(parts) == 3 and method == "GET":
+            found = next((p for p in self.playlists if p["playlist_id"] == parts[2]), None)
+            return (200, found) if found else (404, {"error": "playlist not found"})
         if parts[:2] == ["api", "video"] and len(parts) == 3:
             video = self.videos.get(parts[2])
             return (200, video) if video else (404, {"error": "video not found"})
