@@ -77,6 +77,8 @@ class Seen(threading.Thread):
         self.events = events
         self.ta = ta
         self.stopping = stopping
+        self.on_videos = None   # (0.22.0) Lists.note_videos: new downloads into the channels' lists
+        self.on_deleted = None  # (0.22.0) Lists.read_soon: a video was deleted
         self.clock = clock
         self.wake = threading.Event()
         self.lock = threading.Lock()
@@ -224,6 +226,7 @@ class Seen(threading.Thread):
             held = self.db.one("SELECT MAX(downloaded) AS newest, COUNT(*) AS n FROM seen_downloads")
         stop_at = since if full or not held["n"] else max(since, float(held["newest"]))
         found: dict[str, tuple[str | None, float]] = {}
+        videos: list[dict] = []
         reached_end = False
         with self.activity.task("seen", "Counting unseen videos" if full else "Counting new downloads as unseen") as job:
             page = 1
@@ -241,6 +244,7 @@ class Seen(threading.Thread):
                     channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
                     if video.get("youtube_id"):
                         found[video["youtube_id"]] = (channel.get("channel_id") or video.get("channel_id"), float(when))
+                        videos.append(video)
                 job.update("seen", detail=f"{len(found)} downloaded since the start" if full
                            else f"{len(found)} new")
                 last = int(paginate.get("last_page") or 0)
@@ -281,6 +285,8 @@ class Seen(threading.Thread):
                 self.db.set_meta("seen_read", str(self.clock()))
             after = self.counts()
         self.note_newest(found)
+        if self.on_videos and videos:
+            self.on_videos(videos)
         if full:
             self.check_unmarked(set(found))
         first = self.db.get_meta("seen_told")
@@ -353,6 +359,8 @@ class Seen(threading.Thread):
             added = self.read(full=False) if held_newest != newest else 0
             if int(held_total) + added != total:
                 self.read(full=True)
+                if self.on_deleted:
+                    self.on_deleted()  # (0.22.0) a channel's video list reads again soon
         self.db.set_meta("seen_newest", newest)
         self.db.set_meta("seen_total", str(total))
 

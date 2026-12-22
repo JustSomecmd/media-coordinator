@@ -198,6 +198,40 @@ class ChannelSizesTest(Fixture):
         seen.read(full=False)                                 # the minute's look keeps it fresh
         self.assertEqual(self.lists.channel_sizes("newest")["channels"][0]["channel_id"], "UC0")
 
+    def test_every_video_of_a_channel(self):
+        """0.22.0: a channel's video IDs, newest published first, from the whole read; new downloads
+        added within the minute; a deletion reads again soon."""
+        self.ta.add_video("old00000000", channel_id="UCx", published="2020-01-01")
+        self.ta.add_video("new00000000", channel_id="UCx", published="2026-03-01T10:00:00+00:00")["vid_type"] = "shorts"
+        self.ta.add_video("mid00000000", channel_id="UCx", published="2024-05-05")["vid_type"] = "videos"
+        self.ta.add_video("other000000", channel_id="UCy", published="2025-01-01")
+        self.assertEqual(self.lists.channel_video_ids("UCx"),
+                         {"channel_id": "UCx", "youtube_ids": [], "total": 0, "indexed": None})
+        self.lists.read_sizes()
+        answer = self.lists.channel_video_ids("UCx")
+        self.assertEqual(answer["youtube_ids"], ["new00000000", "mid00000000", "old00000000"])
+        self.assertEqual(answer["total"], 3)
+        self.assertIsNotNone(answer["indexed"])
+        self.assertEqual(self.lists.channel_video_ids("UCx", "shorts")["youtube_ids"], ["new00000000"])
+        with self.assertRaises(ValueError):
+            self.lists.channel_video_ids("UCx", "films")
+        from media_coordinator.seen import Seen
+        seen = Seen(self.db, self.events, self.lists.ta, threading.Event(), clock=lambda: 1_600_000_000.0)
+        seen.on_videos = self.lists.note_videos
+        seen.read(full=True)
+        self.ta.add_video("late0000000", channel_id="UCx", published="2026-06-01", downloaded=1_800_000_000)
+        seen.read(full=False)
+        self.assertEqual(self.lists.channel_video_ids("UCx")["youtube_ids"][0], "late0000000")
+        # a deletion: the minute's look sees TubeArchivist's total fall and asks for a whole read soon
+        asked = []
+        seen.on_deleted = lambda: asked.append(True)
+        seen.follow()                                          # the first look notes what's there
+        del self.ta.videos["old00000000"]
+        seen.follow()
+        self.assertEqual(asked, [True])
+        self.lists.read_sizes()
+        self.assertNotIn("old00000000", self.lists.channel_video_ids("UCx")["youtube_ids"])
+
     def test_a_removed_scan_counts_them_too(self):
         self.library(45, list(range(40)))                      # more than the search holds: a whole read
         self.lists.check_removed()
@@ -313,7 +347,7 @@ class ApiTest(Fixture):
     def test_the_lists(self):
         self.browser.post("/setup", {"password": self.password, "password2": self.password, "token": "secret-token"})
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.16")
+        self.assertEqual(ping["contract"], "0.17")
         for name in ("removed_list", "watch_later", "featured_channels", "channel_sizes"):
             self.assertIn(name, ping["features"])
         self.library(6, [4])
@@ -332,6 +366,12 @@ class ApiTest(Fixture):
         status, sizes = self.call("GET", "/api/channels/sizes?sort=videos")
         self.assertEqual((status, sizes["total"]["videos"]), (200, len(self.ta.videos)))
         self.assertEqual(self.call("GET", "/api/channels/sizes?order=up")[0], 400)
+        status, ids = self.call("GET", f"/api/channels/{sizes['channels'][0]['channel_id']}/videos")
+        self.assertEqual((status, ids["total"], len(ids["youtube_ids"])), (200, sizes["channels"][0]["videos"],
+                                                                          sizes["channels"][0]["videos"]))
+        self.assertIsNotNone(ids["indexed"])
+        self.assertEqual(self.call("GET", "/api/channels/UC0/videos?type=films")[0], 400)
+        self.assertEqual(self.call("GET", "/api/channels/UCnobody/videos")[1]["youtube_ids"], [])
         status, featured = self.call("GET", "/api/channels/featured?count=2&videos=1&seed=a")
         self.assertEqual((status, len(featured["channels"]), featured["seed"]), (200, 2, "a"))
         # the Settings page shows both

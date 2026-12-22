@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.16)
+# media-coordinator API contract (v0.17)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.17 (coordinator 0.22.0, from the Tubedroid chat's note of 2026-12-22, asked for by the
+  user):** every video ID TubeArchivist holds for a channel in one request,
+  `GET /api/channels/<channel ID>/videos` (feature `channel_videos`). Nothing in v0.16 changed,
+  except that a video deleted from TubeArchivist now leaves `GET /api/channels/sizes` within a
+  few minutes rather than at the next 6-hourly read.
 - **v0.16 (coordinator 0.21.0, asked for by the user on 2026-12-22):** a new VPN server for
   TubeArchivist's gluetun: `GET /api/vpn`, `POST /api/vpn/switch`, the event
   `vpn_server_changed` (feature `vpn_switch`). The coordinator also does it by itself when
@@ -159,6 +164,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `POST /api/watch-later/changed` | `app` | (v0.7) The app changed Watch Later: count it again now. |
 | `GET /api/channels/featured?count=6&videos=10&seed=` | `app` | (v0.7) Channels picked at random, with their newest videos. |
 | `GET /api/channels/sizes?sort=size&order=desc` | `app` | (v0.10) Every channel's downloaded size (Lists, below). |
+| `GET /api/channels/<channel ID>/videos?type=` | `app` | (v0.17) Every video ID TubeArchivist holds for a channel (Lists, below). |
 | `GET /api/settings` | `app` | (v0.8) The shared settings (The account, below). |
 | `PATCH /api/settings` | `app` | (v0.8) Change some, each with when the device changed it. |
 | `GET /api/playlist-sessions` | `app` | (v0.8) The playlists being watched through, and where each is. |
@@ -219,6 +225,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     TubeArchivist token;
   - `channel_sizes` (v0.10): `GET /api/channels/sizes`. Listed while the coordinator has a
     TubeArchivist token;
+  - `channel_videos` (v0.17): `GET /api/channels/<channel ID>/videos`. Listed while the
+    coordinator has a TubeArchivist token;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
@@ -848,7 +856,29 @@ GET /api/channels/sizes?sort=size&order=desc
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something
   (several downloads read once), and with any whole read of Removed from YouTube. A deleted video
-  counts until the next read. `indexed` is when the last read ended, or `null` before the first.
+  counts until the next read, which (0.22.0) comes within a few minutes once the coordinator's
+  minute's look sees TubeArchivist's total fall. `indexed` is when the last read ended, or `null`
+  before the first.
+
+**Every video of a channel** (feature `channel_videos`, v0.17):
+
+```
+GET /api/channels/UC…/videos?type=videos
+→ {"channel_id": "UC…", "youtube_ids": ["…", "…"], "total": 2, "indexed": "2026-12-22T10:00:00+00:00"}
+```
+
+- **Every video TubeArchivist holds for the channel,** newest published first (TubeArchivist's
+  `published`; ties by ID), IDs only. A channel the coordinator doesn't know answers an empty
+  list, not 404.
+- **`type`** (optional): `videos`, `shorts` or `streams`, TubeArchivist's `vid_type`, to match a
+  channel's tabs. Left out, every type. Anything else is `400 bad_request`.
+- **Kept from the same reads as the channels' sizes** (above), so `indexed` is the same time. A
+  download is added within the minute by the coordinator's look at TubeArchivist's newest
+  downloads; a deleted video drops out at the whole read that look asks for when TubeArchivist's
+  total falls, within a few minutes. So the list can be a little behind: an app adds any video it
+  has loaded that's missing, and a video acted on that TubeArchivist no longer has answers 404
+  from TubeArchivist, as before.
+- **Size:** about 14 bytes per video, so 5,000 videos are about 70 KB.
 
 ### Seen videos (v0.12)
 

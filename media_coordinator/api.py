@@ -26,7 +26,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.16"
+CONTRACT = "0.17"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -36,6 +36,7 @@ STREAM_LIFETIME = 600.0
 STREAM_BATCH = 500
 BODY_LIMIT = 4 * 1024 * 1024
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{20,100}")
+CHANNEL_VIDEOS = re.compile(r"/api/channels/([A-Za-z0-9_-]{1,64})/videos")
 
 
 class ApiMixin:
@@ -128,6 +129,9 @@ class ApiMixin:
         elif path == "/api/continue":
             if self.api_device("app") is not None:
                 self.api_continue()
+        elif CHANNEL_VIDEOS.fullmatch(path):
+            if self.api_device("app") is not None:
+                self.api_channel_videos(CHANNEL_VIDEOS.fullmatch(path).group(1))
         elif path in ("/api/removed", "/api/watch-later", "/api/channels/featured", "/api/channels/sizes"):
             if self.api_device("app") is not None:
                 self.api_lists(path)
@@ -261,6 +265,20 @@ class ApiMixin:
         self.api_json(200, {key: rule[key] for key in ("left_seconds", "short_percent", "source", "updated", "device")})
 
     # watch history (0.15.0)
+
+    def api_channel_videos(self, channel_id: str) -> None:
+        """(0.22.0) Every video ID TubeArchivist holds for a channel, newest published first."""
+        lists = self.page.services.lists
+        if lists is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "The coordinator has no TubeArchivist token, so it keeps no lists")
+            return
+        query = self.query()
+        try:
+            answer = lists.channel_video_ids(channel_id, query.get("type") or None)
+        except ValueError as err:
+            self.api_error(400, "bad_request", str(err))
+            return
+        self.api_json(200, answer)
 
     def api_history(self) -> None:
         store = self.page.services.progress.store if self.page.services.progress else None

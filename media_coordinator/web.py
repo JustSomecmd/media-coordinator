@@ -255,7 +255,7 @@ class Services:
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
-                extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes"]
+                extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes", "channel_videos"]
             if self.seen is not None:
                 extra += ["seen_videos", "seen_unmark"]
             if self.videos is not None and self.progress is not None:

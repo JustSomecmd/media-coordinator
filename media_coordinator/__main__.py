@@ -133,6 +133,8 @@ def run_coordinator(cfg: config.Config) -> int:
     reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
     subscribers = SubscriberWatch(db, watcher.ta, watcher.stopping, say=watcher.say)
     seen = Seen(db, events, watcher.ta, watcher.stopping)
+    seen.on_videos = lists.note_videos
+    seen.on_deleted = lists.read_soon
     vpn = VpnSwitcher(db, events, watcher.ta, connections, watcher.stopping, say=watcher.say)
     activity = Activity(notify=watcher.notify)
     for part in (lists, links, reindex, subscribers, seen, vpn):

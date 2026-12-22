@@ -31,6 +31,7 @@ import queue
 import random
 import threading
 import time
+from datetime import datetime
 
 from .activity import NO_ACTIVITY
 from .events import Events, iso
@@ -39,6 +40,13 @@ from .ta import TAError
 log = logging.getLogger("media_coordinator")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS channel_videos (
+    youtube_id TEXT PRIMARY KEY,   -- (0.22.0) every video TubeArchivist holds, with its channel
+    channel_id TEXT NOT NULL,
+    published REAL,                -- its `published`, as seconds since 1970, for the order
+    vid_type TEXT
+);
+CREATE INDEX IF NOT EXISTS channel_videos_channel ON channel_videos(channel_id, published);
 CREATE TABLE IF NOT EXISTS removed_videos (
     youtube_id TEXT PRIMARY KEY,
     published TEXT,
@@ -85,6 +93,28 @@ def _published(video: dict) -> str:
 def _channel(video: dict) -> tuple[str | None, str | None]:
     channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
     return channel.get("channel_id") or video.get("channel_id"), channel.get("channel_name")
+
+
+VIDEO_TYPES = ("videos", "shorts", "streams")
+
+
+def video_row(video: dict) -> tuple | None:
+    """A video's line in channel_videos: ID, channel, published (seconds since 1970) and type."""
+    video_id = video.get("youtube_id")
+    channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
+    channel_id = channel.get("channel_id") or video.get("channel_id")
+    if not video_id or not channel_id:
+        return None
+    published = video.get("published")
+    if isinstance(published, (int, float)) and not isinstance(published, bool):
+        when = float(published)
+    else:
+        try:
+            when = datetime.fromisoformat(published.replace("Z", "+00:00")).timestamp() if isinstance(published, str) else None
+        except ValueError:
+            when = None
+    kind = video.get("vid_type")
+    return video_id, channel_id, when, kind if kind in VIDEO_TYPES else None
 
 
 class Lists(threading.Thread):
@@ -193,12 +223,19 @@ class Lists(threading.Thread):
             self.state["sizes"]["reading"] = True
             try:
                 sizes: dict[str, list] = {}
+                videos: list[tuple] = []
                 self.scan_key = "sizes"
+
+                def take(video):
+                    self._count(sizes, video)
+                    row = video_row(video)
+                    if row:
+                        videos.append(row)
                 with self.activity.task("sizes", "Adding up every channel's downloaded size",
                                         result="Added up every channel's downloaded size"):
-                    self._each_video(lambda video: self._count(sizes, video))
+                    self._each_video(take)
                     if not self.stopping.is_set():
-                        self.store_sizes(sizes)
+                        self.store_sizes(sizes, videos)
                 self.state["sizes"]["error"] = None
             except TAError as err:
                 self.state["sizes"]["error"] = str(err)
@@ -206,12 +243,17 @@ class Lists(threading.Thread):
             finally:
                 self.state["sizes"]["reading"] = False
 
-    def store_sizes(self, sizes: dict[str, list]) -> None:
-        """Every channel TubeArchivist has, with what its downloaded videos come to (0 for none)."""
+    def store_sizes(self, sizes: dict[str, list], videos: list[tuple] | None = None) -> None:
+        """Every channel TubeArchivist has, with what its downloaded videos come to (0 for none), and
+        (0.22.0) each video's channel."""
         channels = {c["channel_id"]: c for c in self.ta.channels() if c.get("channel_id")}
         conn = self.db.connect()
         conn.execute("BEGIN")
         try:
+            if videos is not None:
+                conn.execute("DELETE FROM channel_videos")
+                conn.executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type) "
+                                 "VALUES(?, ?, ?, ?)", videos)
             conn.execute("DELETE FROM channel_sizes")
             for channel_id in set(channels) | set(sizes):
                 channel = channels.get(channel_id)
@@ -228,6 +270,29 @@ class Lists(threading.Thread):
             conn.execute("ROLLBACK")
             raise
         self.db.set_meta("channel_sizes_read", str(self.clock()))
+        if videos is not None:
+            self.db.set_meta("channel_videos_read", str(self.clock()))
+
+    def channel_video_ids(self, channel_id: str, vid_type: str | None = None) -> dict:
+        """(0.22.0) Every video ID TubeArchivist holds for a channel, newest published first."""
+        if vid_type is not None and vid_type not in VIDEO_TYPES:
+            raise ValueError("type is videos, shorts or streams")
+        sql = "SELECT youtube_id FROM channel_videos WHERE channel_id=?"
+        args: tuple = (channel_id,)
+        if vid_type:
+            sql += " AND vid_type=?"
+            args += (vid_type,)
+        ids = [r["youtube_id"] for r in self.db.all(sql + " ORDER BY published IS NULL, published DESC, youtube_id", args)]
+        read = self.db.get_meta("channel_videos_read")
+        return {"channel_id": channel_id, "youtube_ids": ids, "total": len(ids),
+                "indexed": iso(float(read)) if read else None}
+
+    def note_videos(self, videos: list[dict]) -> None:
+        """New downloads seen between whole reads (the seen counts' minute look), added at once."""
+        rows = [row for row in (video_row(v) for v in videos) if row]
+        if rows:
+            self.db.connect().executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, "
+                                          "vid_type) VALUES(?, ?, ?, ?)", rows)
 
     def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
@@ -435,6 +500,10 @@ class Lists(threading.Thread):
         return data
 
     # -- the thread ------------------------------------------------------------------------
+
+    def read_soon(self) -> None:
+        """(0.22.0) Read every channel's size and videos again within a minute (a video was deleted)."""
+        self.work.put(("sizes", time.monotonic() + 60))
 
     def read_again(self) -> None:
         """Read both lists again now (the web page's button)."""
