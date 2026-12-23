@@ -167,6 +167,28 @@ class TubeArchivist:
             return None
         return self._expect(status, body, "looking up a playlist")
 
+    def create_playlist(self, name: str) -> dict:
+        """(0.24.0) POST /api/playlist/custom/ (PlaylistCustomApiListView): a new, empty custom
+        playlist named so; TubeArchivist gives it the ID `TA_playlist_<uuid>`."""
+        status, body = self._request("POST", "/api/playlist/custom/", body={"playlist_name": name})
+        return self._expect(status, body, "making a playlist") or {}
+
+    def edit_playlist(self, playlist_id: str, action: str, video_id: str) -> dict:
+        """(0.24.0) POST /api/playlist/custom/<id>/ (PlaylistCustomApiView) with an `action`:
+        `create` adds the video at the end (nothing when it's in already; 400 when TubeArchivist
+        hasn't the video), `remove` takes it out, `top` and `bottom` move it to either end. (`up`
+        and `down` skip watched videos when the token's user hides them, so they aren't used.) A
+        video not in the playlist moves or removes the playlist's last one instead
+        (`get_video_index` gives -1), so callers check first. Answers the playlist as it is."""
+        status, body = self._request("POST", f"/api/playlist/custom/{quote(playlist_id)}/",
+                                     body={"action": action, "video_id": video_id})
+        return self._expect(status, body, f"changing a playlist ({action})") or {}
+
+    def delete_playlist(self, playlist_id: str) -> None:
+        """(0.24.0) DELETE /api/playlist/<id>/?delete_videos=false: the playlist goes, its videos stay."""
+        status, body = self._request("DELETE", f"/api/playlist/{quote(playlist_id)}/", {"delete_videos": "false"})
+        self._expect(status, body, "deleting a playlist", ok=(200, 204, 404))
+
     def set_progress(self, video_id: str, position: float) -> dict:
         """POST /api/video/<id>/progress/: TubeArchivist keeps a place over 5 seconds, and marks the
         video watched itself once the place passes its own rule (calc_is_watched)."""

@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import VERSION, youtube
-from .api import APP_STREAM_LIMIT, ApiMixin
+from .api import APP_STREAM_LIMIT, PLAYLIST_PATH, ApiMixin
 from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
@@ -231,6 +231,7 @@ class Services:
         self.seen = seen
         self.videos = None   # VideoLookup (0.19.0)
         self.vpn = None      # VpnSwitcher (0.21.0)
+        self.playlists = None   # Playlists (0.24.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -260,6 +261,8 @@ class Services:
                 extra += ["seen_videos", "seen_unmark"]
             if self.videos is not None and self.progress is not None:
                 extra += ["video_objects"]
+            if self.playlists is not None:
+                extra += ["playlists", "playlist_edits"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
             if ta_ready and self.videos is not None:
@@ -1622,6 +1625,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_holdings(path, "PUT", device)
+        elif method == "DELETE" and PLAYLIST_PATH.fullmatch(path):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_playlist_change(PLAYLIST_PATH.fullmatch(path).group(1), "delete", device)
         elif (path == "/api/settings" and method == "PATCH") or \
                 (path.startswith("/api/playlist-sessions/") and method == "PUT"):
             device = self.api_device("app")

@@ -100,6 +100,8 @@ class FakeTA:
         self.started: list[str] = []         # POST /api/task/by-name/<name>/ (0.21.0)
         self.task_pending_reads = 0          # how many times a new task answers PENDING first
         self.playlists: list[dict] = []
+        self.made_playlists = 0
+        self.playlist_edits: list[tuple] = []
         self.reindexed: list[list[str]] = []   # each POST /api/refresh/'s video IDs
         self.reindexed_channels: list[list[str]] = []   # and its channel IDs
         self.result_window = 10_000          # Pagination.MAX_RESULTS
@@ -126,6 +128,10 @@ class FakeTA:
             def do_POST(self):
                 fake.requests.append(self.path)
                 fake._handle(self, "POST")
+
+            def do_DELETE(self):
+                fake.requests.append(self.path)
+                fake._handle(self, "DELETE")
 
         self.server = _Server(("127.0.0.1", port), Handler)
         self.port = self.server.server_address[1]
@@ -168,6 +174,48 @@ class FakeTA:
         self.playlists.append({"playlist_id": playlist_id, "playlist_name": name, "playlist_type": kind,
                                "playlist_entries": []})
 
+    def _custom_edit(self, playlist_id: str, body: dict) -> tuple[int, dict]:
+        """PlaylistCustomApiView.post and YoutubePlaylist's add_video_to_playlist and move_video, as
+        in TubeArchivist v0.6.0's playlist/src/index.py."""
+        self.playlist_edits.append((playlist_id, body.get("action"), body.get("video_id")))
+        playlist = next((p for p in self.playlists if p["playlist_id"] == playlist_id), None)
+        if playlist is None:
+            return 404, {"error": "playlist not found"}
+        if playlist["playlist_type"] != "custom":
+            return 400, {"error": f"playlist with ID {playlist_id} is not custom"}
+        action, video_id = body.get("action"), body.get("video_id")
+        entries = playlist["playlist_entries"]
+        if action == "create":
+            video = self.videos.get(video_id)
+            if video is None:
+                return 400, {"error": f"failed to add video {video_id} to playlist"}
+            if not any(e["youtube_id"] == video_id for e in entries):
+                entries.append({"youtube_id": video_id, "title": video.get("title"), "uploader": None,
+                                "idx": len(entries), "downloaded": True})
+                video.setdefault("playlist", []).append(playlist_id)
+            return 200, playlist
+        index = next((i for i, e in enumerate(entries) if e["youtube_id"] == video_id), -1)
+        item = entries.pop(index)          # -1: the last one, as TubeArchivist does
+        if action == "remove":
+            video = self.videos.get(item["youtube_id"])
+            if video and playlist_id in (video.get("playlist") or []):
+                video["playlist"].remove(playlist_id)
+        else:
+            if index == -1:
+                index = len(entries)
+            if action == "up":
+                index = max(0, index - 1)
+            elif action == "down":
+                index = min(len(entries), index + 1)
+            elif action == "top":
+                index = 0
+            else:
+                index = len(entries)
+            entries.insert(index, item)
+        for i, entry in enumerate(entries):
+            entry["idx"] = i
+        return 200, playlist
+
     def _page(self, items: list, query: dict) -> tuple[int, dict]:
         # common/src/index_generic.py's Pagination: no page past the 10,000th result
         page = int(query.get("page", 1) or 1)
@@ -194,6 +242,8 @@ class FakeTA:
 
     def _send(self, handler, status: int, body, content_type: str = "application/json") -> None:
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        if status == 204:
+            raw = b""
         handler.send_response(status)
         handler.send_header("Content-Type", content_type)
         handler.send_header("Content-Length", str(len(raw)))
@@ -322,6 +372,27 @@ class FakeTA:
         if parts[:2] == ["api", "playlist"] and len(parts) == 3 and method == "GET":
             found = next((p for p in self.playlists if p["playlist_id"] == parts[2]), None)
             return (200, found) if found else (404, {"error": "playlist not found"})
+        if parts[:2] == ["api", "playlist"] and len(parts) == 3 and method == "DELETE":
+            # PlaylistApiView.delete with delete_videos=false: delete_metadata, the videos stay
+            found = next((p for p in self.playlists if p["playlist_id"] == parts[2]), None)
+            if found:
+                for entry in found["playlist_entries"]:
+                    video = self.videos.get(entry["youtube_id"])
+                    if video and parts[2] in (video.get("playlist") or []):
+                        video["playlist"].remove(parts[2])
+                self.playlists.remove(found)
+            return 204, None
+        if path == "/api/playlist/custom/" and method == "POST":
+            # PlaylistCustomApiListView.post: YoutubePlaylist.create(name)
+            self.made_playlists += 1
+            playlist = {"playlist_id": f"TA_playlist_{self.made_playlists:08d}", "playlist_active": False,
+                        "playlist_name": (body or {}).get("playlist_name"), "playlist_entries": [],
+                        "playlist_type": "custom", "playlist_channel": None, "playlist_channel_id": None,
+                        "playlist_subscribed": False, "playlist_sort_order": "top"}
+            self.playlists.append(playlist)
+            return 200, playlist
+        if parts[:3] == ["api", "playlist", "custom"] and len(parts) == 4 and method == "POST":
+            return self._custom_edit(parts[3], body or {})
         if parts[:2] == ["api", "video"] and len(parts) == 3:
             video = self.videos.get(parts[2])
             return (200, video) if video else (404, {"error": "video not found"})

@@ -21,12 +21,13 @@ from .account import AccountError
 from .holdings import HoldingsError
 from .ta import TAError
 from .vpn import GluetunError
+from .playlists import PlaylistError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.18"
+CONTRACT = "0.19"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -37,6 +38,8 @@ STREAM_BATCH = 500
 BODY_LIMIT = 4 * 1024 * 1024
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{20,100}")
 CHANNEL_VIDEOS = re.compile(r"/api/channels/([A-Za-z0-9_-]{1,64})/videos")
+PLAYLIST_PATH = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})")
+PLAYLIST_ACTION = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})/(add|remove|move|rename|changed)")
 
 
 class ApiMixin:
@@ -129,6 +132,9 @@ class ApiMixin:
         elif path == "/api/continue":
             if self.api_device("app") is not None:
                 self.api_continue()
+        elif path == "/api/playlists" or PLAYLIST_PATH.fullmatch(path):
+            if self.api_device("app") is not None:
+                self.api_playlists_read(PLAYLIST_PATH.fullmatch(path).group(1) if path != "/api/playlists" else None)
         elif CHANNEL_VIDEOS.fullmatch(path):
             if self.api_device("app") is not None:
                 self.api_channel_videos(CHANNEL_VIDEOS.fullmatch(path).group(1))
@@ -189,6 +195,16 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_client_writes(device)
+        elif path == "/api/playlists" or PLAYLIST_ACTION.fullmatch(path):
+            device = self.api_device("app")
+            if device is not None:
+                match = PLAYLIST_ACTION.fullmatch(path)
+                if match is None:
+                    self.api_playlist_change(None, "make", device)
+                elif match.group(2) == "changed":
+                    self.api_playlist_changed(match.group(1), device)
+                else:
+                    self.api_playlist_change(match.group(1), match.group(2), device)
         elif path == "/api/links":
             if self.api_device("app") is not None:
                 body = self.read_json()
@@ -270,6 +286,55 @@ class ApiMixin:
         self.api_json(200, {key: rule[key] for key in ("left_seconds", "short_percent", "source", "updated", "device")})
 
     # watch history (0.15.0)
+
+    # playlists (0.24.0)
+
+    def _playlists(self):
+        playlists = self.page.services.playlists
+        if playlists is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "The coordinator has no TubeArchivist token, so it reads no playlists")
+            return None
+        return playlists
+
+    def api_playlists_read(self, playlist_id: str | None) -> None:
+        playlists = self._playlists()
+        if playlists is None:
+            return
+        try:
+            if playlist_id is None:
+                answer = playlists.every(self.query().get("type") or None)
+            else:
+                answer = playlists.read(playlist_id)
+        except PlaylistError as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(200, answer)
+
+    def api_playlist_change(self, playlist_id: str | None, what: str, device: dict) -> None:
+        playlists = self._playlists()
+        if playlists is None:
+            return
+        body = self.read_json() if what != "delete" else {}
+        if what != "delete" and not isinstance(body, dict):
+            self.api_error(400, "bad_request", "Send a JSON object")
+            return
+        try:
+            status, answer = playlists.change(playlist_id, what, body, device["name"])
+        except PlaylistError as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(status, answer)
+
+    def api_playlist_changed(self, playlist_id: str, device: dict) -> None:
+        playlists = self._playlists()
+        if playlists is None:
+            return
+        try:
+            answer = playlists.changed_elsewhere(playlist_id, device["name"])
+        except PlaylistError as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(200, answer)
 
     def api_channel_videos(self, channel_id: str) -> None:
         """(0.22.0) Every video ID TubeArchivist holds for a channel, newest published first."""

@@ -713,6 +713,38 @@ class ApiTest(Fixture):
         got = {s["playlistId"]: s for s in self.call("GET", "/api/playlist-sessions?video=1")[1]["sessions"]}
         self.assertEqual((got["PLa"]["video"], got["PLa"]["number"], got["PLa"]["count"]), (None, None, 3))
 
+    def test_the_playlist_calls(self):
+        """0.24.0: the routes of /api/playlists."""
+        from media_coordinator.playlists import Playlists
+        from media_coordinator.videos import VideoLookup
+        page = self.server.RequestHandlerClass.page
+        page.services.playlists = Playlists(self.db, self.events, self.watcher.ta, VideoLookup(self.watcher.ta, self.db))
+        features = self.call("GET", "/api/ping")[1]["features"]
+        self.assertIn("playlists", features)
+        self.assertIn("playlist_edits", features)
+        self.ta.add_video("plv00000001")
+        self.ta.add_video("plv00000002")
+        status, made = self.call("POST", "/api/playlists", {"name": "Mine", "youtube_ids": ["plv00000001"]})
+        self.assertEqual((status, made["complete"]), (200, True))
+        pid = made["playlist"]["playlist_id"]
+        self.assertEqual(self.call("POST", f"/api/playlists/{pid}/add",
+                                   {"youtube_ids": ["plv00000002"], "after": None})[0], 200)
+        read = self.call("GET", f"/api/playlists/{pid}")[1]
+        self.assertEqual([v["youtube_id"] for v in read["videos"]], ["plv00000002", "plv00000001"])
+        self.assertEqual(self.call("POST", f"/api/playlists/{pid}/move",
+                                   {"youtube_id": "plv00000002", "after": "plv00000001"})[0], 200)
+        self.assertEqual(self.call("POST", f"/api/playlists/{pid}/remove", {"youtube_ids": ["plv00000001"]})[0], 200)
+        self.assertEqual(self.call("POST", f"/api/playlists/{pid}/changed")[0], 200)
+        self.assertEqual([p["playlist_id"] for p in self.call("GET", "/api/playlists?type=custom")[1]["playlists"]],
+                         [pid])
+        status, renamed = self.call("POST", f"/api/playlists/{pid}/rename", {"name": "Ours"})
+        new_id = renamed["playlist"]["playlist_id"]
+        self.assertEqual((status, renamed["old_id"]), (200, pid))
+        self.assertEqual(self.call("GET", f"/api/playlists/{pid}")[0], 404)
+        self.assertEqual(self.call("DELETE", f"/api/playlists/{new_id}")[0], 200)
+        self.assertEqual(self.call("POST", "/api/playlists", {"name": ""})[0], 400)
+        self.assertEqual(self.call("POST", f"/api/playlists/{new_id}/add", [1])[0], 400)
+
     def test_the_watched_rule_calls(self):
         """0.20.0: GET and PUT /api/watched-rule, and the rule in the ping."""
         self.db.set_meta("archiver_watched_left", "120")

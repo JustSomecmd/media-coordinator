@@ -231,7 +231,7 @@ class ApiTest(Fixture):
 
     def test_the_calls(self):
         _, ping = self.call("GET", "/api/ping")
-        self.assertEqual(ping["contract"], "0.18")
+        self.assertEqual(ping["contract"], "0.19")
         for name in ("settings", "playlist_sessions", "server_addresses"):
             self.assertIn(name, ping["features"])
         status, answer = self.call("PATCH", "/api/settings", {"settings": {"autoplay": True}})

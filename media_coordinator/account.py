@@ -255,6 +255,20 @@ class Account(threading.Thread):
             self.events.add("playlist_session_changed", {"session": note, "device": device})
         return changed
 
+    def move_session(self, old_id: str, new_id: str, name: str | None, device: str | None) -> None:
+        """(0.24.0) A playlist made again under a new ID (a rename): its place goes with it. The old
+        note is marked done rather than deleted, so a device or Jellyfin's copy still holding it
+        drops it rather than bringing it back."""
+        held = next((n for n in self.sessions() if n["playlistId"] == old_id), None)
+        if held is None or held.get("done"):
+            return
+        now = _ms_now()
+        moved = dict(held, playlistId=new_id, updatedAt=now)
+        if name:
+            moved["playlistName"] = name
+        self.take_sessions([dict(held, done=True, updatedAt=now), moved], device)
+        self.wake_bridge(BRIDGE_AFTER_PUT)
+
     # -- Jellyfin's copy -------------------------------------------------------------------
 
     def bridge_on(self) -> bool:

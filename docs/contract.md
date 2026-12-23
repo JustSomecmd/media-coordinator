@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.18)
+# media-coordinator API contract (v0.19)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.19 (coordinator 0.24.0, from the Tubedroid chat's request of 2026-12-23 in
+  `claude/coordinator-request-playlists.md`, asked for by the user):** TubeArchivist's playlists:
+  reading one with its videos and every playlist at once (feature `playlists`), changing
+  TubeArchivist's own ones (feature `playlist_edits`), and the event `playlist_changed`. Nothing
+  in v0.18 changed.
 - **v0.18 (coordinator 0.23.0, from the Tubedroid chat's two notes of 2026-12-22, asked for by the
   user):** `GET /api/playlist-sessions?video=1` gives each session the video to carry on with,
   its number and the playlist's name (feature `playlist_session_videos`); the `tubearchivist`
@@ -175,6 +180,12 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `PATCH /api/settings` | `app` | (v0.8) Change some, each with when the device changed it. |
 | `GET /api/playlist-sessions?video=1` | `app` | (v0.8) The playlists being watched through, and where each is. `video=1` (v0.18): with the video to carry on with. |
 | `PUT /api/playlist-sessions/{playlistId}` | `app` | (v0.8) One playlist's place. |
+| `GET /api/playlists?type=` | `app` | (v0.19) Every playlist (Playlists, below). |
+| `GET /api/playlists/<id>` | `app` | (v0.19) A playlist with its downloaded videos in order. |
+| `POST /api/playlists` | `app` | (v0.19) Make a playlist. |
+| `POST /api/playlists/<id>/add`, `/remove`, `/move`, `/rename` | `app` | (v0.19) Change one of TubeArchivist's own playlists. |
+| `DELETE /api/playlists/<id>` | `app` | (v0.19) Delete one; its videos stay. |
+| `POST /api/playlists/<id>/changed` | `app` | (v0.19) The app changed a playlist in TubeArchivist itself. |
 | `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
 | `PUT /api/holdings` | `app` | (v0.9) This device's whole list of downloads, replacing the last (Downloads across devices, below). |
 | `GET /api/holdings` | `app` | (v0.9) This device's list, as kept. |
@@ -238,6 +249,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     event;
   - `playlist_session_videos` (v0.18): `video=1` on `GET /api/playlist-sessions`. Listed while
     the coordinator has a TubeArchivist token;
+  - `playlists` (v0.19): `GET /api/playlists`, `GET /api/playlists/<id>`,
+    `POST /api/playlists/<id>/changed` and the `playlist_changed` event. Listed while the
+    coordinator has a TubeArchivist token;
+  - `playlist_edits` (v0.19): making, changing and deleting playlists. Listed with `playlists`;
   - `server_addresses` (v0.8): `GET /api/servers`;
   - `holdings` (v0.9): `/api/holdings`, `/api/holdings/others`, and the events
     `held_video_handed_over` and `held_transcript_changed`.
@@ -1109,6 +1124,87 @@ POST /api/holdings/others  {"youtube_ids": [...], "jellyfin_ids": [...], "jrwi_i
   `kinds` says which of a JRWI item's versions (empty for the others); `updated` is when that
   device last sent its list, so an app can say how sure it is.
 - **No event:** apps ask when a page opens.
+
+### Playlists (v0.19)
+
+TubeArchivist's playlists, YouTube's (`regular`) and its own (`custom`), so the apps don't work
+out what's in one, or how to change one, themselves.
+
+**A playlist and its videos** (feature `playlists`):
+
+```
+GET /api/playlists/PL…
+→ {"playlist": {"playlist_id": "PL…", "playlist_name": "…", "playlist_type": "regular",
+                "playlist_entries": [{"youtube_id": "…", "title": "…", "idx": 0, "downloaded": true}, …], …},
+   "videos": [{"youtube_id": "…", "title": "…", "published": "…", "date_downloaded": 1766400000,
+               "vid_thumb_url": "/cache/videos/…", "vid_type": "videos", "active": true,
+               "vid_last_refresh": …, "channel": {"channel_id": "UC…", "channel_name": "…"},
+               "player": {…}, "stats": {…}}, …]}
+```
+
+- **`playlist`** is TubeArchivist's own object, asked of it on every call (one request), so the
+  order is always TubeArchivist's.
+- **`videos`:** the downloaded entries, in that order, each as TubeArchivist's video object with
+  only the fields shown (no `description`, `streams`, `subtitles`, `sponsorblock` or `tags`), and
+  the coordinator's place and watched mark laid over `player`. The video objects are kept an
+  hour: a few missing ones are asked one by one, more are read page by page from
+  `GET /api/video/?playlist=`. One TubeArchivist doesn't give comes with `youtube_id` and
+  `title` alone.
+- **`404`** with code `not_found` when TubeArchivist hasn't the playlist; **`502`** with
+  `ta_error` when it can't be asked, so an app shows what it kept.
+
+**Every playlist:** `GET /api/playlists?type=regular|custom` (left out: both) →
+`{"playlists": [...]}`, TubeArchivist's objects with `entry_count` and `downloaded_count` added.
+Custom ones keep their `playlist_entries` (an app's "Save to playlist" ticks the ones a video is
+in); regular ones leave them out. Kept a minute, and read again after any change below.
+
+**Changing TubeArchivist's own playlists** (feature `playlist_edits`). TubeArchivist can only
+append a video, take one out, and move one to the top or the bottom, so the coordinator does the
+rest with those, in as few moves as it can: putting one video in place costs one move more than
+the number of videos between its new place and the nearer end of the playlist. Only `custom` playlists: a `regular` one answers `400`
+with code `not_custom`.
+
+| Call | Body | What it does |
+|---|---|---|
+| `POST /api/playlists` | `{"name", "youtube_ids"}` | A new playlist with those videos in that order (`youtube_ids` may be left out). Copying a playlist is this too. |
+| `POST /api/playlists/<id>/add` | `{"youtube_ids", "after"}` | Adds those not in yet: at the end with `after` left out, at the top with `null`, else right after that video. One already in stays where it is. |
+| `POST /api/playlists/<id>/remove` | `{"youtube_ids"}` or `{"watched": true}` | Takes them out, or every downloaded one the coordinator holds as watched. |
+| `POST /api/playlists/<id>/move` | `{"youtube_id", "after"}` | Moves it to right after `after`, or to the top for `null`. |
+| `POST /api/playlists/<id>/rename` | `{"name"}` | A rename (below). |
+| `DELETE /api/playlists/<id>` | | Deletes the playlist. Its videos stay. |
+
+- **The answer:** `200` with `{"playlist": {…}, "complete": true, "error": null}`, the playlist as
+  TubeArchivist has it afterwards. When only part went through (TubeArchivist stopped answering
+  halfway), `complete` is `false` and `error` says what. `add` and `make` also give `not_added`
+  (videos TubeArchivist hasn't got); `remove` gives `removed`; `rename` gives `old_id`; `DELETE`
+  gives `{"playlist": null, "deleted": "<id>"}`.
+- **Refused before anything changes:** `400` with `bad_request` (a name of 1 to 200 characters;
+  1 to 2,000 YouTube IDs; `after` a video in the playlist), `400` with `not_custom`, `404`, or
+  `502` with `ta_error`.
+- **One change at a time per playlist:** a second waits for the first. A change carries on when the app
+  goes away. The call waits up to 20 seconds; one still running then answers
+  `202 {"pending": true, "playlist_id": "<id>"}` (`null` for a new one), and `playlist_changed`
+  tells when it's done.
+- **A rename:** TubeArchivist can't rename a custom playlist, so the coordinator makes a new one
+  with that name, adds every video in order, checks that they're all there in that order, and
+  only then deletes the old one. **The ID changes** (`playlist.playlist_id`, and `old_id`). The
+  playlist's place (`/api/playlist-sessions`) goes to the new ID, the old note marked `done`, with
+  `playlist_session_changed` for both. If anything fails before the check, the old playlist stays
+  and `complete` is `false` (a part-made new one may be left, named in `error`). Watch Later isn't
+  renamed, and no playlist is renamed to it, as both apps and the coordinator find it by name:
+  `400`.
+- **Watch Later's counts** are read again at once after any change to it, so
+  `watch_later_changed` follows without a call from the app.
+
+**`playlist_changed` event** (kept and numbered): `data: {"playlist_id", "what", "new_id",
+"device", "complete", "error"}`, one per change, however many videos it moved. `what` is `made`,
+`changed`, `renamed` (with `new_id`; `null` when the rename didn't happen) or `deleted`.
+
+**`POST /api/playlists/<id>/changed`:** an app that changed a playlist in TubeArchivist itself
+says so: `playlist_changed` with `what` `changed` goes out, and the answer is `{"playlist": {…}}`.
+
+**Not here:** the play queue (each device's own), sorting a playlist (worked out on the device),
+shuffle and loop (the players').
 
 ### TubeArchivist's VPN (v0.16)
 
