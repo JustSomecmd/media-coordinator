@@ -75,6 +75,7 @@ class SubscriberWatch(threading.Thread):
         self.clock = clock
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.activity = NO_ACTIVITY
+        self.on_channels = lambda channels: None   # (0.27.0) Lists.note_channels
         self.wake = threading.Event()
         self.state = {"error": None, "read": None}
         conn = db.connect()
@@ -103,6 +104,7 @@ class SubscriberWatch(threading.Thread):
         tries = self.tries()
         with self.activity.task("subscribers", "Reading TubeArchivist's channels for subscriber counts"):
             channels = self.ta.channels()
+        self.on_channels(channels)
         held = {r["channel_id"]: r for r in self.db.all("SELECT * FROM channel_subscribers")}
         going = {r["channel_id"]: r for r in self.db.all("SELECT * FROM subscriber_retries WHERE state='waiting'")}
         done = {"started": 0, "asked": 0, "fixed": 0, "gave_up": 0}

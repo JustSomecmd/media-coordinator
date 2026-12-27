@@ -233,6 +233,7 @@ class Services:
         self.vpn = None      # VpnSwitcher (0.21.0)
         self.playlists = None   # Playlists (0.24.0)
         self.on_youtube = None  # YouTubeChannels (0.26.0)
+        self.topics = None      # Topics (0.27.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -266,6 +267,8 @@ class Services:
                 extra += ["video_objects"]
             if self.playlists is not None:
                 extra += ["playlists", "playlist_edits"]
+            if self.topics is not None:
+                extra += ["topics", "topic_suggestions", "channels_changed"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
             if ta_ready and self.videos is not None:
@@ -1046,12 +1049,18 @@ class Page:
             sizes = "not read yet"
         if lists.state["sizes"]["error"]:
             sizes += f" <span class=\"bad\">{esc(lists.state['sizes']['error'])}</span>"
+        topics = ""
+        if self.services.topics is not None:
+            counted = self.services.topics.counts()
+            topics = (f"<li><b>Topics:</b> {plural(counted['topics'], 'topic')}, "
+                      f"{plural(counted['unsorted'], 'video')} in Unsorted, "
+                      f"{plural(counted['listed'], 'channel')} on the Channels tab</li>")
         return ("<div class=\"panel\"><h2>Lists</h2>"
                 "<p>Kept for the apps' pages (<code>/api/removed</code>, <code>/api/watch-later</code>, "
                 "<code>/api/channels/featured</code>, <code>/api/channels/sizes</code>).</p>"
                 f"<ul class=\"plain\"><li><b>Removed from YouTube:</b> {removed}</li>"
                 f"<li><b>Watch Later:</b> {later}</li>"
-                f"<li><b>Channel sizes:</b> {sizes}</li></ul>"
+                f"<li><b>Channel sizes:</b> {sizes}</li>{topics}</ul>"
                 "<form method=\"post\" action=\"settings/lists\"><button class=\"quiet\">Read them again"
                 "</button></form><p class=\"hint\">Removed from YouTube is checked against TubeArchivist's "
                 "stats every 15 minutes and read whole when they change, and once a day. Watch Later is read "
@@ -1668,6 +1677,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_playlist_change(PLAYLIST_PATH.fullmatch(path).group(1), "delete", device)
+        elif path.startswith("/api/topics/"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_topics_change(method, path, device)
         elif (path == "/api/settings" and method == "PATCH") or \
                 (path.startswith("/api/playlist-sessions/") and method == "PUT"):
             device = self.api_device("app")

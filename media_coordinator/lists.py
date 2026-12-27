@@ -45,7 +45,9 @@ CREATE TABLE IF NOT EXISTS channel_videos (
     channel_id TEXT NOT NULL,
     published REAL,                -- its `published`, as seconds since 1970, for the order
     vid_type TEXT,
-    thumb_url TEXT                 -- (0.23.0) its `vid_thumb_url`, for the link table
+    thumb_url TEXT,                -- (0.23.0) its `vid_thumb_url`, for the link table
+    downloaded REAL,               -- (0.27.0) its `date_downloaded`
+    category TEXT                  -- (0.27.0) its first YouTube category
 );
 CREATE INDEX IF NOT EXISTS channel_videos_channel ON channel_videos(channel_id, published);
 CREATE TABLE IF NOT EXISTS removed_videos (
@@ -101,7 +103,8 @@ VIDEO_TYPES = ("videos", "shorts", "streams")
 
 
 def video_row(video: dict) -> tuple | None:
-    """A video's line in channel_videos: ID, channel, published (seconds since 1970) and type."""
+    """A video's line in channel_videos: ID, channel, published (seconds since 1970), type, thumbnail,
+    when it was downloaded and its YouTube category."""
     video_id = video.get("youtube_id")
     channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
     channel_id = channel.get("channel_id") or video.get("channel_id")
@@ -117,8 +120,15 @@ def video_row(video: dict) -> tuple | None:
             when = None
     kind = video.get("vid_type")
     thumb = video.get("vid_thumb_url")
+    downloaded, category = video.get("date_downloaded"), video.get("category")
     return (video_id, channel_id, when, kind if kind in VIDEO_TYPES else None,
-            thumb if isinstance(thumb, str) and thumb else None)
+            thumb if isinstance(thumb, str) and thumb else None,
+            float(downloaded) if isinstance(downloaded, (int, float)) and not isinstance(downloaded, bool) else None,
+            category[0] if isinstance(category, list) and category and isinstance(category[0], str) else None)
+
+
+KEEP_VIDEO = ("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type, thumb_url, "
+              "downloaded, category) VALUES(?, ?, ?, ?, ?, ?, ?)")
 
 
 class Lists(threading.Thread):
@@ -132,6 +142,11 @@ class Lists(threading.Thread):
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.streams_open = lambda: 0        # set once the web server exists
         self.on_youtube = None          # what channels' own pages say, by channel (youtube_channels, 0.26.0)
+        # (0.27.0) the topics: each channel's place for the sizes, and word of what changed
+        self.topics_of = None
+        self.on_change = lambda: None
+        self.on_read_whole = lambda: None
+        self.channels_soon = lambda: None    # have TubeArchivist's channels read again now
         self.progress_record = lambda youtube_id: None  # what the coordinator holds of a video's place
         self.work: queue.Queue = queue.Queue()
         self.activity = NO_ACTIVITY
@@ -153,6 +168,15 @@ class Lists(threading.Thread):
             conn.execute("ALTER TABLE channel_sizes ADD COLUMN newest REAL")           # 0.19.0
         if "thumb_url" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_videos)")}:
             conn.execute("ALTER TABLE channel_videos ADD COLUMN thumb_url TEXT")       # 0.23.0
+        if "downloaded" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_videos)")}:
+            conn.execute("ALTER TABLE channel_videos ADD COLUMN downloaded REAL")      # 0.27.0
+            conn.execute("ALTER TABLE channel_videos ADD COLUMN category TEXT")
+        if "subscribed" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
+            conn.execute("ALTER TABLE channel_sizes ADD COLUMN subscribed INTEGER")    # 0.27.0
+            held = conn.execute("SELECT channel_id, channel FROM channel_sizes WHERE channel IS NOT NULL").fetchall()
+            conn.executemany("UPDATE channel_sizes SET subscribed=? WHERE channel_id=?",
+                             [(int(bool(json.loads(r["channel"]).get("channel_subscribed"))), r["channel_id"])
+                              for r in held])
 
     # -- Removed from YouTube --------------------------------------------------------------
 
@@ -259,19 +283,13 @@ class Lists(threading.Thread):
         try:
             if videos is not None:
                 conn.execute("DELETE FROM channel_videos")
-                conn.executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type, "
-                                 "thumb_url) VALUES(?, ?, ?, ?, ?)", videos)
+                conn.executemany(KEEP_VIDEO, videos)
             conn.execute("DELETE FROM channel_sizes")
             for channel_id in set(channels) | set(sizes):
-                channel = channels.get(channel_id)
-                size, videos, duration, newest = sizes.get(channel_id, (0, 0, 0.0, None))
-                name = (channel or {}).get("channel_name")
-                subs = (channel or {}).get("channel_subs")
-                subs = subs if isinstance(subs, int) and not isinstance(subs, bool) else None
-                conn.execute("INSERT INTO channel_sizes(channel_id, name, channel, media_size, videos, duration, "
-                             "subscribers, newest) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                             (channel_id, name, json.dumps(channel, separators=(",", ":")) if channel else None,
-                              size, videos, duration, subs, newest))
+                size, count, duration, newest = sizes.get(channel_id, (0, 0, 0.0, None))
+                conn.execute("INSERT INTO channel_sizes(name, channel, subscribers, subscribed, channel_id, media_size, "
+                             "videos, duration, newest) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (*self._channel_row(channels.get(channel_id)), channel_id, size, count, duration, newest))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -279,6 +297,53 @@ class Lists(threading.Thread):
         self.db.set_meta("channel_sizes_read", str(self.clock()))
         if videos is not None:
             self.db.set_meta("channel_videos_read", str(self.clock()))
+            self.db.set_meta("channel_videos_downloads", "1")
+            self.on_read_whole()
+
+    @staticmethod
+    def _channel_row(channel: dict | None) -> tuple:
+        """TubeArchivist's channel as channel_sizes keeps it: name, the object, subscribers, subscribed."""
+        if not channel:
+            return None, None, None, None
+        subs = channel.get("channel_subs")
+        return (channel.get("channel_name"), json.dumps(channel, separators=(",", ":")),
+                subs if isinstance(subs, int) and not isinstance(subs, bool) else None,
+                int(bool(channel.get("channel_subscribed"))))
+
+    def note_channels(self, channels: list[dict]) -> bool:
+        """(0.27.0) TubeArchivist's channels, read every 15 minutes for their subscribers (or at an app's
+        word): a new one joins the list now rather than at the next whole read, and a channel subscribed
+        to or unsubscribed from shows so. Its size waits for the whole read, its videos are counted from
+        what's known."""
+        held = {r["channel_id"]: r["channel"] for r in self.db.all("SELECT channel_id, channel FROM channel_sizes")}
+        rows = [(*self._channel_row(c), c["channel_id"]) for c in channels if c.get("channel_id")]
+        rows = [row for row in rows if held.get(row[-1]) != row[1]]
+        if not rows or not self.db.get_meta("channel_sizes_read"):
+            return False
+        conn = self.db.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in rows:
+                cur = conn.execute("UPDATE channel_sizes SET name=?, channel=?, subscribers=?, subscribed=? "
+                                   "WHERE channel_id=?", row)
+                if not cur.rowcount:
+                    conn.execute("INSERT INTO channel_sizes(name, channel, subscribers, subscribed, channel_id, "
+                                 "media_size, videos, duration, newest) VALUES(?, ?, ?, ?, ?, 0, "
+                                 "(SELECT COUNT(*) FROM channel_videos WHERE channel_id=?), 0, "
+                                 "(SELECT MAX(downloaded) FROM channel_videos WHERE channel_id=?))",
+                                 (*row, row[-1], row[-1]))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self.on_change()
+        return True
+
+    def know(self, *channel_ids: str | None) -> None:
+        """(0.27.0) Have the channels read again now when one of these isn't in the list yet."""
+        if self.db.get_meta("channel_sizes_read") and any(
+                c and not self.db.one("SELECT 1 FROM channel_sizes WHERE channel_id=?", (c,)) for c in set(channel_ids)):
+            self.channels_soon()
 
     def channel_video_ids(self, channel_id: str, vid_type: str | None = None) -> dict:
         """(0.22.0) Every video ID TubeArchivist holds for a channel, newest published first."""
@@ -298,8 +363,9 @@ class Lists(threading.Thread):
         """New downloads seen between whole reads (the seen counts' minute look), added at once."""
         rows = [row for row in (video_row(v) for v in videos) if row]
         if rows:
-            self.db.connect().executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, "
-                                          "vid_type, thumb_url) VALUES(?, ?, ?, ?, ?)", rows)
+            self.db.connect().executemany(KEEP_VIDEO, rows)
+            self.know(*(row[1] for row in rows))
+            self.on_change()
 
     def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
@@ -331,6 +397,7 @@ class Lists(threading.Thread):
                            f"{column} {order.upper()}, s.channel_id", args)
         read = self.db.get_meta("channel_sizes_read")
         details = self.on_youtube() if self.on_youtube is not None else {}
+        topic_of = self.topics_of() if self.topics_of is not None else lambda channel_id: {}
         channels = []
         for r in rows:
             entry = {"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
@@ -340,6 +407,7 @@ class Lists(threading.Thread):
                      else "kept" if r["kept"] else "tubearchivist",
                      "newest_download": int(r["newest"]) if r["newest"] is not None else None,
                      "youtube": details.get(r["channel_id"]),
+                     **topic_of(r["channel_id"]),
                      "channel": json.loads(r["channel"]) if r["channel"] else None}
             if r["kept"]:
                 entry["subscribers_as_of"] = iso(float(r["kept_at"]))

@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from .ta import TAError
 
@@ -30,6 +31,7 @@ VIDEOS_KEEP = 3600.0             # a playlist's video objects are kept this long
 VIDEOS_KEPT_MAX = 20000
 FEW = 6                          # missing videos up to this many are looked up one by one
 LIST_KEEP = 60.0
+AT_ONCE = 4                      # lookups at once
 WATCH_LATER_NAME = "watch later"
 
 # The fields of a video a list needs (the Tubedroid chat's request); the long ones are left out.
@@ -152,9 +154,43 @@ class Playlists:
         with self.lock:
             for vid, video in found.items():
                 self.kept[vid] = (now, video)
-            if len(self.kept) > VIDEOS_KEPT_MAX:
-                for key, _ in sorted(self.kept.items(), key=lambda kv: kv[1][0])[:len(self.kept) - VIDEOS_KEPT_MAX]:
-                    del self.kept[key]
+            self._trim()
+
+    def slim_videos(self, youtube_ids: list[str]) -> dict[str, dict]:
+        """(0.27.0) These videos' objects without the long fields, with the coordinator's place and mark,
+        for a topic's page. Those not kept are asked of TubeArchivist four at once; one it doesn't have
+        is left out."""
+        now = self.clock()
+        with self.lock:
+            missing = [v for v in dict.fromkeys(youtube_ids)
+                       if v not in self.kept or now - self.kept[v][0] > VIDEOS_KEEP]
+        if missing:
+            try:
+                with ThreadPoolExecutor(max_workers=min(AT_ONCE, len(missing))) as pool:
+                    found = [v for v in pool.map(self.ta.video, missing) if v]
+            except TAError as err:
+                raise PlaylistError(502, "ta_error", str(err)) from err
+            with self.lock:
+                for youtube_id in missing:
+                    self.kept.pop(youtube_id, None)
+            self.renew(found)
+        with self.lock:
+            held = {v: self.kept[v][1] for v in youtube_ids if v in self.kept}
+        return {v: self._overlay(v, video) for v, video in held.items()}
+
+    def renew(self, videos: list[dict]) -> None:
+        """(0.27.0) Keep these as TubeArchivist gave them just now (a new download, or one downloaded again)."""
+        now = self.clock()
+        with self.lock:
+            for video in videos:
+                if video.get("youtube_id"):
+                    self.kept[video["youtube_id"]] = (now, slim(video))
+            self._trim()
+
+    def _trim(self) -> None:
+        if len(self.kept) > VIDEOS_KEPT_MAX:
+            for key, _ in sorted(self.kept.items(), key=lambda kv: kv[1][0])[:len(self.kept) - VIDEOS_KEPT_MAX]:
+                del self.kept[key]
 
     def read(self, playlist_id: str) -> dict:
         """The playlist as TubeArchivist has it (one request, so the order is always right) and its

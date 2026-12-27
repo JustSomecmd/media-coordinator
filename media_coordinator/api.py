@@ -22,12 +22,13 @@ from .holdings import HoldingsError
 from .ta import TAError
 from .vpn import GluetunError
 from .playlists import PlaylistError
+from .topics import TopicError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.21"
+CONTRACT = "0.22"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -38,6 +39,8 @@ STREAM_BATCH = 500
 BODY_LIMIT = 4 * 1024 * 1024
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{20,100}")
 CHANNEL_VIDEOS = re.compile(r"/api/channels/([A-Za-z0-9_-]{1,64})/videos")
+TOPIC_PATH = re.compile(r"/api/topics/(t_[a-z0-9]{1,40}|unsorted)(/videos)?")
+TOPIC_PIN = re.compile(r"/api/topics/pins/([A-Za-z0-9_-]{1,64})")
 PLAYLIST_PATH = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})")
 PLAYLIST_ACTION = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})/(add|remove|move|rename|changed)")
 
@@ -135,6 +138,9 @@ class ApiMixin:
         elif path == "/api/playlists" or PLAYLIST_PATH.fullmatch(path):
             if self.api_device("app") is not None:
                 self.api_playlists_read(PLAYLIST_PATH.fullmatch(path).group(1) if path != "/api/playlists" else None)
+        elif path == "/api/topics" or path.startswith("/api/topics/"):
+            if self.api_device("app") is not None:
+                self.api_topics_read(path)
         elif CHANNEL_VIDEOS.fullmatch(path):
             if self.api_device("app") is not None:
                 self.api_channel_videos(CHANNEL_VIDEOS.fullmatch(path).group(1))
@@ -179,9 +185,13 @@ class ApiMixin:
                 self.api_channel_read()
         elif path == "/api/push/test":
             self.api_push("TEST")
-        elif path == "/api/watch-later/changed":
+        elif path in ("/api/watch-later/changed", "/api/channels/changed"):
             if self.api_device("app") is not None:
                 self.api_lists(path)
+        elif path in ("/api/topics", "/api/topics/place"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_topics_change("POST", path, device)
         elif path == "/api/holdings/others":
             device = self.api_device("app")
             if device is not None:
@@ -335,6 +345,74 @@ class ApiMixin:
         try:
             answer = playlists.changed_elsewhere(playlist_id, device["name"])
         except PlaylistError as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(200, answer)
+
+    # topics (0.27.0)
+
+    def _topics(self):
+        topics = self.page.services.topics
+        if topics is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "The coordinator has no TubeArchivist token, so it keeps no topics")
+            return None
+        return topics
+
+    def api_topics_read(self, path: str) -> None:
+        topics = self._topics()
+        if topics is None:
+            return
+        query = self.query()
+        match = TOPIC_PATH.fullmatch(path)
+        try:
+            if path == "/api/topics":
+                answer = topics.every()
+            elif path == "/api/topics/of":
+                asked = [list(dict.fromkeys(v for v in (query.get(name) or "").split(",") if v))
+                         for name in ("youtube_ids", "channel_ids")]
+                answer = topics.of(*asked)
+            elif match is None:
+                self.api_error(404, "not_found", "No such topic")
+                return
+            elif match.group(2):
+                try:
+                    page, size = int(query.get("page") or 1), int(query.get("size") or 25)
+                except ValueError:
+                    self.api_error(400, "bad_request", "page and size should be whole numbers")
+                    return
+                answer = topics.videos(match.group(1), page, size, query.get("sort") or "downloaded",
+                                       query.get("order") or "desc", query.get("only") == "ids")
+            else:
+                answer = topics.one(match.group(1))
+        except (TopicError, PlaylistError) as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(200, answer)
+
+    def api_topics_change(self, method: str, path: str, device: dict) -> None:
+        topics = self._topics()
+        if topics is None:
+            return
+        body = {} if method == "DELETE" else self.read_json()
+        if not isinstance(body, dict):
+            self.api_error(400, "bad_request", "Send a JSON object")
+            return
+        name = device["name"]
+        topic, pin = TOPIC_PATH.fullmatch(path), TOPIC_PIN.fullmatch(path)
+        try:
+            if method == "POST":
+                answer = topics.make(body, name) if path == "/api/topics" else topics.place(body, name)
+            elif method == "PUT" and path == "/api/topics/rule":
+                answer = topics.set_rule(body, name)
+            elif method == "PUT" and pin:
+                answer = topics.pin(pin.group(1), body, name)
+            elif method in ("PATCH", "DELETE") and topic and not topic.group(2):
+                answer = topics.change(topic.group(1), body, name) if method == "PATCH" \
+                    else topics.delete(topic.group(1), name)
+            else:
+                self.api_error(404, "not_found", "No such endpoint")
+                return
+        except TopicError as err:
             self.api_error(err.status, err.code, str(err))
             return
         self.api_json(200, answer)
@@ -497,6 +575,10 @@ class ApiMixin:
                 self.api_json(200, answer)
             elif path == "/api/watch-later/changed":
                 self.api_json(200, lists.read_watch_later())
+            elif path == "/api/channels/changed":    # (0.27.0) an app subscribed or unsubscribed
+                lists.note_channels(self.watcher.ta.channels())
+                self.watcher.request_sync()
+                self.api_json(200, {"read": True})
             elif path == "/api/channels/sizes":
                 try:
                     answer = lists.channel_sizes(query.get("sort") or "size", query.get("order") or "desc")

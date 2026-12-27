@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.21)
+# media-coordinator API contract (v0.22)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,12 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.22 (coordinator 0.27.0, from the Tubedroid chat's request of 2026-12-27 in
+  `claude/coordinator-request-topics.md`, asked for by the user):** topics (features `topics` and
+  `topic_suggestions`, event `topics_changed`); `topic_id`, `pinned` and `listed` on each channel of
+  `GET /api/channels/sizes`; `POST /api/channels/changed` (feature `channels_changed`). A channel new
+  to TubeArchivist now joins `GET /api/channels/sizes` within a minute or two, and `channel` there is
+  read again every 15 minutes. Nothing in v0.21 changed.
 - **v0.21 (coordinator 0.26.0, asked for by the user on 2026-12-27):** YouTube's own subscriber
   counts come from the channels' pages rather than the YouTube Data API, so there's no key any more.
   Each channel in `GET /api/channels/sizes` gains `youtube`: its videos and views on YouTube, the
@@ -199,6 +205,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `POST /api/playlists/<id>/add`, `/remove`, `/move`, `/rename` | `app` | (v0.19) Change one of TubeArchivist's own playlists. |
 | `DELETE /api/playlists/<id>` | `app` | (v0.19) Delete one; its videos stay. |
 | `POST /api/playlists/<id>/changed` | `app` | (v0.19) The app changed a playlist in TubeArchivist itself. |
+| `GET /api/topics`, `/api/topics/<id>`, `/api/topics/<id>/videos`, `/api/topics/of` | `app` | (v0.22) Topics, what's in them, and where things are (Topics, below). |
+| `POST /api/topics`, `PATCH` and `DELETE /api/topics/<id>` | `app` | (v0.22) Make, change and delete a topic. |
+| `POST /api/topics/place` | `app` | (v0.22) Put videos and channels in a topic. |
+| `PUT /api/topics/pins/<channel ID>`, `PUT /api/topics/rule` | `app` | (v0.22) Which channels are listed by themselves. |
+| `POST /api/channels/changed` | `app` | (v0.22) The app subscribed or unsubscribed: read the channels now. |
 | `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
 | `PUT /api/holdings` | `app` | (v0.9) This device's whole list of downloads, replacing the last (Downloads across devices, below). |
 | `GET /api/holdings` | `app` | (v0.9) This device's list, as kept. |
@@ -259,6 +270,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     coordinator has a TubeArchivist token;
   - `youtube_channels` (v0.21): `youtube` on each channel of `GET /api/channels/sizes`. Listed with
     `channel_sizes`;
+  - `topics` and `topic_suggestions` (v0.22): `/api/topics` and the calls under it, the
+    `topics_changed` event, and `suggested` on the videos in Unsorted. Listed while the coordinator
+    has a TubeArchivist token;
+  - `channels_changed` (v0.22): `POST /api/channels/changed`. Listed with `topics`;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
@@ -890,6 +905,7 @@ GET /api/channels/sizes?sort=size&order=desc
                  "youtube": {"videos": 1117, "views": 421312334, "joined": "2013-07-09", "country": "United States",
                              "unavailable": null, "read": "2026-12-27T10:00:00+00:00",
                              "about_read": "2026-12-24T09:12:00+00:00"},
+                 "topic_id": null, "pinned": false, "listed": true,
                  "channel": {"channel_id": "UC…", "channel_name": "…", "channel_subscribed": true, …}}],
    "total": {"media_size": 812345678901, "videos": 5321, "duration": 1234567.0},
    "indexed": "2026-12-18T10:00:00+00:00"}
@@ -934,6 +950,7 @@ GET /api/channels/sizes?sort=size&order=desc
   then from the last time it did. `read` is the last daily read, `about_read` the last read of
   `views`, `joined` and `country`, which is weekly. With the switch on the coordinator's Settings
   page off, these stay as last read.
+- **`topic_id`, `pinned`, `listed`** (v0.22, feature `topics`): Topics, below.
 - **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something
@@ -1259,6 +1276,96 @@ says so: `playlist_changed` with `what` `changed` goes out, and the answer is `{
 
 **Not here:** the play queue (each device's own), sorting a playlist (worked out on the device),
 shuffle and loop (the players').
+
+### Topics (v0.22)
+
+Where videos from channels the user doesn't follow are sorted, so one tutorial doesn't add a whole
+channel to the apps' list. Feature `topics`, listed while the coordinator has a TubeArchivist token.
+The coordinator's own: nothing in TubeArchivist changes, and its nightly copy has them.
+
+**How it works:**
+
+1. **A topic** has an ID that never changes, a name, and a place in the user's order.
+2. **A channel or a single video can be put in a topic,** each in one at most. A channel brings all
+   its videos, later downloads included. A video's own topic goes before its channel's.
+3. **A channel is `listed`** (on the apps' Channels tab) when it's subscribed to in TubeArchivist,
+   or pinned, or isn't in a topic and has at least `channel_videos` videos downloaded (5 to start with).
+4. **Unsorted** is every video with no topic, its own or its channel's, whose channel isn't
+   `listed`. So each video is under a listed channel, in a topic or in Unsorted.
+5. **A subscribed or pinned channel can be in a topic too,** and shows in both places.
+
+**Reading:**
+
+```
+GET /api/topics
+→ {"topics": [{"id": "t_8f3k0a91c2", "name": "Woodworking", "videos": 14, "unseen": 2, "channels": 1,
+               "newest_download": 1798380000, "thumbs": ["/cache/videos/…", "…", "…", "…"]}],
+   "unsorted": {"id": "unsorted", "videos": 31, "unseen": 4, "newest_download": 1798390000, "thumbs": ["…"]},
+   "rule": {"channel_videos": 5}, "indexed": "2026-12-27T18:00:00+00:00"}
+```
+
+- **In the user's order,** an empty topic with 0. `videos` counts all of a topic's videos,
+  `channels` the channels put in it whole, `unseen` as `GET /api/seen/channels` counts. `thumbs`
+  are the `vid_thumb_url` of its newest four downloads.
+- **`indexed`:** when TubeArchivist's videos were last read whole. `null` in the first two minutes
+  or so of a coordinator that hasn't yet (and after the update to 0.27.0): the lists may then be
+  short, or out of order. New downloads count within a minute, deleted ones drop out within a few.
+- **`GET /api/topics/<id>`** (`unsorted` too): `{"topic": {…}, "placed": [{"channel_id", "name",
+  "videos"}]}`, the topic as above and the channels put in it whole, by name.
+- **`GET /api/topics/<id>/videos?page=1&size=25&sort=downloaded&order=desc`** (`unsorted` too) →
+  `{"videos": [{…}], "page", "size", "total", "indexed"}`. TubeArchivist's own objects with the
+  fields `GET /api/playlists/<id>` gives, and the coordinator's place and mark over `player`.
+  - **`topic_by`** on each: `video` when it was put there itself, `channel` when its channel was,
+    `null` in Unsorted.
+  - **`sort`** is `downloaded` or `published`, `order` `desc` or `asc`; `size` up to 100.
+  - **A video deleted a moment ago is left out,** so a page can be a little shorter than `size`: go
+    by `total`. `502 ta_error` when TubeArchivist can't be asked.
+  - **`only=ids`** → `{"youtube_ids": […], "total", "indexed"}`, all of them, in the same order.
+- **`GET /api/topics/of?youtube_ids=a,b&channel_ids=UC…`** (500 together) → `{"videos":
+  [{"youtube_id", "topic_id", "topic_by"}], "channels": [{"channel_id", "topic_id", "pinned",
+  "listed"}]}`, in the order asked. `topic_id` is `null` with no topic.
+- **`GET /api/channels/sizes`** has `topic_id`, `pinned` and `listed` on each channel.
+
+**Changing:**
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST /api/topics` | `{"name"}` | `{"topic"}`: a new topic, last in the order. |
+| `PATCH /api/topics/<id>` | `{"name", "after"}` | `{"topic"}`: renamed, or moved to right after the topic `after` (`null` for the top). Either or both. |
+| `DELETE /api/topics/<id>` | | `{"topic": null, "deleted": "<id>"}`. What was in it goes where the rules put it. No video is deleted. |
+| `POST /api/topics/place` | `{"topic_id", "youtube_ids", "channel_ids"}` | `{"topic", "changed", "not_taken"}`: these put in the topic, out of the one they were in. `null` for `topic_id` takes their own place away (`topic` is then `null`). |
+| `PUT /api/topics/pins/<channel ID>` | `{"pinned": true}` | `{"channel_id", "topic_id", "pinned", "listed"}` |
+| `PUT /api/topics/rule` | `{"channel_videos": 5}` | `{"rule": {"channel_videos": 5}}`: from how many videos a channel is listed by itself, 1 or more. `null` for never. |
+
+- **Names** are 1 to 100 characters, runs of spaces made one. `409 name_taken` for a name another
+  topic has, whatever the capitals, and for "Unsorted". At most 200 topics (`400 too_many`).
+  `404 not_found` for a topic that's gone.
+- **`place`** takes 1 to 500 together and is safe to send twice (`changed` is then 0). `not_taken`
+  has what isn't a YouTube video's or channel's ID.
+- **A video TubeArchivist doesn't have yet can be placed;** it counts once it's downloaded (its place
+  is kept a year). A deleted video keeps its place for 30 days. A channel's place and pin stay for good.
+
+**Suggestions** (feature `topic_suggestions`): each video in Unsorted has `suggested`, `{"topic_id",
+"name"}` or `null`. It's the topic most of the channel's other videos were put in; else the topic
+with the most videos of the same YouTube category (TubeArchivist's `category`); else the category's own
+name, with `topic_id` `null` when no topic is named so. Nothing is placed by itself.
+
+**The event `topics_changed`** (kept and numbered): `{"what", "topic_ids", "youtube_ids",
+"channel_ids", "device"}`, one for a change of many.
+
+- **`what`:** `made`, `changed` (name or order), `deleted`, `placed`, `pinned` or `rule`, with the
+  device; and `videos`, with `device` `null`, when a download, a deletion, a subscription or a seen
+  mark changed a topic's videos or counts, a few seconds after it's known.
+- **`topic_ids`** has every topic whose videos or counts changed, `unsorted` among them.
+  **`channel_ids`** also has every channel whose `listed` changed, so an open Channels tab knows to
+  read itself again. At most 200 of `youtube_ids` and of `channel_ids`; both can be empty for what
+  changed while the coordinator was restarting.
+
+**Subscriptions** (feature `channels_changed`): `listed` follows TubeArchivist's channels, read every
+15 minutes. An app that subscribes or unsubscribes in TubeArchivist sends `POST /api/channels/changed`
+afterwards; the coordinator reads the channels now and answers `{"read": true}` (`502 ta_error`).
+TubeArchivist adds a channel subscribed to by its link in the background, so for a new one send it
+once the channel is there.
 
 ### TubeArchivist's VPN (v0.16)
 

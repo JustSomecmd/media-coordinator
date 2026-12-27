@@ -28,6 +28,7 @@ from .seen import Seen
 from .videos import VideoLookup
 from .youtube_channels import YouTubeChannels
 from .playlists import Playlists
+from .topics import Topics
 from .vpn import VpnSwitcher
 from .subscribers import SubscriberWatch
 from .activity import Activity
@@ -98,6 +99,23 @@ def open_database(data_dir: str) -> tuple[DB, str]:
     return db, path
 
 
+def connect_topics(db, events, lists, seen, playlists, subscribers, stopping) -> Topics:
+    """(0.27.0) The topics, told of every change they're worked out from."""
+    topics = Topics(db, events, lists, seen, playlists, stopping)
+
+    def new_videos(videos):
+        playlists.renew(videos)
+        lists.note_videos(videos)
+    seen.on_videos = new_videos
+    subscribers.on_channels = lists.note_channels
+    lists.channels_soon = subscribers.wake.set
+    lists.topics_of = topics.for_sizes
+    lists.on_change = topics.look_soon
+    lists.on_read_whole = topics.read_whole
+    events.listen(topics.on_event)
+    return topics
+
+
 def run_coordinator(cfg: config.Config) -> int:
     db, db_path = open_database(cfg.data_dir)
     server_settings = ServerSettings(db)
@@ -135,7 +153,6 @@ def run_coordinator(cfg: config.Config) -> int:
     reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
     subscribers = SubscriberWatch(db, watcher.ta, watcher.stopping, say=watcher.say)
     seen = Seen(db, events, watcher.ta, watcher.stopping)
-    seen.on_videos = lists.note_videos
     seen.on_deleted = lists.read_soon
     vpn = VpnSwitcher(db, events, watcher.ta, connections, watcher.stopping, say=watcher.say)
     activity = Activity(notify=watcher.notify)
@@ -156,6 +173,8 @@ def run_coordinator(cfg: config.Config) -> int:
                             reindex, subscribers, activity, server_settings, seen)
     services.videos = VideoLookup(watcher.ta, db)
     services.playlists = Playlists(db, events, watcher.ta, services.videos, account, lists)
+    topics = services.topics = connect_topics(db, events, lists, seen, services.playlists, subscribers,
+                                              watcher.stopping)
     services.vpn = vpn
     services.on_youtube = YouTubeChannels(db, watcher)
     lists.on_youtube = services.on_youtube.details
@@ -187,7 +206,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker.start()
     backups.start()
     for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex,
-                   subscribers, seen, vpn):
+                   subscribers, seen, vpn, topics):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)

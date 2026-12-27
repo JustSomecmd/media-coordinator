@@ -111,6 +111,12 @@ class Seen(threading.Thread):
         rows = self.db.all(sql + " GROUP BY d.channel_id", args)
         return {row["channel_id"]: int(row["unseen"]) for row in rows}
 
+    def unseen_ids(self) -> set[str]:
+        """(0.27.0) Every unseen video, for the topics' counts."""
+        return {r["youtube_id"] for r in self.db.all(
+            f"SELECT d.youtube_id FROM {CANDIDATES} d WHERE d.channel_id IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM seen_videos s WHERE s.youtube_id = d.youtube_id)")}
+
     def channels(self) -> dict:
         counts = self.counts()
         listed = [{"channel_id": key, "unseen": value} for key, value in counts.items() if value > 0]
