@@ -26,6 +26,7 @@ from .holdings import Holdings
 from .reindex import Reindexer
 from .seen import Seen
 from .videos import VideoLookup
+from .youtube_counts import YouTubeCounts
 from .playlists import Playlists
 from .vpn import VpnSwitcher
 from .subscribers import SubscriberWatch
@@ -156,6 +157,7 @@ def run_coordinator(cfg: config.Config) -> int:
     services.videos = VideoLookup(watcher.ta, db)
     services.playlists = Playlists(db, events, watcher.ta, services.videos, account, lists)
     services.vpn = vpn
+    services.counts = YouTubeCounts(db, connections, watcher)
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
     server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass]

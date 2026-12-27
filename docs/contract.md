@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.19)
+# media-coordinator API contract (v0.20)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.20 (coordinator 0.25.0, asked for by the user on 2026-12-27):** with a YouTube Data API key
+  saved on the coordinator's Settings page, `subscribers` in `GET /api/channels/sizes` is YouTube's
+  own count, looked up once a day; every channel gains `subscribers_source`. For the feed reader:
+  `counts=yes` on `GET /api/feeds/next`, `POST /api/feeds/counts`, and `api_key` on a feed. Nothing
+  in v0.19 changed, and no new feature name.
 - **v0.19 (coordinator 0.24.0, from the Tubedroid chat's request of 2026-12-23 in
   `claude/coordinator-request-playlists.md`, asked for by the user):** TubeArchivist's playlists:
   reading one with its videos and every playlist at once (feature `playlists`), changing
@@ -150,6 +155,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/feeds/pair/<request>` | none | The feed reader collects its token once allowed. |
 | `GET /api/feeds/next?wait=<s>` | `feeds` | The next feed to read. |
 | `POST /api/feeds/read` | `feeds` | What a read found. |
+| `POST /api/feeds/counts` | `feeds` | (v0.20) What a lookup of subscriber counts gave. |
 | `GET /api/links?youtube_id=&jellyfin_id=&jrwi_post=` | `app` | (v0.3) What these are on the other servers (Links, below). |
 | `POST /api/links` | `app` | (v0.3) The same, for many at once. |
 | `PUT /api/push` | `app` | (v0.3) Push this device's events to its UnifiedPush endpoint (Push, below). |
@@ -387,8 +393,10 @@ to `wait` seconds (at most 30) for one.
   YouTube's `UU`, `UULF`, `UUSH` and `UULV` playlists.
 - **`etag`, `last_modified`:** to send as `If-None-Match` and `If-Modified-Since`; `null` when
   not known.
-- **`api_allowed`:** whether a failed read may fall back on the YouTube Data API, given
-  `api_key=yes` (the reader has a key) and calls left in today's allowance.
+- **`api_allowed`:** whether a failed read may fall back on the YouTube Data API, given a key
+  (`api_key=yes` when the reader has its own, or one saved on the coordinator's Settings page) and
+  calls left in today's allowance. **`api_key`** (v0.20): the saved key, present only when there is
+  one and `api_allowed` is `true`. It goes before the reader's own, and the reader doesn't keep it.
 - Handing a feed out books it for 2 minutes, so it isn't handed out twice. A reader that dies
   mid-read leaves it to come round again after that.
 
@@ -407,6 +415,26 @@ to `wait` seconds (at most 30) for one.
 - Answers `200` with `{"new": 2}`, how many new uploads the coordinator found in it. The
   coordinator keeps the feed's schedule, health and ETag, and decides what's new; the reader keeps
   nothing.
+
+**Subscriber counts (v0.20):** a reader that sends `counts=yes` on `GET /api/feeds/next` can get
+channels to look up in place of a feed, when a Data API key is saved and counts are due:
+
+```
+→ {"counts": {"channel_ids": ["UC…", …], "api_key": "…"}}
+
+POST /api/feeds/counts
+{"status": "ok", "error": null,
+ "counts": [{"channel_id": "UC…", "subscribers": 251000, "hidden": false}, …]}
+→ {"kept": 49}
+```
+
+- **At most 50 channels,** one call of the Data API's `channels.list` (`part=statistics`, 1 unit),
+  which the coordinator counts against the day's allowance. `api_key` is `null` when none is saved
+  and the reader has its own.
+- **`subscribers`** is `null` for a channel that hides its count; a channel YouTube doesn't give is
+  left out. Only channels that were handed out are kept.
+- **`status` `error`** with `error` saying what went wrong (never the key): tried again an hour
+  later. A job not reported within 2 minutes is handed out again.
 
 ### Links (v0.3)
 
@@ -880,6 +908,12 @@ GET /api/channels/sizes?sort=size&order=desc
   before it). Otherwise `subscribers_kept` is `false` and `subscribers_as_of` is left out.
   `sort=subscribers` sorts by the count given. `channel.channel_subs` stays TubeArchivist's own,
   so an app shows `subscribers` (and may mark a kept one as old).
+- **YouTube's own counts** (v0.20): with a YouTube Data API key saved on the coordinator's Settings
+  page, the feed reader looks up every channel's count once a day, and `subscribers` is that count
+  (YouTube rounds it down to three significant figures), also while TubeArchivist says 0. It's used
+  for 3 days after its lookup; then, and for a channel that hides its count or isn't on YouTube any
+  more, `subscribers` is as described above. `subscribers_source` says which: `youtube`,
+  `tubearchivist`, `kept`, or `null` with no count. An app needs no change to show the better count.
 - **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something

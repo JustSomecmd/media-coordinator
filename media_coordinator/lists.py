@@ -83,6 +83,7 @@ FEATURED_VIDEOS_MAX = 25
 REMOVED_PAGE = 25
 SIZES_EVERY = 6 * 3600.0         # every channel's size, read whole
 SIZES_FIRST = 120.0              # after a start
+COUNTS_FRESH = 3 * 24 * 3600.0   # YouTube's looked-up subscriber count is used for this long (0.25.0)
 SIZES_AFTER_DOWNLOAD = 600.0     # after TubeArchivist downloads something (gathered)
 REMOVED_PAGE_MAX = 100
 
@@ -308,23 +309,33 @@ class Lists(threading.Thread):
         # (0.18.0): TubeArchivist's API can't be given a count.
         kept = self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_subscribers'") \
             and "real_subs" in {r[1] for r in self.db.all("PRAGMA table_info(channel_subscribers)")}
+        # YouTube's own count, looked up daily with a Data API key, comes before both (0.25.0).
+        looked_up = self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='youtube_counts'")
+        youtube = "y.subs" if looked_up else "NULL"
+        real = "k.real_subs" if kept else "NULL"
+        select = (f"SELECT s.*, (CASE WHEN {youtube} IS NOT NULL THEN {youtube} WHEN s.subscribers = 0 AND {real} > 0 "
+                  f"THEN {real} ELSE s.subscribers END) AS shown, "
+                  f"({youtube} IS NULL AND s.subscribers = 0 AND {real} > 0) AS kept, "
+                  f"({youtube} IS NOT NULL) AS from_youtube, {'k.real_at' if kept else 'NULL'} AS kept_at "
+                  "FROM channel_sizes s")
+        args: tuple = ()
         if kept:
-            effective = "(CASE WHEN s.subscribers = 0 AND k.real_subs > 0 THEN k.real_subs ELSE s.subscribers END)"
-            select = (f"SELECT s.*, {effective} AS shown, (s.subscribers = 0 AND k.real_subs > 0) AS kept, "
-                      "k.real_at AS kept_at FROM channel_sizes s LEFT JOIN channel_subscribers k "
-                      "ON k.channel_id = s.channel_id")
-        else:
-            select = "SELECT s.*, s.subscribers AS shown, 0 AS kept, NULL AS kept_at FROM channel_sizes s"
+            select += " LEFT JOIN channel_subscribers k ON k.channel_id = s.channel_id"
+        if looked_up:
+            select += " LEFT JOIN youtube_counts y ON y.channel_id = s.channel_id AND y.read > ?"
+            args = (self.clock() - COUNTS_FRESH,)
         column = "shown" if column == "subscribers" else "s." + column
         # A channel without a count (only its videos name it) goes last either way.
         rows = self.db.all(f"{select} ORDER BY ({column.split()[0]} IS NULL), "
-                           f"{column} {order.upper()}, s.channel_id")
+                           f"{column} {order.upper()}, s.channel_id", args)
         read = self.db.get_meta("channel_sizes_read")
         channels = []
         for r in rows:
             entry = {"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
                      "videos": r["videos"], "duration": r["duration"], "subscribers": r["shown"],
                      "subscribers_kept": bool(r["kept"]),
+                     "subscribers_source": None if r["shown"] is None else "youtube" if r["from_youtube"]
+                     else "kept" if r["kept"] else "tubearchivist",
                      "newest_download": int(r["newest"]) if r["newest"] is not None else None,
                      "channel": json.loads(r["channel"]) if r["channel"] else None}
             if r["kept"]:

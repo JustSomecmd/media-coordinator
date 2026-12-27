@@ -71,7 +71,7 @@ The feed reader:
 | `ROLE` | | `feeds` |
 | `COORDINATOR_URL` | (required) | The coordinator's address as the reader reaches it, such as `http://media-coordinator:8095` |
 | `FEEDS_TOKEN` | | Optional: a feed reader token made on the Devices page, in place of pairing. `FEEDS_TOKEN_FILE` works too |
-| `YOUTUBE_API_KEY` | | Optional. When a feed fails, read the same playlist from the YouTube Data API instead (see below). `YOUTUBE_API_KEY_FILE` works too |
+| `YOUTUBE_API_KEY` | | Optional: a YouTube Data API key, in place of saving one on the coordinator's Settings page (see below). One saved there wins. `YOUTUBE_API_KEY_FILE` works too |
 | `REQUEST_GAP_SECONDS` | 1 | The least time between two requests to YouTube |
 
 Both:
@@ -116,7 +116,8 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 - **Nightly copies:** at `BACKUP_HOUR` the coordinator copies its database into `backups/` in its data folder, through SQLite's own backup, keeping `BACKUP_KEEP`. A plain file backup of the data folder then always has a whole copy, which a copy of the live file in WAL mode doesn't promise.
 - **Only on the LAN and the tailnet.** The coordinator holds TubeArchivist's admin token, a Jellyfin session's token and the archiver's token. Don't publish its port to the internet.
 
-- **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail. With `YOUTUBE_API_KEY` set, a failed feed is read from the Data API instead, which uses the same playlists.
+- **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail. With a YouTube Data API key, a failed feed is read from the Data API instead, which uses the same playlists.
+- **A YouTube Data API key is optional.** Save one on the Settings page (*YouTube Data API*) and the feed reader also looks up every channel's subscriber count once a day, one call for 50 channels. The apps then get YouTube's own counts rather than those of TubeArchivist's last reindex, which can be weeks old or 0. The key is kept in the coordinator's database and handed to the feed reader with each job, so the calls leave through the feed reader's way out. Google ties a key to the account it was made with.
 - **A feed holds the newest 15 uploads.** If a channel posts more than 15 between two reads, the extra ones are left to TubeArchivist's own scan.
 - **Keep TubeArchivist's own subscription scan on.** It catches anything the feeds miss.
 - **The paid alternative:** TubeArchivist's sponsor perk at [members.tubearchivist.com](https://members.tubearchivist.com) gets YouTube's push notifications, about a minute after upload, through a client container with an outgoing connection. It has a channel limit per tier. The feed reader has no limit and is a few minutes slower.

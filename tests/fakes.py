@@ -460,6 +460,7 @@ class FakeYouTube:
         self.feeds: dict[str, tuple[int, bytes]] = {}   # "channel_id=UC..." or "playlist_id=UULF..." -> answer
         self.api: dict[str, list[dict]] = {}            # playlist ID -> playlistItems
         self.api_key = "api-key"
+        self.statistics: dict[str, dict] = {}           # channel ID -> channels.list's `statistics`
         self.requests: list[str] = []
         self.server: _Server | None = None
 
@@ -479,6 +480,18 @@ class FakeYouTube:
                     status, body = fake.feeds.get(key, (404, b"<!DOCTYPE html><html><body>404</body></html>"))
                     self.send_response(status)
                     self.send_header("Content-Type", "text/xml; charset=UTF-8" if status == 200 else "text/html")
+                elif parsed.path == "/youtube/v3/channels":
+                    ids = [i for i in (query.get("id") or "").split(",") if i]
+                    if query.get("key") != fake.api_key:
+                        status, body = 400, json.dumps({"error": {"message": "API key not valid: " + str(query.get("key"))}}).encode()
+                    elif len(ids) > 50:
+                        status, body = 400, json.dumps({"error": {"message": "too many IDs"}}).encode()
+                    else:
+                        status = 200
+                        body = json.dumps({"items": [{"id": i, "statistics": fake.statistics[i]}
+                                                     for i in ids if i in fake.statistics]}).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
                 elif parsed.path == "/youtube/v3/playlistItems":
                     if query.get("key") != fake.api_key:
                         status, body = 400, json.dumps({"error": {"message": "API key not valid."}}).encode()

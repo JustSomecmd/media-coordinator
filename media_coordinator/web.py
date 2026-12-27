@@ -232,6 +232,7 @@ class Services:
         self.videos = None   # VideoLookup (0.19.0)
         self.vpn = None      # VpnSwitcher (0.21.0)
         self.playlists = None   # Playlists (0.24.0)
+        self.counts = None      # YouTubeCounts (0.25.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -726,6 +727,7 @@ class Page:
         parts.append(self.reindex_panel())
         parts.append(self.seen_panel())
         parts.append(self.vpn_panel())
+        parts.append(self.youtube_panel())
         parts.append(self.subscribers_panel())
         parts.append(self.account_panel())
         return "".join(parts)
@@ -776,6 +778,47 @@ class Page:
                 "<p class=\"hint\">The rest stay in the compose file: the container's own (<code>WEB_PORT</code>, "
                 "<code>DATA_DIR</code>, <code>PUID</code>, <code>PGID</code>, <code>TZ</code>) and secrets. Restarting "
                 "needs Docker to start the container again, as <code>restart: unless-stopped</code> does.</p></div>")
+
+    def youtube_panel(self) -> str:
+        counts = self.services.counts
+        if counts is None:
+            return ""
+        now = time.time()
+        has_key = bool(counts.key())
+        lines = []
+        if has_key:
+            summary = counts.summary()
+            last = summary["last"]
+            if last is None:
+                lines.append("<p>A key is saved. The feed reader tries it within about half a minute; reload the "
+                             "page to see how it went.</p>")
+            elif last.get("error"):
+                lines.append(f"<p class=\"bad\">{esc(last['error'])} ({esc(ago(last['at'], now))}). "
+                             "Tried again every hour.</p>")
+            else:
+                extra = [f"{summary['hidden']} hide it"] if summary["hidden"] else []
+                extra += [f"{summary['missing']} not on YouTube any more"] if summary["missing"] else []
+                lines.append(f"<p><span class=\"ok\">The key works.</span> Counts for {summary['counts']} of "
+                             f"{plural(summary['channels'], 'channel')}"
+                             f"{' (' + ', '.join(extra) + ')' if extra else ''}, last looked up "
+                             f"{esc(ago(last['at'], now))}.</p>")
+            lines.append("<form method=\"post\" action=\"settings/youtube/read\">"
+                         "<input type=\"hidden\" name=\"go\" value=\"1\"><button>Look up every count now</button>"
+                         "</form>")
+        else:
+            lines.append("<p>No key saved, so subscriber counts are TubeArchivist's own.</p>")
+        remove = ("<form method=\"post\" action=\"settings/youtube\"><input type=\"hidden\" name=\"remove\" "
+                  "value=\"1\"><button>Forget the key</button></form>") if has_key else ""
+        return ("<div class=\"panel\"><h2>YouTube Data API</h2>" + "".join(lines) +
+                "<form method=\"post\" action=\"settings/youtube\" class=\"stack\">"
+                "<label>API key<input type=\"password\" name=\"key\" autocomplete=\"off\" spellcheck=\"false\" "
+                f"placeholder=\"{'saved; paste a new one to replace it' if has_key else ''}\"></label>"
+                "<button>Save</button></form>" + remove +
+                "<p class=\"hint\">Optional. With a key, every channel's subscriber count is looked up once a day (one "
+                "call for 50 channels, of a free 10,000 a day), and a YouTube feed that fails is read through the "
+                "API instead. The feed reader makes the calls, through its own way out. Google ties a key to the "
+                "account it was made with, so that account is linked to these channels and to the feed reader's "
+                "address; a separate Google account keeps yours out of it.</p></div>")
 
     def subscribers_panel(self) -> str:
         watch = self.services.subscribers
@@ -1673,6 +1716,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                                                                                      "links", "progress", "lists",
                                                                                      "account", "account/playlists",
                                                                                      "reindex", "subscribers", "seen", "watched", "gluetun",
+                                                                                     "youtube",
                                                                                      "server"):
             self.post_connection(path[len("/settings/"):], form, session_id)
             return
@@ -1774,7 +1818,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         services = self.page.services
         flash = None
         if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex", "subscribers",
-                                 "server", "seen", "watched", "gluetun", "gluetun/switch"):
+                                 "server", "seen", "watched", "gluetun", "gluetun/switch", "youtube", "youtube/read"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -1900,6 +1944,29 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                              else "Saved: off.")
                 except ValueError:
                     flash = ("bad", "The tries should be a whole number from 0 to 20.")
+        elif what in ("youtube", "youtube/read"):
+            counts = services.counts
+            key = form.get("key", "").strip()
+            if counts is None:
+                flash = ("bad", "This coordinator can't look up counts.")
+            elif what == "youtube/read":
+                if counts.key():
+                    counts.read_now()
+                    flash = ("ok", "The feed reader looks every count up again within about half a minute.")
+                else:
+                    flash = ("bad", "There's no key saved.")
+            elif form.get("remove"):
+                counts.set_key(None)
+                flash = ("ok", "The key is forgotten: subscriber counts are TubeArchivist's own again.")
+            elif not key:
+                flash = ("bad", "Nothing saved: paste a key first.")
+            else:
+                try:
+                    counts.set_key(key)
+                    flash = ("ok", "Saved. The feed reader tries it within about half a minute; reload the page to "
+                                   "see how it went.")
+                except ValueError as err:
+                    flash = ("bad", f"Nothing saved: {err}.")
         elif what == "gluetun":
             vpn = services.vpn
             url = form.get("url", "").strip()
