@@ -37,8 +37,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   apps nothing in v0.20 changed. For the feed reader: `channels=yes` on `GET /api/feeds/next` and
   `POST /api/feeds/channel` replace `counts=yes` and `POST /api/feeds/counts`; `api_key`,
   `api_allowed`, `api_calls` and `source` are gone. An older reader still reads feeds.
-- **v0.20 (coordinator 0.25.0, asked for by the user on 2026-12-27; its feed reader parts are gone in v0.21):** with a YouTube Data API key
-  saved on the coordinator's Settings page, `subscribers` in `GET /api/channels/sizes` is YouTube's
+- **v0.20 (coordinator 0.25.0, asked for by the user on 2026-12-27; the key and the feed reader's
+  parts are gone in v0.21):** with a YouTube Data API key saved on the coordinator's Settings page, `subscribers` in `GET /api/channels/sizes` is YouTube's
   own count, looked up once a day; every channel gains `subscribers_source`. For the feed reader:
   `counts=yes` on `GET /api/feeds/next`, `POST /api/feeds/counts`, and `api_key` on a feed. Nothing
   in v0.19 changed, and no new feature name.
@@ -257,6 +257,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     TubeArchivist token;
   - `channel_videos` (v0.17): `GET /api/channels/<channel ID>/videos`. Listed while the
     coordinator has a TubeArchivist token;
+  - `youtube_channels` (v0.21): `youtube` on each channel of `GET /api/channels/sizes`. Listed with
+    `channel_sizes`;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
