@@ -39,7 +39,7 @@ Since 0.14.0 most of the coordinator's settings can also be changed on its Setti
 `BACKUP_KEEP`, `CLIENT_CONFIG_KEEP`. At each start, a value that's new in the compose file (the first start, or one
 changed there since) is taken and saved; otherwise the saved value counts, whether the compose file
 gave it before or the page changed it; otherwise the default. So after the first start, the compose
-file's lines for these can go. `TA_URL` and the last two are read at start: the page saves them,
+file's lines for these can go. `TA_URL`, `TA_PUBLIC_URL` and the two for backups are read at start: the page saves them,
 and its *Restart* button stops the coordinator so Docker starts it again (with
 `restart: unless-stopped`, as in the example). The rest below stay in the compose file.
 
