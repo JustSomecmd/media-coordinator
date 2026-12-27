@@ -14,6 +14,7 @@ import urllib.request
 from . import VERSION, config, web
 from .auth import Auth
 from .backup import Backups
+from .client_configs import ClientConfigs
 from .db import DB
 from .archiver import ArchiverLink
 from .connections import Connections
@@ -24,6 +25,7 @@ from .lists import Lists
 from .account import Account
 from .holdings import Holdings
 from .reindex import Reindexer
+from .search import Search
 from .seen import Seen
 from .videos import VideoLookup
 from .youtube_channels import YouTubeChannels
@@ -116,6 +118,23 @@ def connect_topics(db, events, lists, seen, playlists, subscribers, stopping) ->
     return topics
 
 
+def connect_search(db, events, ta, lists, videos, stopping) -> Search:
+    """(0.28.0) The search, told of every change to what it looks in, beside the topics."""
+    search = Search(db, ta, lists, videos, stopping)
+    others = lists.on_change, lists.on_read_whole
+
+    def changed():
+        others[0]()
+        search.look_soon()
+
+    def read_whole():
+        others[1]()
+        search.look_soon()
+    lists.on_change, lists.on_read_whole = changed, read_whole
+    events.listen(search.on_event)
+    return search
+
+
 def run_coordinator(cfg: config.Config) -> int:
     db, db_path = open_database(cfg.data_dir)
     server_settings = ServerSettings(db)
@@ -175,12 +194,15 @@ def run_coordinator(cfg: config.Config) -> int:
     services.playlists = Playlists(db, events, watcher.ta, services.videos, account, lists)
     topics = services.topics = connect_topics(db, events, lists, seen, services.playlists, subscribers,
                                               watcher.stopping)
+    search = services.search = connect_search(db, events, watcher.ta, lists, services.videos, watcher.stopping)
+    services.client_configs = ClientConfigs(cfg, db)
     services.vpn = vpn
     services.on_youtube = YouTubeChannels(db, watcher)
     lists.on_youtube = services.on_youtube.details
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
-    server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass]
+    server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass,
+                               services.client_configs]
     backups = Backups(db_path, os.path.join(cfg.data_dir, "backups"), cfg.backup_hour, cfg.backup_keep,
                       watcher.stopping)
     backups.activity = activity
@@ -206,7 +228,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker.start()
     backups.start()
     for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex,
-                   subscribers, seen, vpn, topics):
+                   subscribers, seen, vpn, topics, search):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)

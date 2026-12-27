@@ -35,6 +35,7 @@ from datetime import datetime
 
 from .activity import NO_ACTIVITY
 from .events import Events, iso
+from .playlists import slim
 from .ta import TAError
 
 log = logging.getLogger("media_coordinator")
@@ -47,7 +48,12 @@ CREATE TABLE IF NOT EXISTS channel_videos (
     vid_type TEXT,
     thumb_url TEXT,                -- (0.23.0) its `vid_thumb_url`, for the link table
     downloaded REAL,               -- (0.27.0) its `date_downloaded`
-    category TEXT                  -- (0.27.0) its first YouTube category
+    category TEXT,                 -- (0.27.0) its first YouTube category
+    title TEXT                     -- (0.28.0) for the search
+);
+CREATE TABLE IF NOT EXISTS video_objects (
+    youtube_id TEXT PRIMARY KEY,
+    video TEXT NOT NULL            -- (0.28.0) TubeArchivist's object without the long fields, for the search
 );
 CREATE INDEX IF NOT EXISTS channel_videos_channel ON channel_videos(channel_id, published);
 CREATE TABLE IF NOT EXISTS removed_videos (
@@ -104,7 +110,7 @@ VIDEO_TYPES = ("videos", "shorts", "streams")
 
 def video_row(video: dict) -> tuple | None:
     """A video's line in channel_videos: ID, channel, published (seconds since 1970), type, thumbnail,
-    when it was downloaded and its YouTube category."""
+    when it was downloaded, its YouTube category and its title."""
     video_id = video.get("youtube_id")
     channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
     channel_id = channel.get("channel_id") or video.get("channel_id")
@@ -124,11 +130,21 @@ def video_row(video: dict) -> tuple | None:
     return (video_id, channel_id, when, kind if kind in VIDEO_TYPES else None,
             thumb if isinstance(thumb, str) and thumb else None,
             float(downloaded) if isinstance(downloaded, (int, float)) and not isinstance(downloaded, bool) else None,
-            category[0] if isinstance(category, list) and category and isinstance(category[0], str) else None)
+            category[0] if isinstance(category, list) and category and isinstance(category[0], str) else None,
+            video["title"] if isinstance(video.get("title"), str) else None)
 
 
-KEEP_VIDEO = ("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type, thumb_url, "
-              "downloaded, category) VALUES(?, ?, ?, ?, ?, ?, ?)")
+def keep_videos(conn, videos: list[tuple[tuple, str]]) -> None:
+    """Keep these videos' lines and their objects (as JSON)."""
+    conn.executemany("INSERT OR REPLACE INTO channel_videos(youtube_id, channel_id, published, vid_type, thumb_url, "
+                     "downloaded, category, title) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", [row for row, _ in videos])
+    conn.executemany("INSERT OR REPLACE INTO video_objects(youtube_id, video) VALUES(?, ?)",
+                     [(row[0], video) for row, video in videos])
+
+
+def kept_video(video: dict) -> tuple[tuple, str] | None:
+    row = video_row(video)
+    return (row, json.dumps(slim(video), separators=(",", ":"))) if row else None
 
 
 class Lists(threading.Thread):
@@ -171,6 +187,8 @@ class Lists(threading.Thread):
         if "downloaded" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_videos)")}:
             conn.execute("ALTER TABLE channel_videos ADD COLUMN downloaded REAL")      # 0.27.0
             conn.execute("ALTER TABLE channel_videos ADD COLUMN category TEXT")
+        if "title" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_videos)")}:
+            conn.execute("ALTER TABLE channel_videos ADD COLUMN title TEXT")           # 0.28.0
         if "subscribed" not in {row[1] for row in conn.execute("PRAGMA table_info(channel_sizes)")}:
             conn.execute("ALTER TABLE channel_sizes ADD COLUMN subscribed INTEGER")    # 0.27.0
             held = conn.execute("SELECT channel_id, channel FROM channel_sizes WHERE channel IS NOT NULL").fetchall()
@@ -254,14 +272,14 @@ class Lists(threading.Thread):
             self.state["sizes"]["reading"] = True
             try:
                 sizes: dict[str, list] = {}
-                videos: list[tuple] = []
+                videos: list[tuple[tuple, str]] = []
                 self.scan_key = "sizes"
 
                 def take(video):
                     self._count(sizes, video)
-                    row = video_row(video)
-                    if row:
-                        videos.append(row)
+                    kept = kept_video(video)
+                    if kept:
+                        videos.append(kept)
                 with self.activity.task("sizes", "Adding up every channel's downloaded size",
                                         result="Added up every channel's downloaded size"):
                     self._each_video(take)
@@ -274,7 +292,7 @@ class Lists(threading.Thread):
             finally:
                 self.state["sizes"]["reading"] = False
 
-    def store_sizes(self, sizes: dict[str, list], videos: list[tuple] | None = None) -> None:
+    def store_sizes(self, sizes: dict[str, list], videos: list[tuple[tuple, str]] | None = None) -> None:
         """Every channel TubeArchivist has, with what its downloaded videos come to (0 for none), and
         (0.22.0) each video's channel."""
         channels = {c["channel_id"]: c for c in self.ta.channels() if c.get("channel_id")}
@@ -283,7 +301,8 @@ class Lists(threading.Thread):
         try:
             if videos is not None:
                 conn.execute("DELETE FROM channel_videos")
-                conn.executemany(KEEP_VIDEO, videos)
+                conn.execute("DELETE FROM video_objects")
+                keep_videos(conn, videos)
             conn.execute("DELETE FROM channel_sizes")
             for channel_id in set(channels) | set(sizes):
                 size, count, duration, newest = sizes.get(channel_id, (0, 0, 0.0, None))
@@ -298,6 +317,7 @@ class Lists(threading.Thread):
         if videos is not None:
             self.db.set_meta("channel_videos_read", str(self.clock()))
             self.db.set_meta("channel_videos_downloads", "1")
+            self.db.set_meta("channel_videos_titles", "1")
             self.on_read_whole()
 
     @staticmethod
@@ -361,13 +381,14 @@ class Lists(threading.Thread):
 
     def note_videos(self, videos: list[dict]) -> None:
         """New downloads seen between whole reads (the seen counts' minute look), added at once."""
-        rows = [row for row in (video_row(v) for v in videos) if row]
-        if rows:
-            self.db.connect().executemany(KEEP_VIDEO, rows)
-            self.know(*(row[1] for row in rows))
+        kept = [k for k in map(kept_video, videos) if k]
+        if kept:
+            keep_videos(self.db.connect(), kept)
+            self.know(*(row[1] for row, _ in kept))
             self.on_change()
 
-    def channel_sizes(self, sort: str = "size", order: str = "desc") -> dict:
+    def channel_sizes(self, sort: str = "size", order: str = "desc", only: set[str] | None = None) -> dict:
+        """Every channel, or those of `only` (0.28.0), which the total then sums."""
         column = {"size": "media_size", "name": "name COLLATE NOCASE", "videos": "videos",
                   "duration": "duration", "subscribers": "subscribers", "newest": "newest"}.get(sort)
         if column is None or order not in ("asc", "desc"):
@@ -400,6 +421,8 @@ class Lists(threading.Thread):
         topic_of = self.topics_of() if self.topics_of is not None else lambda channel_id: {}
         channels = []
         for r in rows:
+            if only is not None and r["channel_id"] not in only:
+                continue
             entry = {"channel_id": r["channel_id"], "name": r["name"], "media_size": r["media_size"],
                      "videos": r["videos"], "duration": r["duration"], "subscribers": r["shown"],
                      "subscribers_kept": bool(r["kept"]),

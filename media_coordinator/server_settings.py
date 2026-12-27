@@ -61,6 +61,8 @@ SPECS = (
     Spec("backup_hour", "BACKUP_HOUR", "Hour of the nightly copy of the database (0 to 23)", "whole", 4, 0, 23,
          live=False),
     Spec("backup_keep", "BACKUP_KEEP", "Nightly copies kept (0 turns them off)", "whole", 7, 0, 365, live=False),
+    Spec("client_config_keep", "CLIENT_CONFIG_KEEP", "Configurations kept of each app on each device", "whole", 10,
+         1, 1000, hint="An app's settings, saved as files each time they changed. See the Devices page."),
 )
 BY_FIELD = {spec.field: spec for spec in SPECS}
 

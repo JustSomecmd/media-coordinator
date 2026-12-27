@@ -86,6 +86,7 @@ class Config:
     feeds_token: str | None = None       # the feed reader's token, when not paired on the Devices page
     backup_hour: int = 4                 # local hour of the nightly copy of the database
     backup_keep: int = 7                 # nightly copies kept
+    client_config_keep: int = 10         # each app's configurations kept, per device
 
     @property
     def poll_seconds(self) -> float:
@@ -139,4 +140,5 @@ def load() -> Config:
         feeds_token=_env("FEEDS_TOKEN"),
         backup_hour=int(_number("BACKUP_HOUR", 4, 0, 23)),
         backup_keep=int(_number("BACKUP_KEEP", 7, 0, 365)),
+        client_config_keep=int(_number("CLIENT_CONFIG_KEEP", 10, 1, 1000)),
     )

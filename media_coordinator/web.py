@@ -26,6 +26,7 @@ from .db import DB
 from .archiver import Archiver, ArchiverError, ArchiverUnauthorized
 from .compare import compare, to_csv
 from .connections import NTFY_TYPES, Connections
+from .client_configs import folder_name
 from .devices import KINDS, Devices
 from .jellyfin import Jellyfin, JellyfinError
 from .notify import NtfyError, send as ntfy_send, split_topic
@@ -122,6 +123,13 @@ def until_text(ts: float, now: float) -> str:
     if delta < 3600:
         return f"in {round(delta / 60)} min"
     return f"in {int(delta // 3600)} h {int(delta % 3600 // 60)} min"
+
+
+def parse_iso(text) -> float | None:
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def plural(count: int, word: str, many: str | None = None) -> str:
@@ -234,6 +242,8 @@ class Services:
         self.playlists = None   # Playlists (0.24.0)
         self.on_youtube = None  # YouTubeChannels (0.26.0)
         self.topics = None      # Topics (0.27.0)
+        self.search = None      # Search (0.28.0)
+        self.client_configs = None   # ClientConfigs (0.28.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -269,12 +279,16 @@ class Services:
                 extra += ["playlists", "playlist_edits"]
             if self.topics is not None:
                 extra += ["topics", "topic_suggestions", "channels_changed"]
+            if self.search is not None:
+                extra += ["search"]
         if self.account is not None:
             extra += ["settings", "playlist_sessions", "server_addresses"]
             if ta_ready and self.videos is not None:
                 extra += ["playlist_session_videos"]
         if self.holdings is not None:
             extra += ["holdings"]
+        if self.client_configs is not None:
+            extra += ["client_configs"]
         if self.progress is not None:
             extra += ["history", "watched_rule"]
         if self.vpn is not None and self.connections.gluetun():
@@ -1108,6 +1122,23 @@ class Page:
             return (f"<span class=\"muted\">holds {plural(count['jrwi'], 'JRWI download')}, "
                     f"{plural(count['youtube'], 'TubeArchivist video')}, {plural(count['jellyfin'], 'Jellyfin item')}"
                     f"{said}</span>")
+        configs = self.services.client_configs.by_folder() if self.services.client_configs else {}
+
+        def saved(entries: list[dict]) -> str:
+            """The newest configuration of each app, with a link to it."""
+            newest: dict[str, list[dict]] = {}
+            for entry in entries:
+                newest.setdefault(entry["app"], []).append(entry)
+            return "".join(
+                f"<span class=\"muted\">{esc(app)}'s settings saved {esc(ago(parse_iso(kept[0]['saved']), now))}, "
+                f"{len(kept)} kept. <a href=\"devices/configs/{esc(kept[0]['id'])}\" download>Download the newest</a></span>"
+                for app, kept in sorted(newest.items()))
+
+        def forget(folder: str) -> str:
+            return ("<details class=\"take-back\"><summary class=\"button quiet\">Delete its saved settings</summary>"
+                    f"<form method=\"post\" action=\"devices/forget-configs/{esc(folder)}\">"
+                    "<p>Every saved copy of this device's app settings is deleted from the server.</p>"
+                    "<button class=\"danger\">Delete them</button></form></details>")
         if listed:
             rows = "".join(
                 "<li class=\"device\"><div><b>" + esc(row["name"]) + "</b>"
@@ -1115,15 +1146,24 @@ class Page:
                 + ("<span class=\"chip\">Push</span>" if row["id"] in pushed else "") +
                 f"<span class=\"muted\">made {esc(ago(row['created'], now))}; "
                 + (f"last used {esc(ago(row['last_used'], now))} from {esc(row['last_address'] or '?')}"
-                   if row["last_used"] else "not used yet") + "</span>" + holds(row["id"]) + "</div>"
+                   if row["last_used"] else "not used yet") + "</span>" + holds(row["id"])
+                + saved(configs.get(folder_name(row["name"], row["id"]), [])) + "</div>"
                 "<details class=\"take-back\"><summary class=\"button quiet\">Take back</summary>"
                 f"<form method=\"post\" action=\"devices/revoke/{row['id']}\">"
                 "<p>Its token stops working at once, and can't be given back.</p>"
-                "<button class=\"danger\">Take back its token</button></form></details></li>"
-                for row in listed)
+                "<button class=\"danger\">Take back its token</button></form></details>"
+                + (forget(folder_name(row["name"], row["id"])) if folder_name(row["name"], row["id"]) in configs else "")
+                + "</li>" for row in listed)
             parts.append(f"<div class=\"panel\"><h2>Devices</h2><ul class=\"plain\">{rows}</ul></div>")
         else:
             parts.append("<div class=\"panel\"><h2>Devices</h2><p>None yet.</p></div>")
+        here = {folder_name(row["name"], row["id"]) for row in listed}
+        gone = "".join(
+            f"<li class=\"device\"><div><b>{esc(entries[0]['device'] or folder)}</b>{saved(entries)}</div>{forget(folder)}</li>"
+            for folder, entries in configs.items() if folder not in here)
+        if gone:
+            parts.append("<div class=\"panel\"><h2>Saved settings of devices no longer here</h2>"
+                         f"<ul class=\"plain\">{gone}</ul></div>")
         kinds = "".join(f"<option value=\"{kind}\">{'App' if kind == 'app' else 'Feed reader'}</option>" for kind in KINDS)
         parts.append(
             "<div class=\"panel\"><h2>Add a device</h2>"
@@ -1368,7 +1408,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             pass
 
     def log_message(self, format, *args):  # noqa: A002 - the base class's name
-        log.debug("%s %s", self.address_string(), format % args)
+        line = format % args
+        if "/api/search?" in line:       # what's searched for isn't kept, in the log neither (0.28.0)
+            line = "a search"
+        log.debug("%s %s", self.address_string(), line)
 
     def finish(self):
         try:
@@ -1580,6 +1623,18 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
+        elif path.startswith("/devices/configs/") and self.page.services.client_configs is not None:
+            found = self.page.services.client_configs.raw(path[len("/devices/configs/"):])
+            if found is None:
+                self.send_text(404, "No such configuration")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{found[0]}"')
+            self.send_header("Content-Length", str(len(found[1])))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(found[1])
         elif path == "/devices":
             session_id = self.session_id()
             with self.lock:
@@ -1665,6 +1720,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_progress_put(device)
+        elif path == "/api/client-configs" and method == "PUT":
+            device = self.api_device("app")
+            if device is not None:
+                self.api_client_configs("PUT", None, device)
         elif path == "/api/watched-rule" and method == "PUT":
             device = self.api_device("app")
             if device is not None:
@@ -1770,6 +1829,11 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             if row and self.devices.revoke(int(arg)):
                 self.set_flash(session_id, "ok", f"{row['name']}'s token is taken back.")
                 self.watcher.say("info", f"Device token taken back: {row['name']}")
+        elif action == "forget-configs" and self.page.services.client_configs is not None:
+            count = self.page.services.client_configs.delete(arg)
+            if count:
+                self.set_flash(session_id, "ok", f"Deleted {plural(count, 'configuration')}.")
+                self.watcher.say("info", f"Deleted {plural(count, 'configuration')} of an app on the Devices page")
         elif action in ("allow", "deny"):
             name = self.devices.answer_pairing(arg, allow=action == "allow")
             if action == "allow" and name:

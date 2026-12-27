@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.22)
+# media-coordinator API contract (v0.23)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.23 (coordinator 0.28.0, from the Tubedroid chat's two requests of 2026-12-27 in
+  `claude/coordinator-request-search.md` and `claude/coordinator-request-client-configs.md`, asked for by
+  the user):** a search that forgives typos, `GET /api/search` (feature `search`), and each app's own
+  configuration kept as files, `/api/client-configs` (feature `client_configs`). Nothing in v0.22
+  changed.
 - **v0.22 (coordinator 0.27.0, from the Tubedroid chat's request of 2026-12-27 in
   `claude/coordinator-request-topics.md`, asked for by the user):** topics (features `topics` and
   `topic_suggestions`, event `topics_changed`); `topic_id`, `pinned` and `listed` on each channel of
@@ -210,6 +215,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `POST /api/topics/place` | `app` | (v0.22) Put videos and channels in a topic. |
 | `PUT /api/topics/pins/<channel ID>`, `PUT /api/topics/rule` | `app` | (v0.22) Which channels are listed by themselves. |
 | `POST /api/channels/changed` | `app` | (v0.22) The app subscribed or unsubscribed: read the channels now. |
+| `GET /api/search?q=` | `app` | (v0.23) Channels, playlists and videos by name, forgiving typos (Search, below). |
+| `PUT` and `GET /api/client-configs`, `GET /api/client-configs/<id>` | `app` | (v0.23) The apps' own configurations, kept as files (below). |
 | `GET /api/servers` | `app` | (v0.8) Where the apps reach each server, for a new device. Never a token. |
 | `PUT /api/holdings` | `app` | (v0.9) This device's whole list of downloads, replacing the last (Downloads across devices, below). |
 | `GET /api/holdings` | `app` | (v0.9) This device's list, as kept. |
@@ -274,6 +281,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     `topics_changed` event, and `suggested` on the videos in Unsorted. Listed while the coordinator
     has a TubeArchivist token;
   - `channels_changed` (v0.22): `POST /api/channels/changed`. Listed with `topics`;
+  - `search` (v0.23): `GET /api/search`. Listed while the coordinator has a TubeArchivist token;
+  - `client_configs` (v0.23): `/api/client-configs`;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
@@ -1366,6 +1375,93 @@ name, with `topic_id` `null` when no topic is named so. Nothing is placed by its
 afterwards; the coordinator reads the channels now and answers `{"read": true}` (`502 ta_error`).
 TubeArchivist adds a channel subscribed to by its link in the background, so for a new one send it
 once the channel is there.
+
+### Search (v0.23)
+
+Channels' and playlists' names and videos' titles, forgiving typos. Feature `search`, listed while the
+coordinator has a TubeArchivist token.
+
+```
+GET /api/search?q=harbor&channels=10&playlists=10&videos=30&videos_page=1
+→ {"q": "harbor",
+   "channels": [{"channel_id": "UC…", "name": "Harbour Workshop", "videos": 214, "channel": {…}, …, "near": true}],
+   "playlists": [{"playlist": {…}, "near": true}],
+   "videos": [{"youtube_id": "…", "title": "…", …, "near": true}],
+   "total": {"channels": 1, "playlists": 1, "videos": 37},
+   "exact": {"channels": 0, "playlists": 0, "videos": 0},
+   "indexed": "2026-12-27T18:00:00+00:00"}
+```
+
+- **Each kind has its own limit,** 0 to 100, 0 leaving it out (its `total` is then 0). `videos_page`
+  gives more videos.
+- **What comes back:** a channel as in `GET /api/channels/sizes` (with `videos` counted just now), a
+  playlist as in `GET /api/playlists`, a video as in `GET /api/topics/<id>/videos` without `topic_by`.
+- **`near`** is `true` for what was only found by forgiving a typo; `exact` counts the others.
+- **`indexed`:** when TubeArchivist's videos were last read whole; `null` until that has kept their
+  titles once (a few minutes after the update to 0.28.0). Go on asking TubeArchivist until then.
+- **Nothing to search for** in `q` (empty, or no letters or figures): empty lists.
+- **Fresh:** a new download is found within about a minute, a deleted one drops out within a few. A
+  title changed by a reindex waits for the next whole read (6 hours at most). Playlists are read again
+  in the background when the last read is over a minute old, so a new one shows a few letters later.
+- **Quick:** nothing is asked of TubeArchivist while the app waits. With 5,000 made-up titles an
+  answer took under 10 ms, with 30,000 about 50 ms.
+- **`q` isn't kept,** nor written to the log.
+
+**What matches.** The library's own matching (offline, or without a coordinator) follows the same rules.
+`tests/test_search.py` has a table of examples.
+
+1. **Before comparing,** in what's typed and in the names: small letters; accents off; `ø ł đ ð þ æ œ ı`
+   as `o l d d th ae oe i`; letters in other shapes (𝐁𝐨𝐥𝐝, ＡＢＣ) as plain ones; apostrophes dropped;
+   everything else that isn't a letter or a figure as a space. The first 200 characters and 12 words of
+   `q` count.
+2. **Every word typed has to be** a word of the name, the beginning of one, or nearly one (`near`), in
+   any order.
+3. **Nearly:** a letter wrong, missing or too many, or two neighbours swapped, is one typo. A word of
+   1 to 3 letters as typed forgives none, of 4 to 7 one, of 8 or more two. The last word may also be nearly
+   the beginning of a longer one. A word with a figure in it is never matched nearly, on either side.
+4. **Two neighbouring words count as one word too,** typed or in a name, and so do all the words typed,
+   and all of a channel's or playlist's name. What's glued together from the words typed may be
+   nearly one word of the name ("wrok shop" for Workshop), but not nearly two glued together: that would
+   forgive more than the words do by themselves ("harbuo workshop" has two typos in six letters, and
+   isn't Harbour Workshop).
+5. **Text written without spaces** (Japanese, Chinese, Thai, Lao, Khmer, Burmese): what's typed has to be
+   in it as it is.
+6. **For a video,** words may be in its channel's name instead, with at least one in the title.
+7. **The order:** fewest typos first (none before any), then fewest beginnings that aren't whole words,
+   then the words next to each other as typed. After that, videos by newest download, channels by how
+   many videos they have here, playlists by how many of theirs are downloaded.
+
+### The apps' own configurations (v0.23)
+
+Each app can keep its whole configuration on the coordinator, as plain files in its data folder, so
+whatever backs that folder up has them too. Feature `client_configs`. The coordinator doesn't look at
+what's in one, apart from tokens.
+
+| Call | What it does |
+|---|---|
+| `PUT /api/client-configs` | This device's: `{"app", "app_version", "format", "made", "config"}` → `{"id", "saved": true}`, or `"saved": false` when it's the same as the last. |
+| `GET /api/client-configs` | Every one kept, of every device, newest first: `{"configs": [{"id", "device", "device_id", "this_device", "app", "app_version", "format", "made", "saved", "checked", "bytes"}]}`. |
+| `GET /api/client-configs/<id>` | One, whole: the file's fields, with `id` and `this_device`. |
+
+- **The file:** `client-configs/<device>-<device id>/<app>-<date and time>.json`, such as
+  `client-configs/pixel-9-7/tubedroid-20261227T180412Z.json`: `{"device", "device_id", "app",
+  "app_version", "format", "made", "saved", "config"}`, indented. Written whole under another name and
+  then renamed, and never changed after that. Folders are `700`, files `600`.
+- **`app`** is small letters, figures and `-`, up to 32. **`config`** is an object of at most 1 MiB
+  (`400 too_large`). `app_version` (text), `format` (a whole number, the app's own) and `made` (a time) may
+  be left out; `made` is then the time of saving.
+- **The same** goes by `config` alone, whatever the order of its keys. Only `checked` moves then: when
+  the app last sent it.
+- **Kept:** the newest 10 for each app on each device (a setting on the coordinator's page,
+  `CLIENT_CONFIG_KEEP`). A device whose token is taken back keeps its files; the Devices page has a
+  link to each app's newest and a button to delete a device's.
+- **The folder is the list:** put back from a backup, everything is there again. `checked` then says the
+  same as `saved` until the app sends it again.
+- **No tokens or passwords:** `400 has_secret`, with where it is (never what), for any text that isn't
+  empty under a key with `token`, `password`, `passwd`, `secret` or `api_key` in its name (capitals and
+  signs don't matter, so `apiKey` too), also in a list or an object under it; for a password in an
+  address (`http://name:password@…`); and for one of the coordinator's own tokens anywhere.
+- **`503 cant_save`** when the data folder can't be written to.
 
 ### TubeArchivist's VPN (v0.16)
 

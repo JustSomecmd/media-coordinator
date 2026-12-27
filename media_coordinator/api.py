@@ -21,14 +21,16 @@ from .account import AccountError
 from .holdings import HoldingsError
 from .ta import TAError
 from .vpn import GluetunError
+from .client_configs import ConfigError
 from .playlists import PlaylistError
+from .search import LIMIT_MAX
 from .topics import TopicError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.22"
+CONTRACT = "0.23"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -93,7 +95,7 @@ class ApiMixin:
             return None
         try:
             return json.loads(self.rfile.read(length))
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
     # routes
@@ -122,6 +124,13 @@ class ApiMixin:
         elif path == "/api/progress":
             if self.api_device("app") is not None:
                 self.api_progress_get()
+        elif path == "/api/search":
+            if self.api_device("app") is not None:
+                self.api_search()
+        elif path == "/api/client-configs" or path.startswith("/api/client-configs/"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_client_configs("GET", path[len("/api/client-configs/"):] or None, device)
         elif path == "/api/vpn":
             if self.api_device("app") is not None:
                 self.api_vpn()
@@ -345,6 +354,41 @@ class ApiMixin:
         try:
             answer = playlists.changed_elsewhere(playlist_id, device["name"])
         except PlaylistError as err:
+            self.api_error(err.status, err.code, str(err))
+            return
+        self.api_json(200, answer)
+
+    # the search, and the apps' configurations (0.28.0)
+
+    def api_search(self) -> None:
+        search = self.page.services.search
+        if search is None or not self.watcher.ta.has_token():
+            self.api_error(404, "not_found", "The coordinator has no TubeArchivist token, so there's nothing to search")
+            return
+        query = self.query()
+        try:
+            limits = [int(query.get(name) or usual) for name, usual in (("channels", 10), ("playlists", 10), ("videos", 30))]
+            page = int(query.get("videos_page") or 1)
+        except ValueError:
+            limits, page = [-1], 1
+        if not all(0 <= limit <= LIMIT_MAX for limit in limits) or not 1 <= page <= 100_000:
+            self.api_error(400, "bad_request", f"channels, playlists and videos are 0 to {LIMIT_MAX}, videos_page 1 or more")
+            return
+        self.api_json(200, search.find(query.get("q") or "", *limits, page))
+
+    def api_client_configs(self, method: str, config_id: str | None, device) -> None:
+        configs = self.page.services.client_configs
+        if configs is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        try:
+            if method == "PUT":
+                answer = configs.save(self.read_json(), device["name"], device["id"])
+            elif config_id is None:
+                answer = {"configs": configs.listed(device["name"], device["id"])}
+            else:
+                answer = configs.one(config_id, device["name"], device["id"])
+        except ConfigError as err:
             self.api_error(err.status, err.code, str(err))
             return
         self.api_json(200, answer)

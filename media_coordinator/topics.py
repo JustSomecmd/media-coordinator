@@ -127,7 +127,8 @@ class Topics(threading.Thread):
     def _videos(self, channels: dict) -> dict[str, list[dict]]:
         """The videos of every topic and of Unsorted, in no order."""
         found: dict[str, list[dict]] = defaultdict(list)
-        for row in self.db.all("SELECT v.*, t.topic_id AS own FROM channel_videos v "
+        for row in self.db.all("SELECT v.youtube_id, v.channel_id, v.published, v.downloaded, v.category, "
+                               "v.thumb_url, t.topic_id AS own FROM channel_videos v "
                                "LEFT JOIN topic_videos t ON t.youtube_id = v.youtube_id"):
             of_channel = channels["topic"].get(row["channel_id"])
             topic_id = row["own"] or of_channel

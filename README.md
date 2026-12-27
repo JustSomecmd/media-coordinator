@@ -36,7 +36,7 @@ It's Python's standard library only, so the image has no packages of its own to 
 Since 0.14.0 most of the coordinator's settings can also be changed on its Settings page
 (*Coordinator settings*): `TA_URL`, `TA_PUBLIC_URL`, `POLL_MINUTES`, `SYNC_MINUTES`, `AUTOSTART`,
 `FOLLOW_TA_TYPES`, `MAX_AGE_DAYS`, `GIVE_UP_HOURS`, `BACKUP_HOUR` and
-`BACKUP_KEEP`. At each start, a value that's new in the compose file (the first start, or one
+`BACKUP_KEEP`, `CLIENT_CONFIG_KEEP`. At each start, a value that's new in the compose file (the first start, or one
 changed there since) is taken and saved; otherwise the saved value counts, whether the compose file
 gave it before or the page changed it; otherwise the default. So after the first start, the compose
 file's lines for these can go. `TA_URL` and the last two are read at start: the page saves them,
@@ -62,6 +62,7 @@ The coordinator:
 | `WEB_PORT` | 8095 | The web app's and the API's port |
 | `BACKUP_HOUR` | 4 | Local hour of the nightly copy of the database |
 | `BACKUP_KEEP` | 7 | Nightly copies kept; 0 turns them off |
+| `CLIENT_CONFIG_KEEP` | 10 | Configurations kept of each app on each device |
 
 The feed reader:
 
@@ -116,6 +117,8 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 
 - **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail.
 - **Subscriber counts come from YouTube's own pages.** TubeArchivist's are those of its last reindex, which can be weeks old or 0. So the feed reader reads every channel's page once a day, spread over the day, the way youtube.com itself does (`POST /youtubei/v1/browse`), without a key or an account, and through its own way out. The number of videos comes along; total views, join date and country come once a week. YouTube doesn't document this and can change it at any time: the Settings page (*Channels on YouTube*) says how it's going and has a switch, and without it the counts are TubeArchivist's again. 0.25.0 used a YouTube Data API key for this, and for feeds that failed. That's gone: 0.26.0 deletes a saved key at its first start, and `YOUTUBE_API_KEY` and `YOUTUBE_API_DAILY_LIMIT` do nothing.
+- **The apps' settings, as files:** an app can keep its whole configuration in `client-configs/` in the coordinator's data folder, a readable JSON file for each change, the newest `CLIENT_CONFIG_KEEP` of each app on each device. So a backup of the data folder has them. One with a token or a password in it is refused. The Devices page has links to them and deletes them.
+- **The search forgives typos.** `/api/search` finds channels, playlists and videos by name also with a letter wrong, missing or swapped. It works from the titles the coordinator keeps, so it asks TubeArchivist nothing, and what's searched for isn't logged.
 - **Topics are the coordinator's own.** Apps can sort videos from channels you don't follow into topics (`/api/topics`), so one download doesn't add a whole channel to their list. What isn't sorted is under Unsorted. TubeArchivist knows nothing of them, and they're kept in the coordinator's database and its nightly copies.
 - **A feed holds the newest 15 uploads.** If a channel posts more than 15 between two reads, the extra ones are left to TubeArchivist's own scan.
 - **Keep TubeArchivist's own subscription scan on.** It catches anything the feeds miss.
