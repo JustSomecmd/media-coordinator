@@ -31,6 +31,34 @@ from tests.test_watcher import Browser, make_config  # noqa: E402
 
 DAY = 86400
 
+# The two tables as 0.26.0 made them, with what's in them now.
+OLD_TABLES = """
+ALTER TABLE channel_videos RENAME TO new_videos;
+ALTER TABLE channel_sizes RENAME TO new_sizes;
+CREATE TABLE channel_videos (
+    youtube_id TEXT PRIMARY KEY,   -- (0.22.0) every video TubeArchivist holds, with its channel
+    channel_id TEXT NOT NULL,
+    published REAL,                -- its `published`, as seconds since 1970, for the order
+    vid_type TEXT,
+    thumb_url TEXT                 -- (0.23.0) its `vid_thumb_url`, for the link table
+);
+CREATE TABLE channel_sizes (
+    channel_id TEXT PRIMARY KEY,
+    name TEXT,
+    channel TEXT,
+    media_size INTEGER NOT NULL,
+    videos INTEGER NOT NULL,
+    duration REAL NOT NULL
+);
+ALTER TABLE channel_sizes ADD COLUMN subscribers INTEGER;
+ALTER TABLE channel_sizes ADD COLUMN newest REAL;
+INSERT INTO channel_videos SELECT youtube_id, channel_id, published, vid_type, thumb_url FROM new_videos;
+INSERT INTO channel_sizes SELECT channel_id, name, channel, media_size, videos, duration, subscribers, newest
+    FROM new_sizes;
+DROP TABLE new_videos;
+DROP TABLE new_sizes;
+"""
+
 
 def channel(name: str) -> str:
     return "UC" + name.ljust(22, "0")
@@ -470,8 +498,7 @@ class FollowingTest(Fixture):
 
     def test_from_a_database_before_0_27(self):
         conn = self.db.connect()
-        conn.executescript("ALTER TABLE channel_videos DROP COLUMN downloaded; ALTER TABLE channel_videos DROP COLUMN "
-                           "category; ALTER TABLE channel_sizes DROP COLUMN subscribed;")
+        conn.executescript(OLD_TABLES)
         self.db.execute("DELETE FROM meta WHERE key='channel_videos_downloads'")
         ta = self.watcher.ta
         lists = Lists(self.db, self.events, ta, threading.Event())
