@@ -102,14 +102,6 @@ class Connections:
     def set_media_path(self, path: str | None) -> None:
         self._set(archiver_media_path=path or None)
 
-    # the YouTube Data API's key (0.25.0), handed to the feed reader with what it's needed for
-
-    def youtube_key(self) -> str | None:
-        return self._get("youtube_api_key")
-
-    def set_youtube_key(self, key: str | None) -> None:
-        self._set(youtube_api_key=key or None)
-
     # gluetun (0.21.0): TubeArchivist's VPN, for a new server when YouTube blocks it
 
     def gluetun(self) -> dict | None:

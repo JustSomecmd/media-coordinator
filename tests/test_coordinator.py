@@ -205,7 +205,7 @@ class ApiTest(unittest.TestCase):
     def test_ping(self):
         status, ping = self.call("GET", "/api/ping")
         self.assertEqual(status, 200)
-        self.assertEqual((ping["name"], ping["contract"]), ("media-coordinator", "0.20"))
+        self.assertEqual((ping["name"], ping["contract"]), ("media-coordinator", "0.21"))
         self.assertIn("stream", ping["features"])
         self.assertNotIn("device", ping)
         status, ping = self.call("GET", "/api/ping", token=self.app_token)
@@ -288,7 +288,7 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(reader.read_one(wait=0))  # the one feed is read, and next due in minutes
         threading.Timer(0.3, self.watcher.request_check).start()
         started = time.monotonic()
-        status, answer = self.call("GET", "/api/feeds/next?wait=10&api_key=no", token=self.feeds_token)
+        status, answer = self.call("GET", "/api/feeds/next?wait=10", token=self.feeds_token)
         self.assertEqual(status, 200)
         self.assertEqual(answer["feed"]["channel_id"], CH_A)
         self.assertLess(time.monotonic() - started, 5, "woken when the feeds came due, not at the end of the wait")

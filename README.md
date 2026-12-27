@@ -35,7 +35,7 @@ It's Python's standard library only, so the image has no packages of its own to 
 
 Since 0.14.0 most of the coordinator's settings can also be changed on its Settings page
 (*Coordinator settings*): `TA_URL`, `TA_PUBLIC_URL`, `POLL_MINUTES`, `SYNC_MINUTES`, `AUTOSTART`,
-`FOLLOW_TA_TYPES`, `MAX_AGE_DAYS`, `GIVE_UP_HOURS`, `YOUTUBE_API_DAILY_LIMIT`, `BACKUP_HOUR` and
+`FOLLOW_TA_TYPES`, `MAX_AGE_DAYS`, `GIVE_UP_HOURS`, `BACKUP_HOUR` and
 `BACKUP_KEEP`. At each start, a value that's new in the compose file (the first start, or one
 changed there since) is taken and saved; otherwise the saved value counts, whether the compose file
 gave it before or the page changed it; otherwise the default. So after the first start, the compose
@@ -57,7 +57,6 @@ The coordinator:
 | `FOLLOW_TA_TYPES` | true | Watch only the kinds of upload TubeArchivist's subscription settings take |
 | `MAX_AGE_DAYS` | 7 | Leave alone videos published longer ago than this |
 | `GIVE_UP_HOURS` | 48 | Stop trying a video TubeArchivist won't add after this long |
-| `YOUTUBE_API_DAILY_LIMIT` | 9000 | The most Data API calls the feed reader may make a day (the free quota is 10,000 units; a call costs 1) |
 | `WEB_PASSWORD` | | Optional: the web app's password, in place of choosing one on the page. The page can't change it then. `WEB_PASSWORD_FILE` works too |
 | `RESET_PASSWORD` | false | `true` clears the password chosen on the page and logs everyone out, so the next visit asks for a new one. Take it out again afterwards |
 | `WEB_PORT` | 8095 | The web app's and the API's port |
@@ -71,7 +70,6 @@ The feed reader:
 | `ROLE` | | `feeds` |
 | `COORDINATOR_URL` | (required) | The coordinator's address as the reader reaches it, such as `http://media-coordinator:8095` |
 | `FEEDS_TOKEN` | | Optional: a feed reader token made on the Devices page, in place of pairing. `FEEDS_TOKEN_FILE` works too |
-| `YOUTUBE_API_KEY` | | Optional: a YouTube Data API key, in place of saving one on the coordinator's Settings page (see below). One saved there wins. `YOUTUBE_API_KEY_FILE` works too |
 | `REQUEST_GAP_SECONDS` | 1 | The least time between two requests to YouTube |
 
 Both:
@@ -116,8 +114,8 @@ The bar gets its news over one open connection to `/events` (server-sent events)
 - **Nightly copies:** at `BACKUP_HOUR` the coordinator copies its database into `backups/` in its data folder, through SQLite's own backup, keeping `BACKUP_KEEP`. A plain file backup of the data folder then always has a whole copy, which a copy of the live file in WAL mode doesn't promise.
 - **Only on the LAN and the tailnet.** The coordinator holds TubeArchivist's admin token, a Jellyfin session's token and the archiver's token. Don't publish its port to the internet.
 
-- **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail. With a YouTube Data API key, a failed feed is read from the Data API instead, which uses the same playlists.
-- **A YouTube Data API key is optional.** Save one on the Settings page (*YouTube Data API*) and the feed reader also looks up every channel's subscriber count once a day, one call for 50 channels. The apps then get YouTube's own counts rather than those of TubeArchivist's last reindex, which can be weeks old or 0. The key is kept in the coordinator's database and handed to the feed reader with each job, so the calls leave through the feed reader's way out. Google ties a key to the account it was made with.
+- **The feeds can fail.** Since December 2025, people have reported YouTube's feed address answering 404 or 500 for random channels at times, while the same address works in a browser. A failed feed is tried again at its next turn, and the Channels list shows which ones fail.
+- **Subscriber counts come from YouTube's own pages.** TubeArchivist's are those of its last reindex, which can be weeks old or 0. So the feed reader reads every channel's page once a day, spread over the day, the way youtube.com itself does (`POST /youtubei/v1/browse`), without a key or an account, and through its own way out. The number of videos comes along; total views, join date and country come once a week. YouTube doesn't document this and can change it at any time: the Settings page (*Channels on YouTube*) says how it's going and has a switch, and without it the counts are TubeArchivist's again. 0.25.0 used a YouTube Data API key for this, and for feeds that failed. That's gone: 0.26.0 deletes a saved key at its first start, and `YOUTUBE_API_KEY` and `YOUTUBE_API_DAILY_LIMIT` do nothing.
 - **A feed holds the newest 15 uploads.** If a channel posts more than 15 between two reads, the extra ones are left to TubeArchivist's own scan.
 - **Keep TubeArchivist's own subscription scan on.** It catches anything the feeds miss.
 - **The paid alternative:** TubeArchivist's sponsor perk at [members.tubearchivist.com](https://members.tubearchivist.com) gets YouTube's push notifications, about a minute after upload, through a client container with an outgoing connection. It has a channel limit per tier. The feed reader has no limit and is a few minutes slower.

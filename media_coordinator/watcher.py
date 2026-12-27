@@ -153,10 +153,9 @@ class Watcher:
         self.ta_state: dict = {"ok": None, "version": None, "error": None, "checked": None}
         self.ta_autostart: bool | None = None
         self.ta_down_until = 0.0
-        # The feed reader: the feed it's reading now, when it last asked, and whether it can use the Data API.
+        # The feed reader: the feed it's reading now, and when it last asked.
         self.reading: dict | None = None
         self.reader_seen: float | None = None
-        self.reader_has_api = False
         self.feeds_changed = threading.Condition()
         self.claim_lock = threading.Lock()
         self.next_task_check = 0.0
@@ -463,15 +462,6 @@ class Watcher:
 
     # -- feeds -----------------------------------------------------------------------------
 
-    def api_day(self) -> str:
-        # The Data API's quota starts again at midnight Pacific time.
-        return time.strftime("%Y-%m-%d", time.gmtime(self.now() - 8 * 3600))
-
-    def api_calls_today(self) -> int:
-        if self.db.get_meta("api_day") != self.api_day():
-            return 0
-        return int(self.db.get_meta("api_calls", "0") or 0)
-
     def error_delay(self, errors: int) -> float:
         if errors < 6:
             return self.cfg.poll_seconds
@@ -479,11 +469,10 @@ class Watcher:
 
     # -- the feed reader's two calls (contract: GET /api/feeds/next, POST /api/feeds/read) ---------
 
-    def claim_feed(self, has_api_key: bool = False) -> dict | None:
+    def claim_feed(self) -> dict | None:
         """The next due feed for the reader, booked for FEED_LEASE seconds; None when none is due."""
         now = self.now()
         self.reader_seen = now
-        self.reader_has_api = has_api_key
         if not self.ta.has_token():  # nothing could be done with what it finds
             return None
         with self.claim_lock:
@@ -498,14 +487,13 @@ class Watcher:
                         "kind": feed["kind"], "since": now}
         self.notify()
         return {"channel_id": feed["channel_id"], "kind": feed["kind"], "etag": feed["etag"],
-                "last_modified": feed["last_modified"],
-                "api_allowed": has_api_key and self.api_calls_today() < self.cfg.api_daily_limit}
+                "last_modified": feed["last_modified"]}
 
-    def wait_for_feed(self, wait: float, has_api_key: bool = False) -> dict | None:
+    def wait_for_feed(self, wait: float) -> dict | None:
         """claim_feed(), waiting up to `wait` seconds for a feed to come due."""
         deadline = time.monotonic() + max(0.0, wait)
         while True:
-            feed = self.claim_feed(has_api_key)
+            feed = self.claim_feed()
             if feed is not None or self.stopping.is_set():
                 return feed
             left = deadline - time.monotonic()
@@ -516,16 +504,10 @@ class Watcher:
             with self.feeds_changed:
                 self.feeds_changed.wait(max(0.05, min(left, until_due, 5.0)))
 
-    def count_api_calls(self, calls: int) -> None:
-        if calls > 0:
-            self.db.set_meta("api_calls", str(self.api_calls_today() + calls))
-            self.db.set_meta("api_day", self.api_day())
-
     def report_read(self, report: dict) -> int:
         """What the reader found in a feed. Returns how many new uploads it held."""
         channel_id, kind = report.get("channel_id"), report.get("kind")
         self.reader_seen = self.now()
-        self.count_api_calls(int(report.get("api_calls") or 0))
         feed = self.db.one("SELECT f.*, c.name FROM feeds f JOIN channels c USING(channel_id) "
                            "WHERE f.channel_id=? AND f.kind=?", (channel_id, kind))
         if self.reading and (self.reading["channel_id"], self.reading["kind"]) == (channel_id, kind):
@@ -537,7 +519,6 @@ class Watcher:
         label = youtube.KIND_LABELS[kind]
         now = self.now()
         status = report.get("status")
-        source = "api" if report.get("source") == "api" else "feed"
         if status == "error":
             error = str(report.get("error") or "the feed couldn't be read")[:500]
             errors = feed["errors"] + 1
@@ -562,15 +543,15 @@ class Watcher:
         modified = report.get("last_modified") if status == "ok" else feed["last_modified"]
         self.db.execute(
             "UPDATE feeds SET last_poll=?, last_ok=?, last_error=NULL, errors=0, etag=?, last_modified=?, "
-            "last_source=?, next_poll=? WHERE channel_id=? AND kind=?",
-            (now, now, etag, modified, source, now + self.cfg.poll_seconds * random.uniform(0.9, 1.1),
+            "next_poll=? WHERE channel_id=? AND kind=?",
+            (now, now, etag, modified, now + self.cfg.poll_seconds * random.uniform(0.9, 1.1),
              channel_id, kind))
         if status != "ok":
             self.read_done(feed, unchanged=True)
             return 0
         first = not feed["baseline"]
-        found = self.take_entries(feed, entries, source)
-        self.read_done(feed, new=found, first=first, source=source)
+        found = self.take_entries(feed, entries)
+        self.read_done(feed, new=found, first=first)
         return found
 
     def read_done(self, feed, **result) -> None:
@@ -578,7 +559,7 @@ class Watcher:
                           "kind": feed["kind"], "at": self.now(), **result}
         self.notify()
 
-    def take_entries(self, feed, entries: list[youtube.Entry], source: str) -> int:
+    def take_entries(self, feed, entries: list[youtube.Entry]) -> int:
         """Note the feed's videos; queue the new ones. Returns how many new ones were found."""
         channel_id, kind = feed["channel_id"], feed["kind"]
         name = feed["name"] or channel_id
@@ -587,8 +568,8 @@ class Watcher:
             for entry in entries:
                 self.db.execute(
                     "INSERT OR IGNORE INTO videos(video_id, channel_id, kind, title, published, first_seen, "
-                    "window_start, status, updated, source) VALUES(?, ?, ?, ?, ?, ?, ?, 'baseline', ?, ?)",
-                    (entry.video_id, channel_id, kind, entry.title, entry.published, now, now, now, source))
+                    "window_start, status, updated) VALUES(?, ?, ?, ?, ?, ?, ?, 'baseline', ?)",
+                    (entry.video_id, channel_id, kind, entry.title, entry.published, now, now, now))
             self.db.execute("UPDATE feeds SET baseline=1 WHERE channel_id=? AND kind=?", (channel_id, kind))
             self.say("debug", f"Watching {name} ({youtube.KIND_LABELS[kind]}): "
                               f"{len(entries)} videos already in the feed left alone")
@@ -609,9 +590,9 @@ class Watcher:
             old = published is not None and published < cutoff
             self.db.execute(
                 "INSERT OR IGNORE INTO videos(video_id, channel_id, kind, title, published, first_seen, "
-                "window_start, status, updated, source) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "window_start, status, updated) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (entry.video_id, channel_id, kind, entry.title, entry.published, now, now,
-                 "old" if old else "new", now, source))
+                 "old" if old else "new", now))
             if old:
                 self.say("info", f"Left alone, published over {self.cfg.max_age_days:g} days ago: "
                                  f"{entry.title} ({name})")
@@ -619,7 +600,7 @@ class Watcher:
             self.db.execute("UPDATE channels SET last_new=? WHERE channel_id=?", (now, channel_id))
             # Handed to TubeArchivist by the watcher's own thread, which does all of TubeArchivist's work.
             self.db.execute("UPDATE videos SET next_check=? WHERE video_id=?", (now, entry.video_id))
-            self.say("info", f"New from {name}: {entry.title}" + (" (read through the Data API)" if source == "api" else ""))
+            self.say("info", f"New from {name}: {entry.title}")
             self.video_event("video_found", entry.video_id)
             found += 1
         if found:
@@ -828,8 +809,6 @@ class Watcher:
             "last_sync_error": self.last_sync_error,
             "next_sync": self.next_sync,
             "counts": counts,
-            "api": {"enabled": self.reader_has_api, "calls_today": self.api_calls_today(),
-                    "limit": self.cfg.api_daily_limit},
             "reader": self.reader_state(),
         }
 

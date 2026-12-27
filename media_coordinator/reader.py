@@ -1,11 +1,9 @@
 """The feed reader (ROLE=feeds): reads YouTube's channel feeds for the coordinator.
 
 It runs behind its own VPN exit and holds no key to TubeArchivist, Jellyfin or the archiver. It
-asks the coordinator for the next due feed, reads it from YouTube (falling back on the YouTube
-Data API when there's a key and the coordinator allows a call), and reports what it found. The
-coordinator keeps every feed's schedule, health and ETag, and decides what's new. Since 0.25.0 it
-also looks up channels' subscriber counts when the coordinator asks. The Data API's key comes with
-the job from the coordinator, and isn't kept here.
+asks the coordinator for the next due feed, reads it from YouTube, and reports what it found. The
+coordinator keeps every feed's schedule, health and ETag, and decides what's new. Since 0.26.0 it
+also reads channels' own pages, for their subscriber counts, when the coordinator asks.
 
 Its one credential is a "feeds" token, got by pairing (see devices.py) and kept in its data
 folder, or given as FEEDS_TOKEN.
@@ -80,15 +78,14 @@ class CoordinatorClient:
     def pair_status(self, request: str) -> tuple[int, dict | None]:
         return self._call("GET", f"/api/feeds/pair/{request}")
 
-    def next_job(self, token: str, wait: float, has_api_key: bool) -> dict | None:
-        """{"feed": ...} to read, or (0.25.0) {"counts": ...} to look up."""
-        status, data = self._call("GET", f"/api/feeds/next?wait={int(wait)}&counts=yes"
-                                         f"&api_key={'yes' if has_api_key else 'no'}", token=token)
+    def next_job(self, token: str, wait: float) -> dict | None:
+        """{"feed": ...} to read, or (0.26.0) {"channel": ...} whose page to read."""
+        status, data = self._call("GET", f"/api/feeds/next?wait={int(wait)}&channels=yes", token=token)
         return data if status == 200 and isinstance(data, dict) else None
 
-    def report_counts(self, token: str, result: dict) -> int:
-        _, data = self._call("POST", "/api/feeds/counts", result, token=token)
-        return int((data or {}).get("kept") or 0)
+    def report_channel(self, token: str, result: dict) -> bool:
+        _, data = self._call("POST", "/api/feeds/channel", result, token=token)
+        return bool((data or {}).get("kept"))
 
     def report(self, token: str, result: dict) -> int:
         _, data = self._call("POST", "/api/feeds/read", result, token=token)
@@ -101,8 +98,8 @@ class LocalClient:
     def __init__(self, watcher):
         self.watcher = watcher
 
-    def next_job(self, token: str, wait: float, has_api_key: bool) -> dict | None:
-        feed = self.watcher.wait_for_feed(wait, has_api_key)
+    def next_job(self, token: str, wait: float) -> dict | None:
+        feed = self.watcher.wait_for_feed(wait)
         return {"feed": feed} if feed else None
 
     def report(self, token: str, result: dict) -> int:
@@ -186,7 +183,7 @@ class FeedReader:
     def read(self, feed: dict) -> dict:
         """Read one feed from YouTube: what POST /api/feeds/read takes."""
         channel_id, kind = feed["channel_id"], feed["kind"]
-        result = {"channel_id": channel_id, "kind": kind, "source": "feed", "api_calls": 0,
+        result = {"channel_id": channel_id, "kind": kind,
                   "etag": None, "last_modified": None, "error": None, "entries": []}
         self.wait_gap()
         self._last_youtube = time.monotonic()
@@ -194,41 +191,31 @@ class FeedReader:
             fetched = youtube.fetch_feed(youtube.feed_url(self.cfg.feed_base, channel_id, kind),
                                          feed.get("etag"), feed.get("last_modified"))
         except youtube.FeedError as err:
-            error = str(err)
-            key = feed.get("api_key") or self.cfg.youtube_api_key
-            if feed.get("api_allowed") and key:
-                result["api_calls"] = 1
-                try:
-                    entries = youtube.fetch_api(self.cfg.api_base, key,
-                                                youtube.playlist_id(channel_id, kind))
-                    return {**result, "status": "ok", "source": "api", "entries": _entries(entries)}
-                except youtube.FeedError as api_err:
-                    error = f"{err}; {api_err}"
-            return {**result, "status": "error", "error": error}
+            return {**result, "status": "error", "error": str(err)}
         if fetched.entries is None:
             return {**result, "status": "not_modified", "etag": fetched.etag, "last_modified": fetched.last_modified}
         return {**result, "status": "ok", "etag": fetched.etag, "last_modified": fetched.last_modified,
                 "entries": _entries(fetched.entries)}
 
-    def look_up(self, job: dict) -> dict:
-        """(0.25.0) Channels' subscriber counts: what POST /api/feeds/counts takes."""
-        key = job.get("api_key") or self.cfg.youtube_api_key
-        if not key:
-            return {"status": "error", "error": "the feed reader has no Data API key", "counts": []}
-        self.wait_gap()
-        self._last_youtube = time.monotonic()
+    def read_channel(self, job: dict) -> dict:
+        """(0.26.0) A channel's own page: what POST /api/feeds/channel takes."""
+        def gap():
+            self.wait_gap()
+            self._last_youtube = time.monotonic()
+        gap()
         try:
-            return {"status": "ok", "error": None,
-                    "counts": youtube.fetch_counts(self.cfg.api_base, key, job["channel_ids"])}
+            found = youtube.fetch_channel(self.cfg.feed_base, job["channel_id"], bool(job.get("about")), gap)
         except youtube.FeedError as err:
-            return {"status": "error", "error": str(err), "counts": []}
+            return {"channel_id": job["channel_id"], "status": "error", "error": str(err)}
+        return {"channel_id": job["channel_id"], "status": "ok", "error": None, **found}
 
     def read_one(self, wait: float = LONG_POLL) -> bool:
-        """Ask for the next feed (or channels to look up), read it and report it. False when none was due."""
-        job = self.client.next_job(self.token, wait, bool(self.cfg.youtube_api_key)) or {}
-        if job.get("counts"):
-            kept = self.client.report_counts(self.token, self.look_up(job["counts"]))
-            log.debug("subscriber counts: %d", kept)
+        """Ask for the next feed (or channel), read it and report it. False when none was due."""
+        job = self.client.next_job(self.token, wait) or {}
+        if job.get("channel"):
+            result = self.read_channel(job["channel"])
+            self.client.report_channel(self.token, result)
+            log.debug("%s's page: %s", result["channel_id"], result["error"] or "read")
             return True
         feed = job.get("feed")
         if not feed:

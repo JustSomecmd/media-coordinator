@@ -74,14 +74,11 @@ class Config:
     follow_ta_types: bool
     max_age_days: float
     give_up_hours: float
-    youtube_api_key: str | None
-    api_daily_limit: int
     web_host: str
     web_port: int
     web_password: str | None
     data_dir: str
     feed_base: str
-    api_base: str
     request_gap: float
     reset_password: bool = False
     role: str = "coordinator"
@@ -130,14 +127,11 @@ def load() -> Config:
         follow_ta_types=_bool("FOLLOW_TA_TYPES", True),
         max_age_days=_number("MAX_AGE_DAYS", 7, 0.1, 3650),
         give_up_hours=_number("GIVE_UP_HOURS", 48, 1, 24 * 60),
-        youtube_api_key=_env("YOUTUBE_API_KEY"),
-        api_daily_limit=int(_number("YOUTUBE_API_DAILY_LIMIT", 9000, 0, 1_000_000)),
         web_host=_env("WEB_HOST", "0.0.0.0") or "0.0.0.0",
         web_port=int(_number("WEB_PORT", 8095, 1, 65535)),
         web_password=_env("WEB_PASSWORD"),
         data_dir=_env("DATA_DIR", "/data") or "/data",
         feed_base=_url("YOUTUBE_FEED_BASE", _env("YOUTUBE_FEED_BASE", "https://www.youtube.com")),
-        api_base=_url("YOUTUBE_API_BASE", _env("YOUTUBE_API_BASE", "https://www.googleapis.com")),
         request_gap=_number("REQUEST_GAP_SECONDS", 1.0, 0, 60),
         reset_password=_bool("RESET_PASSWORD", False),
         role=role,

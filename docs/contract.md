@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.20)
+# media-coordinator API contract (v0.21)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,7 +30,14 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
-- **v0.20 (coordinator 0.25.0, asked for by the user on 2026-12-27):** with a YouTube Data API key
+- **v0.21 (coordinator 0.26.0, asked for by the user on 2026-12-27):** YouTube's own subscriber
+  counts come from the channels' pages rather than the YouTube Data API, so there's no key any more.
+  Each channel in `GET /api/channels/sizes` gains `youtube`: its videos and views on YouTube, the
+  day it joined, its country, and whether YouTube still shows it (feature `youtube_channels`). For
+  apps nothing in v0.20 changed. For the feed reader: `channels=yes` on `GET /api/feeds/next` and
+  `POST /api/feeds/channel` replace `counts=yes` and `POST /api/feeds/counts`; `api_key`,
+  `api_allowed`, `api_calls` and `source` are gone. An older reader still reads feeds.
+- **v0.20 (coordinator 0.25.0, asked for by the user on 2026-12-27; its feed reader parts are gone in v0.21):** with a YouTube Data API key
   saved on the coordinator's Settings page, `subscribers` in `GET /api/channels/sizes` is YouTube's
   own count, looked up once a day; every channel gains `subscribers_source`. For the feed reader:
   `counts=yes` on `GET /api/feeds/next`, `POST /api/feeds/counts`, and `api_key` on a feed. Nothing
@@ -155,7 +162,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/feeds/pair/<request>` | none | The feed reader collects its token once allowed. |
 | `GET /api/feeds/next?wait=<s>` | `feeds` | The next feed to read. |
 | `POST /api/feeds/read` | `feeds` | What a read found. |
-| `POST /api/feeds/counts` | `feeds` | (v0.20) What a lookup of subscriber counts gave. |
+| `POST /api/feeds/channel` | `feeds` | (v0.21) What a channel's page gave. |
 | `GET /api/links?youtube_id=&jellyfin_id=&jrwi_post=` | `app` | (v0.3) What these are on the other servers (Links, below). |
 | `POST /api/links` | `app` | (v0.3) The same, for many at once. |
 | `PUT /api/push` | `app` | (v0.3) Push this device's events to its UnifiedPush endpoint (Push, below). |
@@ -380,12 +387,11 @@ the coordinator's Devices page, not typed into its settings:
 
 A `feeds` token can also be made on the Devices page and given to the reader as `FEEDS_TOKEN`.
 
-**`GET /api/feeds/next?wait=<seconds>&api_key=<yes|no>`:** the next feed that's due, waiting up
+**`GET /api/feeds/next?wait=<seconds>&channels=yes`:** the next feed that's due, waiting up
 to `wait` seconds (at most 30) for one.
 
 ```json
-{"feed": {"channel_id": "UC…", "kind": "all", "etag": "…", "last_modified": "…",
-          "api_allowed": false}}
+{"feed": {"channel_id": "UC…", "kind": "all", "etag": "…", "last_modified": "…"}}
 ```
 
 - `204` with no body when none came due within `wait`. The reader asks again straight away.
@@ -393,48 +399,49 @@ to `wait` seconds (at most 30) for one.
   YouTube's `UU`, `UULF`, `UUSH` and `UULV` playlists.
 - **`etag`, `last_modified`:** to send as `If-None-Match` and `If-Modified-Since`; `null` when
   not known.
-- **`api_allowed`:** whether a failed read may fall back on the YouTube Data API, given a key
-  (`api_key=yes` when the reader has its own, or one saved on the coordinator's Settings page) and
-  calls left in today's allowance. **`api_key`** (v0.20): the saved key, present only when there is
-  one and `api_allowed` is `true`. It goes before the reader's own, and the reader doesn't keep it.
 - Handing a feed out books it for 2 minutes, so it isn't handed out twice. A reader that dies
   mid-read leaves it to come round again after that.
 
 **`POST /api/feeds/read`:** what reading it found.
 
 ```json
-{"channel_id": "UC…", "kind": "all", "status": "ok", "source": "feed",
- "etag": "…", "last_modified": "…", "api_calls": 0, "error": null,
+{"channel_id": "UC…", "kind": "all", "status": "ok",
+ "etag": "…", "last_modified": "…", "error": null,
  "entries": [{"video_id": "dQw4w9WgXcQ", "title": "…", "published": "2026-12-02T01:12:00+00:00"}]}
 ```
 
 - **`status`:** `ok` (with `entries`, newest first, as the feed lists them), `not_modified`
   (YouTube answered `304`), or `error` (with `error` saying what went wrong).
-- **`source`:** `feed`, or `api` when the entries came from the Data API.
-- **`api_calls`:** how many Data API calls the read made, counted against the day's allowance.
 - Answers `200` with `{"new": 2}`, how many new uploads the coordinator found in it. The
   coordinator keeps the feed's schedule, health and ETag, and decides what's new; the reader keeps
   nothing.
 
-**Subscriber counts (v0.20):** a reader that sends `counts=yes` on `GET /api/feeds/next` can get
-channels to look up in place of a feed, when a Data API key is saved and counts are due:
+**Channels' pages (v0.21):** a reader that sends `channels=yes` on `GET /api/feeds/next` can get a
+channel whose page to read in place of a feed:
 
 ```
-→ {"counts": {"channel_ids": ["UC…", …], "api_key": "…"}}
+→ {"channel": {"channel_id": "UC…", "about": true}}
 
-POST /api/feeds/counts
-{"status": "ok", "error": null,
- "counts": [{"channel_id": "UC…", "subscribers": 251000, "hidden": false}, …]}
-→ {"kept": 49}
+POST /api/feeds/channel
+{"channel_id": "UC…", "status": "ok", "error": null, "subscribers": 2510000,
+ "videos": 1100, "videos_rounded": true, "unavailable": null,
+ "about": {"videos": 1117, "views": 421312334, "joined": "2013-07-09", "country": "United States"}}
+→ {"kept": true}
 ```
 
-- **At most 50 channels,** one call of the Data API's `channels.list` (`part=statistics`, 1 unit),
-  which the coordinator counts against the day's allowance. `api_key` is `null` when none is saved
-  and the reader has its own.
-- **`subscribers`** is `null` for a channel that hides its count; a channel YouTube doesn't give is
-  left out. Only channels that were handed out are kept.
-- **`status` `error`** with `error` saying what went wrong (never the key): tried again an hour
-  later. A job not reported within 2 minutes is handed out again.
+- **How it's read:** as youtube.com reads it, `POST /youtubei/v1/browse` with the channel's ID, no
+  key and no account. YouTube doesn't document it.
+- **`about`** in the job asks for the About panel too, a second request, about once a week per
+  channel. In the report it's `null` when it wasn't asked or couldn't be read, or an object whose
+  parts may each be `null`.
+- **`subscribers`** is `null` for a page that shows no count. **`videos_rounded`** marks a "1.1K
+  videos", which doesn't replace an exact number kept earlier.
+- **`unavailable`:** YouTube's words when it doesn't show the channel ("This channel does not
+  exist."), else `null`.
+- **`status` `error`** with `error` saying what went wrong: the next channel waits an hour, twice as
+  long after each error in a row, 12 hours at most. Feeds go on as usual.
+- **One channel at a time,** at least 15 seconds apart, each once a day and spread over it. A job
+  not reported within 2 minutes is handed out again. `kept` is `false` for any other channel.
 
 ### Links (v0.3)
 
@@ -877,7 +884,10 @@ GET /api/channels/featured?count=6&videos=10&seed=2026-12-15
 ```
 GET /api/channels/sizes?sort=size&order=desc
 → {"channels": [{"channel_id": "UC…", "name": "…", "media_size": 2800000000, "videos": 4, "duration": 2400.0,
-                 "subscribers": 251000,
+                 "subscribers": 251000, "subscribers_source": "youtube",
+                 "youtube": {"videos": 1117, "views": 421312334, "joined": "2013-07-09", "country": "United States",
+                             "unavailable": null, "read": "2026-12-27T10:00:00+00:00",
+                             "about_read": "2026-12-24T09:12:00+00:00"},
                  "channel": {"channel_id": "UC…", "channel_name": "…", "channel_subscribed": true, …}}],
    "total": {"media_size": 812345678901, "videos": 5321, "duration": 1234567.0},
    "indexed": "2026-12-18T10:00:00+00:00"}
@@ -908,12 +918,20 @@ GET /api/channels/sizes?sort=size&order=desc
   before it). Otherwise `subscribers_kept` is `false` and `subscribers_as_of` is left out.
   `sort=subscribers` sorts by the count given. `channel.channel_subs` stays TubeArchivist's own,
   so an app shows `subscribers` (and may mark a kept one as old).
-- **YouTube's own counts** (v0.20): with a YouTube Data API key saved on the coordinator's Settings
-  page, the feed reader looks up every channel's count once a day, and `subscribers` is that count
-  (YouTube rounds it down to three significant figures), also while TubeArchivist says 0. It's used
-  for 3 days after its lookup; then, and for a channel that hides its count or isn't on YouTube any
-  more, `subscribers` is as described above. `subscribers_source` says which: `youtube`,
-  `tubearchivist`, `kept`, or `null` with no count. An app needs no change to show the better count.
+- **YouTube's own counts** (v0.20, without a key since v0.21): the feed reader reads every channel's
+  page once a day, and `subscribers` is the count it shows (YouTube rounds it down to three
+  significant figures), also while TubeArchivist says 0. It's used for 3 days after its read; then,
+  and for a channel that shows no count or isn't on YouTube any more, `subscribers` is as described
+  above. `subscribers_source` says which: `youtube`, `tubearchivist`, `kept`, or `null` with no
+  count. An app needs no change to show the better count.
+- **`youtube`** (v0.21, feature `youtube_channels`): what the channel's page on YouTube says, `null`
+  until it's first read. `videos` is how many it has on YouTube (against the top `videos`, how many
+  TubeArchivist holds) and may be rounded until the first weekly read of the About panel; `views`
+  is the total of all its videos; `joined` is a date; `country` is in English. Each may be `null`.
+  `unavailable` holds YouTube's words, in English, when it doesn't show the channel, and the rest is
+  then from the last time it did. `read` is the last daily read, `about_read` the last read of
+  `views`, `joined` and `country`, which is weekly. With the switch on the coordinator's Settings
+  page off, these stay as last read.
 - **How it's kept:** TubeArchivist's stats give only the ten biggest channels, so the coordinator
   reads every video page by page (channel by channel past TubeArchivist's 10,000-result window):
   two minutes after it starts, every 6 hours, 10 minutes after TubeArchivist downloads something

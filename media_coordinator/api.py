@@ -27,7 +27,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.20"
+CONTRACT = "0.21"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -174,9 +174,9 @@ class ApiMixin:
         elif path == "/api/feeds/read":
             if self.api_device("feeds") is not None:
                 self.api_read()
-        elif path == "/api/feeds/counts":
+        elif path == "/api/feeds/channel":
             if self.api_device("feeds") is not None:
-                self.api_counts()
+                self.api_channel_read()
         elif path == "/api/push/test":
             self.api_push("TEST")
         elif path == "/api/watch-later/changed":
@@ -888,33 +888,28 @@ class ApiMixin:
             wait = min(max(float(query.get("wait") or 0), 0.0), 30.0)
         except ValueError:
             wait = 0.0
-        own_key = query.get("api_key") == "yes"
-        counts = self.page.services.counts
-        if counts is not None and query.get("counts") == "yes":
-            job = counts.claim(own_key)
-            if job is not None:
-                self.api_json(200, {"counts": job})
+        on_youtube = self.page.services.on_youtube
+        if on_youtube is not None and query.get("channels") == "yes":   # (0.26.0)
+            channel = on_youtube.claim()
+            if channel is not None:
+                self.api_json(200, {"channel": channel})
                 return
-        key = counts.key() if counts is not None else None
-        feed = self.watcher.wait_for_feed(wait, own_key or bool(key))
+        feed = self.watcher.wait_for_feed(wait)
         if feed is None:
             self.send(204, b"", "application/json")
         else:
-            if feed["api_allowed"] and key:
-                feed["api_key"] = key
             self.api_json(200, {"feed": feed})
 
-    def api_counts(self) -> None:
-        """(0.25.0) What the feed reader's lookup of subscriber counts gave."""
+    def api_channel_read(self) -> None:
+        """(0.26.0) What the feed reader found on a channel's page."""
         report = self.read_json()
-        counts = self.page.services.counts
-        if counts is None:
+        on_youtube = self.page.services.on_youtube
+        if on_youtube is None:
             self.api_error(404, "not_found", "No such endpoint")
-        elif not isinstance(report, dict) or report.get("status") not in ("ok", "error") \
-                or not isinstance(report.get("counts", []), list):
-            self.api_error(400, "bad_request", "Expected a report of subscriber counts (see the contract)")
+        elif not isinstance(report, dict) or report.get("status") not in ("ok", "error"):
+            self.api_error(400, "bad_request", "Expected what a channel's page gave (see the contract)")
         else:
-            self.api_json(200, {"kept": counts.report(report)})
+            self.api_json(200, {"kept": on_youtube.report(report)})
 
     def api_read(self) -> None:
         report = self.read_json()

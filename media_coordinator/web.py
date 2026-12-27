@@ -232,7 +232,7 @@ class Services:
         self.videos = None   # VideoLookup (0.19.0)
         self.vpn = None      # VpnSwitcher (0.21.0)
         self.playlists = None   # Playlists (0.24.0)
-        self.counts = None      # YouTubeCounts (0.25.0)
+        self.on_youtube = None  # YouTubeChannels (0.26.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -258,6 +258,8 @@ class Services:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes", "channel_videos"]
+                if self.on_youtube is not None:
+                    extra += ["youtube_channels"]
             if self.seen is not None:
                 extra += ["seen_videos", "seen_unmark"]
             if self.videos is not None and self.progress is not None:
@@ -389,8 +391,6 @@ class Page:
                 result = "read"
             else:
                 result = "nothing new"
-            if last.get("source") == "api":
-                result += " (through the Data API)"
             sub.append(f"Last: {channel_ref(last, bold=False)}, {result}, {since_span(last['at'], now)}")
         if nxt and not idle and what != "no_token":
             sub.append(f"Next: {channel_ref(nxt, bold=False)} {until_span(nxt['at'], now)}")
@@ -780,45 +780,45 @@ class Page:
                 "needs Docker to start the container again, as <code>restart: unless-stopped</code> does.</p></div>")
 
     def youtube_panel(self) -> str:
-        counts = self.services.counts
-        if counts is None:
+        on_youtube = self.services.on_youtube
+        if on_youtube is None:
             return ""
         now = time.time()
-        has_key = bool(counts.key())
+        on = on_youtube.on()
         lines = []
-        if has_key:
-            summary = counts.summary()
+        if on:
+            summary = on_youtube.summary()
             last = summary["last"]
-            if last is None:
-                lines.append("<p>A key is saved. The feed reader tries it within about half a minute; reload the "
-                             "page to see how it went.</p>")
-            elif last.get("error"):
-                lines.append(f"<p class=\"bad\">{esc(last['error'])} ({esc(ago(last['at'], now))}). "
-                             "Tried again every hour.</p>")
+            if last and last.get("error"):
+                again = f" Tried again {until_span(summary['retry_at'], now)}." if summary["retry_at"] else ""
+                lines.append(f"<p class=\"bad\">{esc(last['error'])} ({esc(ago(last['at'], now))}).{again}</p>")
+            if not summary["read"]:
+                lines.append("<p>No channel read yet. The feed reader starts within about half a minute, one "
+                             "channel every 15 to 30 seconds.</p>")
             else:
-                extra = [f"{summary['hidden']} hide it"] if summary["hidden"] else []
-                extra += [f"{summary['missing']} not on YouTube any more"] if summary["missing"] else []
-                lines.append(f"<p><span class=\"ok\">The key works.</span> Counts for {summary['counts']} of "
-                             f"{plural(summary['channels'], 'channel')}"
-                             f"{' (' + ', '.join(extra) + ')' if extra else ''}, last looked up "
-                             f"{esc(ago(last['at'], now))}.</p>")
+                extra = [f"{summary['none']} without a count"] if summary["none"] else []
+                extra += [f"{summary['unavailable']} not shown by YouTube"] if summary["unavailable"] else []
+                when = f", the last {esc(ago(last['at'], now))}" if last and not last.get("error") else ""
+                lines.append(f"<p>{summary['read']} of {plural(summary['channels'], 'channel')} read{when}: "
+                             f"{plural(summary['counts'], 'subscriber count')}"
+                             f"{', ' + ', '.join(extra) if extra else ''}.</p>")
+                if summary["none"] >= 5 and not summary["counts"]:
+                    lines.append("<p class=\"bad\">None of them shows a count, so YouTube has probably changed its "
+                                 "pages. TubeArchivist's counts are used meanwhile.</p>")
             lines.append("<form method=\"post\" action=\"settings/youtube/read\">"
-                         "<input type=\"hidden\" name=\"go\" value=\"1\"><button>Look up every count now</button>"
+                         "<input type=\"hidden\" name=\"go\" value=\"1\"><button>Read every channel again now</button>"
                          "</form>")
         else:
-            lines.append("<p>No key saved, so subscriber counts are TubeArchivist's own.</p>")
-        remove = ("<form method=\"post\" action=\"settings/youtube\"><input type=\"hidden\" name=\"remove\" "
-                  "value=\"1\"><button>Forget the key</button></form>") if has_key else ""
-        return ("<div class=\"panel\"><h2>YouTube Data API</h2>" + "".join(lines) +
-                "<form method=\"post\" action=\"settings/youtube\" class=\"stack\">"
-                "<label>API key<input type=\"password\" name=\"key\" autocomplete=\"off\" spellcheck=\"false\" "
-                f"placeholder=\"{'saved; paste a new one to replace it' if has_key else ''}\"></label>"
-                "<button>Save</button></form>" + remove +
-                "<p class=\"hint\">Optional. With a key, every channel's subscriber count is looked up once a day (one "
-                "call for 50 channels, of a free 10,000 a day), and a YouTube feed that fails is read through the "
-                "API instead. The feed reader makes the calls, through its own way out. Google ties a key to the "
-                "account it was made with, so that account is linked to these channels and to the feed reader's "
-                "address; a separate Google account keeps yours out of it.</p></div>")
+            lines.append("<p>Off, so subscriber counts are TubeArchivist's own.</p>")
+        return ("<div class=\"panel\"><h2>Channels on YouTube</h2>" + "".join(lines) +
+                "<form method=\"post\" action=\"settings/youtube\">"
+                f"<input type=\"hidden\" name=\"on\" value=\"{'no' if on else 'yes'}\">"
+                f"<button class=\"quiet\">Turn {'off' if on else 'on'}</button></form>"
+                "<p class=\"hint\">The feed reader reads every channel's page once a day, spread over the day, for "
+                "its subscribers and number of videos, and once a week its total views, join date and country. "
+                "It asks as youtube.com's own pages do, without a key or an account, through its own way out. "
+                "YouTube doesn't document this, so it can stop working when YouTube changes it. When a read is "
+                "refused, the next waits an hour, and longer each time after that.</p></div>")
 
     def subscribers_panel(self) -> str:
         watch = self.services.subscribers
@@ -1164,13 +1164,11 @@ class Page:
         else:
             auto = "<b>Queue only</b><span>TubeArchivist starts them when it's told to</span>"
 
-        api, reader = s["api"], s["reader"]
+        reader = s["reader"]
         if reader["seen"] is None:
             reader_body = "<b class=\"warn\">Not yet</b><span><a href=\"devices\">Devices</a></span>"
         elif reader["ok"]:
-            reader_body = "<b class=\"ok\">In touch</b><span>"
-            reader_body += (f"Data API: {api['calls_today']} of {api['limit']} calls today" if api["enabled"]
-                            else "no Data API key") + "</span>"
+            reader_body = f"<b class=\"ok\">In touch</b><span>last asked {esc(ago(reader['seen'], now))}</span>"
         else:
             reader_body = f"<b class=\"bad\">Quiet</b><span>last asked {esc(ago(reader['seen'], now))}</span>"
 
@@ -1283,8 +1281,7 @@ class Page:
             " (SELECT MAX(errors) FROM feeds f WHERE f.channel_id=c.channel_id) AS errors, "
             " (SELECT MAX(last_ok) FROM feeds f WHERE f.channel_id=c.channel_id) AS last_ok, "
             " (SELECT last_error FROM feeds f WHERE f.channel_id=c.channel_id AND errors > 0 LIMIT 1) AS last_error, "
-            " (SELECT MIN(baseline) FROM feeds f WHERE f.channel_id=c.channel_id) AS baseline, "
-            " (SELECT GROUP_CONCAT(last_source) FROM feeds f WHERE f.channel_id=c.channel_id) AS sources "
+            " (SELECT MIN(baseline) FROM feeds f WHERE f.channel_id=c.channel_id) AS baseline "
             "FROM channels c WHERE c.subscribed=1 "
             "ORDER BY (SELECT MAX(errors) FROM feeds f WHERE f.channel_id=c.channel_id) > 0 DESC, "
             "c.name COLLATE NOCASE")
@@ -1304,8 +1301,7 @@ class Page:
                 elif not row["baseline"]:
                     state = "<span class=\"muted\">Not read yet</span>"
                 else:
-                    via = " through the Data API" if "api" in (row["sources"] or "") else ""
-                    state = f"<span class=\"ok\">OK</span><small>read {esc(ago(row['last_ok'], now))}{via}</small>"
+                    state = f"<span class=\"ok\">OK</span><small>read {esc(ago(row['last_ok'], now))}</small>"
             link = self.ta_link(f"/channel/{row['channel_id']}") or f"https://www.youtube.com/channel/{row['channel_id']}"
             body.append(
                 f"<tr><td><a href=\"{esc(link)}\">{esc(row['name'] or row['channel_id'])}</a></td>"
@@ -1945,28 +1941,16 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 except ValueError:
                     flash = ("bad", "The tries should be a whole number from 0 to 20.")
         elif what in ("youtube", "youtube/read"):
-            counts = services.counts
-            key = form.get("key", "").strip()
-            if counts is None:
-                flash = ("bad", "This coordinator can't look up counts.")
+            on_youtube = services.on_youtube
+            if on_youtube is None:
+                flash = ("bad", "This coordinator can't read channels' pages.")
             elif what == "youtube/read":
-                if counts.key():
-                    counts.read_now()
-                    flash = ("ok", "The feed reader looks every count up again within about half a minute.")
-                else:
-                    flash = ("bad", "There's no key saved.")
-            elif form.get("remove"):
-                counts.set_key(None)
-                flash = ("ok", "The key is forgotten: subscriber counts are TubeArchivist's own again.")
-            elif not key:
-                flash = ("bad", "Nothing saved: paste a key first.")
+                on_youtube.read_now()
+                flash = ("ok", "The feed reader reads every channel again, one every 15 to 30 seconds.")
             else:
-                try:
-                    counts.set_key(key)
-                    flash = ("ok", "Saved. The feed reader tries it within about half a minute; reload the page to "
-                                   "see how it went.")
-                except ValueError as err:
-                    flash = ("bad", f"Nothing saved: {err}.")
+                on_youtube.turn(form.get("on") == "yes")
+                flash = ("ok", "Saved: channels' pages are read once a day." if on_youtube.on() else
+                         "Saved: channels' pages aren't read any more. Counts already read are used for 3 days.")
         elif what == "gluetun":
             vpn = services.vpn
             url = form.get("url", "").strip()

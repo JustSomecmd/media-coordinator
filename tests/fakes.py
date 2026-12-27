@@ -9,6 +9,7 @@ and Django's 400 page for a host name missing from TA_HOST.
 from __future__ import annotations
 
 import itertools
+import gzip
 import json
 import threading
 import time
@@ -458,9 +459,10 @@ class FakeTA:
 class FakeYouTube:
     def __init__(self):
         self.feeds: dict[str, tuple[int, bytes]] = {}   # "channel_id=UC..." or "playlist_id=UULF..." -> answer
-        self.api: dict[str, list[dict]] = {}            # playlist ID -> playlistItems
-        self.api_key = "api-key"
-        self.statistics: dict[str, dict] = {}           # channel ID -> channels.list's `statistics`
+        # Channel ID -> what its page shows: {"subscribers": "2.51M", "videos": "117"} (either may be
+        # left out) with "about", {"gone": "YouTube's words"}, or {"status": 429}.
+        self.channels: dict[str, dict] = {}
+        self.browses: list[dict] = []                   # the bodies of what was asked of /youtubei/v1/browse
         self.requests: list[str] = []
         self.server: _Server | None = None
 
@@ -471,6 +473,19 @@ class FakeYouTube:
             def log_message(self, *args):
                 pass
 
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                fake.requests.append(self.path)
+                fake.browses.append(body)
+                status, answer = fake.browse(body) if urlparse(self.path).path == "/youtubei/v1/browse" else (404, {})
+                data = gzip.compress(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=UTF-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_GET(self):
                 parsed = urlparse(self.path)
                 query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
@@ -480,26 +495,6 @@ class FakeYouTube:
                     status, body = fake.feeds.get(key, (404, b"<!DOCTYPE html><html><body>404</body></html>"))
                     self.send_response(status)
                     self.send_header("Content-Type", "text/xml; charset=UTF-8" if status == 200 else "text/html")
-                elif parsed.path == "/youtube/v3/channels":
-                    ids = [i for i in (query.get("id") or "").split(",") if i]
-                    if query.get("key") != fake.api_key:
-                        status, body = 400, json.dumps({"error": {"message": "API key not valid: " + str(query.get("key"))}}).encode()
-                    elif len(ids) > 50:
-                        status, body = 400, json.dumps({"error": {"message": "too many IDs"}}).encode()
-                    else:
-                        status = 200
-                        body = json.dumps({"items": [{"id": i, "statistics": fake.statistics[i]}
-                                                     for i in ids if i in fake.statistics]}).encode()
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                elif parsed.path == "/youtube/v3/playlistItems":
-                    if query.get("key") != fake.api_key:
-                        status, body = 400, json.dumps({"error": {"message": "API key not valid."}}).encode()
-                    else:
-                        status = 200
-                        body = json.dumps({"items": fake.api.get(query.get("playlistId"), [])}).encode()
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
                 else:
                     status, body = 404, b""
                     self.send_response(404)
@@ -519,6 +514,47 @@ class FakeYouTube:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def browse(self, body: dict) -> tuple[int, dict | bytes]:
+        """As YouTube answers, by the answers recorded in NewPipeExtractor's tests (October 2026) and,
+        for the About panel, the fields YouTube.js reads."""
+        context = {"visitorData": "a-visitor"}
+        if "continuation" in body:
+            channel = self.channels.get(body["continuation"].removeprefix("about-"), {})
+            if "about" not in channel:
+                return 400, {"error": {"code": 400}}
+            return 200, {"responseContext": context, "onResponseReceivedEndpoints": [{"appendContinuationItemsAction": {
+                "continuationItems": [{"aboutChannelRenderer": {"metadata": {"aboutChannelViewModel": {
+                    "description": "9 videos", "subscriberCountText": channel.get("subscribers", "") + " subscribers",
+                    "channelId": body["continuation"].removeprefix("about-"), **channel["about"]}}}}]}}]}
+        channel_id = body.get("browseId")
+        channel = self.channels.get(channel_id)
+        if channel is None or "gone" in channel:
+            words = channel["gone"] if channel else "This channel does not exist."
+            return 200, {"responseContext": context, "header": {"c4TabbedHeaderRenderer": {}}, "alerts": [
+                {"alertRenderer": {"type": "ERROR", "text": {"simpleText": words}}}]}
+        if "status" in channel:
+            return channel["status"], {"error": {"code": channel["status"]}}
+        if "raw" in channel:
+            return 200, channel["raw"]
+        parts = []
+        if "subscribers" in channel:
+            parts.append({"text": {"content": f"{channel['subscribers']} subscribers"},
+                          "accessibilityLabel": f"{channel['subscribers']} subscribers"})
+        if "videos" in channel:
+            parts.append({"text": {"content": f"{channel['videos']} videos"}})
+        token = {"continuationCommand": {"token": "about-" + channel_id, "request": "CONTINUATION_REQUEST_TYPE_BROWSE"}}
+        return 200, {
+            "responseContext": context, "contents": {"twoColumnBrowseResultsRenderer": {"tabs": []}},
+            "metadata": {"channelMetadataRenderer": {"externalId": channel.get("owner", channel_id)}},
+            "header": {"pageHeaderRenderer": {"pageTitle": "100M subscribers", "content": {"pageHeaderViewModel": {
+                "title": {"dynamicTextViewModel": {"text": {"content": "100M subscribers"}}},
+                "metadata": {"contentMetadataViewModel": {"metadataRows": [
+                    {"metadataParts": [{"text": {"content": "@handle"}}]}, {"metadataParts": parts}]}},
+                "description": {"descriptionPreviewViewModel": {
+                    "description": {"content": "5 videos"},
+                    "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {
+                        "showEngagementPanelEndpoint": {"continuationEndpoint": token}}}}}}}}}}}}
 
     def set_feed(self, channel_id: str, kind: str, entries: list[tuple[str, str, str]], status: int = 200) -> None:
         prefixes = {"videos": "UULF", "shorts": "UUSH", "streams": "UULV"}

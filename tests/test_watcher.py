@@ -36,9 +36,9 @@ def make_config(ta_url: str, yt_url: str, data_dir: str, **changes) -> Config:
     values = dict(
         ta_url=ta_url, ta_token="secret-token", ta_public_url="http://server.example.test:8000",
         poll_minutes=5, sync_minutes=15, autostart="true", follow_ta_types=True,
-        max_age_days=7, give_up_hours=48, youtube_api_key=None, api_daily_limit=9000,
+        max_age_days=7, give_up_hours=48,
         web_host="127.0.0.1", web_port=0, web_password=None, data_dir=data_dir,
-        feed_base=yt_url, api_base=yt_url, request_gap=0,
+        feed_base=yt_url, request_gap=0,
     )
     values.update(changes)
     return Config(**values)
@@ -285,20 +285,6 @@ class WatcherTest(Steps, unittest.TestCase):
         self.later(200)
         self.later(50)
         self.assertEqual(self.status("down0000001"), "in_queue")
-
-    def test_failed_feed_falls_back_to_the_data_api(self):
-        cfg = make_config(self.ta.url, self.yt.url, self.tmp.name, youtube_api_key="api-key")
-        self.watcher = Watcher(cfg, self.db, clock=self.clock)
-        self.start_watching()
-        self.yt.fail_feed(CH_A, "all")
-        self.yt.api["UU" + "a" * 22] = [
-            {"snippet": {"title": "Through the API", "channelId": CH_A},
-             "contentDetails": {"videoId": "api00000001", "videoPublishedAt": iso(self.clock())}}]
-        self.read_all_feeds()
-        self.assertEqual(self.status("api00000001"), "queued")
-        self.assertEqual(self.watcher.api_calls_today(), 1)
-        feed = self.db.one("SELECT * FROM feeds WHERE channel_id=?", (CH_A,))
-        self.assertEqual((feed["errors"], feed["last_source"]), (0, "api"))
 
     def test_failed_feed_is_counted_and_tried_again(self):
         self.start_watching()

@@ -13,7 +13,7 @@ counts, at each start:
 The rest stay in the compose file, as they belong to the container or are secrets: `ROLE`,
 `DATA_DIR`, `WEB_HOST`, `WEB_PORT`, `PUID`, `PGID`, `TZ`, `WEB_PASSWORD`, `TA_TOKEN` (set on the
 page already), `RESET_PASSWORD`, and the feed reader's own (`COORDINATOR_URL`, `FEEDS_TOKEN`,
-`YOUTUBE_API_KEY`, `REQUEST_GAP_SECONDS`).
+`REQUEST_GAP_SECONDS`).
 """
 
 from __future__ import annotations
@@ -58,8 +58,6 @@ SPECS = (
          7.0, 0.1, 3650),
     Spec("give_up_hours", "GIVE_UP_HOURS", "Stop trying an upload TubeArchivist won't add after this many hours",
          "number", 48.0, 1, 1440),
-    Spec("api_daily_limit", "YOUTUBE_API_DAILY_LIMIT", "Data API calls the feed reader may make a day", "whole",
-         9000, 0, 1_000_000, hint="Only used when the feed reader has a YouTube API key."),
     Spec("backup_hour", "BACKUP_HOUR", "Hour of the nightly copy of the database (0 to 23)", "whole", 4, 0, 23,
          live=False),
     Spec("backup_keep", "BACKUP_KEEP", "Nightly copies kept (0 turns them off)", "whole", 7, 0, 365, live=False),
