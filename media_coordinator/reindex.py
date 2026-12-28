@@ -15,26 +15,23 @@ The downloads come from TubeArchivist's own list newest first (`GET /api/video/?
 (`POST /api/refresh/` with the video IDs), as its pages ask for it. A reindex doesn't change
 `date_downloaded`, so a video isn't counted again, and each is taken on once per setting.
 
-**Checked, and asked again (0.29.0, the user, 2026-12-28).** TubeArchivist answers "started" before it
-has done anything, and a lot can stop it (its v0.6.1 source, appsettings/src/reindex.py):
+**The list (0.30.0, the user, 2026-12-28).** A video due goes on a list, and comes off it once
+TubeArchivist has reindexed it: once its `vid_last_refresh` has changed, the only sign of it. What's
+still on the list goes along the next time a reindex is asked for, whether for another download or
+at the daily time. Nothing is asked for in between.
 
-- It takes a video out of its queue before reading it, so when YouTube's bot detection stops the
-  task, that video is lost and the rest wait in the queue until something starts the task again.
-- Starting TubeArchivist empties the queue (`ta_startup`).
-- With an invalid cookie the task ends without doing anything, and says it went well.
-- Any other error from YouTube, such as its "try again later", marks the video as removed.
-
-So each video is a job here until its `vid_last_refresh` has changed, the only sign that it was
-reindexed. When the task has ended and it hasn't, it's asked again: at once if it was still in the
-queue, later if YouTube refused it. After a block everything waits for a new VPN server, or an hour,
-twice as long after each block in a row.
+It has to be checked, as TubeArchivist answers "started" before it has done anything (its v0.6.1
+source, appsettings/src/reindex.py): it takes a video out of its queue before reading it, so one that
+YouTube's bot detection stops is lost there; starting TubeArchivist empties the queue; with an invalid
+cookie the task ends without doing anything. Any other error from YouTube marks the video as removed,
+so one marked so stays on the list for a week, in case it wasn't.
 """
 
 from __future__ import annotations
 
 import datetime
-import json
 import logging
+import random
 import re
 import threading
 import time
@@ -51,20 +48,14 @@ CREATE TABLE IF NOT EXISTS reindex_asked (
     at REAL NOT NULL,
     PRIMARY KEY (youtube_id, why)
 );
-CREATE TABLE IF NOT EXISTS reindex_jobs (
+CREATE TABLE IF NOT EXISTS reindex_list (
     youtube_id TEXT PRIMARY KEY,
-    state TEXT NOT NULL,         -- waiting, asked, done, gone, unreadable or gave_up
-    refresh TEXT,                -- TubeArchivist's vid_last_refresh when it was taken on
-    tries INTEGER NOT NULL,      -- times it was TubeArchivist's turn and it came to nothing
-    asks INTEGER NOT NULL,       -- times asked in all
-    asked REAL,
-    task_id TEXT,
-    next REAL NOT NULL,          -- not asked before this
+    refresh TEXT,                -- TubeArchivist's vid_last_refresh when it went on the list
+    asks INTEGER NOT NULL,       -- how many times a reindex was asked for
+    asked REAL,                  -- the last time
     added REAL NOT NULL,
-    updated REAL NOT NULL,
-    note TEXT
+    done REAL                    -- reindexed: off the list, kept a while for the Settings page
 );
-CREATE INDEX IF NOT EXISTS reindex_jobs_state ON reindex_jobs(state);
 """
 
 CHECK_EVERY = 600.0
@@ -73,15 +64,8 @@ BATCH = 100
 LOOK_BACK_MAX = 15 * 24 * 3600.0   # never reach further back than this for one run
 KEEP_ASKED = 60 * 24 * 3600.0
 OVERLAP = 3600.0             # each look reads this much before the last one's end again
-UNSTARTED = 1800.0           # how long TubeArchivist may take to begin a task
-TRIES = 4                    # this many tries that came to nothing, blocks not counted
-RETRY_AFTER = (3600.0, 6 * 3600.0, 24 * 3600.0)
-GIVE_UP = 7 * 24 * 3600.0
-HOLD_FIRST = 3600.0          # after a block with no new VPN server
-HOLD_MOST = 12 * 3600.0
-SAME_BLOCK = 180.0           # blocks this close together are one
-STUCK = 3 * 3600.0           # a task that says it's running while nothing moves
-REFUSED_TOGETHER = 3         # this many videos "removed" at once: YouTube refusing, more likely
+REMOVED_KEPT = 7 * 24 * 3600.0   # how long one TubeArchivist marks as removed stays on the list
+STILL_RUNNING = 12 * 3600.0  # asked this recently, a running task may still get to it
 DAILY_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 
@@ -92,20 +76,6 @@ def parse_time(text) -> float | None:
     except ValueError:
         return None
     return (when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)).timestamp()
-
-
-def ended_how(task: dict) -> tuple[str, str]:
-    """How a reindex task of TubeArchivist's ended, and its own words: `blocked`, `offline` (its
-    connection was gone, as during a change of VPN server), `restart`, `error` or `ended`."""
-    text = f"{task.get('result') or ''} {task.get('traceback') or ''}".lower()
-    words = " ".join(str(task.get("result") or "").split())[:200]
-    if "bot detection" in text or "not a bot" in text or "getting blocked" in text:
-        return "blocked", words
-    if "lost the internet" in text or "name resolution" in text:
-        return "offline", words
-    if task.get("status") == "FAILED":       # TaskManager.fail_pending, as TubeArchivist starts
-        return "restart", words
-    return ("ended" if task.get("status") == "SUCCESS" else "error"), words
 
 
 def parse_daily(text: str | None) -> tuple[int, int] | None:
@@ -123,29 +93,32 @@ class Reindexer(threading.Thread):
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.wake = threading.Event()
         self.lock = threading.Lock()
-        self.hold_lock = threading.Lock()
         self.state = {"error": None, "last": None}
         self.activity = NO_ACTIVITY
-        self.moved: tuple | None = None      # (what the queue looked like, since when)
-        self.stuck_told = False
         db.connect().executescript(SCHEMA)
         self.take_over()
 
     def take_over(self) -> None:
-        """The first start of 0.29.0: what was asked in the last two weeks was never checked, so it's
-        checked now, and asked again where nothing came of it."""
-        if self.db.get_meta("reindex_checking") is not None:
+        """The first start with the list: 0.29.0's jobs that weren't done go on it. Without those, so does
+        what was asked in the last two weeks, as nothing checked it; the first look takes off what
+        TubeArchivist did reindex."""
+        if self.db.get_meta("reindex_listed") is not None:
             return
         now = self.clock()
         settings = self.settings()
-        rows = [] if not (settings["after_hours"] or settings["daily_at"]) else self.db.all(
-            "SELECT youtube_id, MAX(at) AS at FROM reindex_asked WHERE at >= ? GROUP BY youtube_id",
-            (now - LOOK_BACK_MAX,))
-        for row in rows:
-            self.db.execute("INSERT OR IGNORE INTO reindex_jobs(youtube_id, state, refresh, tries, asks, asked, next, "
-                            "added, updated) VALUES(?, 'asked', NULL, 0, 1, ?, ?, ?, ?)",
-                            (row["youtube_id"], row["at"], now, now, now))
-        self.db.set_meta("reindex_checking", str(now))
+        on = settings["after_hours"] or settings["daily_at"]
+        if self.db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reindex_jobs'"):
+            if on:
+                self.db.execute("INSERT OR IGNORE INTO reindex_list(youtube_id, refresh, asks, asked, added) "
+                                "SELECT youtube_id, refresh, asks, asked, added FROM reindex_jobs "
+                                "WHERE state IN ('waiting', 'asked', 'gave_up')")
+            self.db.execute("DROP TABLE reindex_jobs")
+            self.db.execute("DELETE FROM meta WHERE key IN ('reindex_hold', 'reindex_checking')")
+        elif on:
+            self.db.execute("INSERT OR IGNORE INTO reindex_list(youtube_id, refresh, asks, asked, added) "
+                            "SELECT youtube_id, NULL, 1, MAX(at), ? FROM reindex_asked WHERE at >= ? "
+                            "GROUP BY youtube_id", (now, now - LOOK_BACK_MAX))
+        self.db.set_meta("reindex_listed", str(now))
 
     # -- settings --------------------------------------------------------------------------
 
@@ -162,7 +135,7 @@ class Reindexer(threading.Thread):
         now = self.clock()
         held = self.settings()
         if not after_hours and not daily_at:
-            self.db.execute("DELETE FROM reindex_jobs WHERE state IN ('waiting', 'asked')")
+            self.db.execute("DELETE FROM reindex_list WHERE done IS NULL")
         if after_hours:
             if not 1 <= after_hours <= HOURS_MAX:
                 raise ValueError(f"the hours should be 1 to {HOURS_MAX}")
@@ -196,48 +169,6 @@ class Reindexer(threading.Thread):
         day = datetime.datetime.fromtimestamp(now) + datetime.timedelta(days=days)
         return day.replace(hour=when[0], minute=when[1], second=0, microsecond=0).timestamp()
 
-    # -- after a block ---------------------------------------------------------------------
-
-    def hold(self) -> dict | None:
-        """While set and `until` is ahead, nothing is asked. `wait` is how long the next one lasts;
-        it's forgotten as soon as a video is reindexed again."""
-        try:
-            return json.loads(self.db.get_meta("reindex_hold") or "null")
-        except ValueError:
-            return None
-
-    def blocked(self, at: float, why: str, resume: bool = False) -> None:
-        with self.hold_lock:
-            held = self.hold()
-            if held and at <= held["at"] + SAME_BLOCK:
-                if resume and not held.get("resume"):
-                    self.db.set_meta("reindex_hold", json.dumps({**held, "resume": True}))
-                return
-            in_a_row = held and at - held["at"] < 2 * HOLD_MOST
-            wait = min(HOLD_MOST, held["wait"] * 2) if in_a_row else HOLD_FIRST
-            self.db.set_meta("reindex_hold", json.dumps(
-                {"at": at, "until": max(at, self.clock()) + wait, "wait": wait, "why": why,
-                 "resume": resume or bool(held and held.get("resume"))}))
-
-    def let_go(self) -> None:
-        """A new VPN server: no more waiting, but a block right after it still waits longer."""
-        with self.hold_lock:
-            held = self.hold()
-            if held:
-                now = self.clock()
-                self.db.set_meta("reindex_hold", json.dumps({**held, "until": now}))
-
-    def heard(self, event: dict) -> None:
-        """An events listener: YouTube blocked TubeArchivist (whichever task), or it has a new server."""
-        data = event.get("data") or {}
-        if event.get("type") == "ta_blocked":
-            self.blocked(parse_time(data.get("date_done")) or self.clock(), "YouTube blocked TubeArchivist",
-                         resume=data.get("name") == "check_reindex")
-            self.wake.set()
-        elif event.get("type") == "vpn_server_changed" and not data.get("same_address"):
-            self.let_go()
-            self.wake.set()
-
     # -- the work --------------------------------------------------------------------------
 
     def downloads_since(self, since: float) -> list[tuple[str, float, str | None]]:
@@ -260,176 +191,76 @@ class Reindexer(threading.Thread):
         return found
 
     def take_on(self, videos: list[tuple[str, float, str | None]], why: str) -> int:
-        """A job for each video this setting hasn't had one for since it was downloaded."""
+        """Puts each video on the list that this setting hasn't put there since it was downloaded."""
         now = self.clock()
         new = 0
         for youtube_id, downloaded, refresh in videos:
             held = self.db.one("SELECT at FROM reindex_asked WHERE youtube_id=? AND why=?", (youtube_id, why))
             if held and held["at"] >= downloaded:
                 continue
-            # One still open does for both settings: it isn't reindexed yet.
-            self.db.execute("INSERT INTO reindex_jobs(youtube_id, state, refresh, tries, asks, next, added, updated) "
-                            "VALUES(?, 'waiting', ?, 0, 0, ?, ?, ?) ON CONFLICT(youtube_id) DO UPDATE SET "
-                            "state='waiting', refresh=excluded.refresh, tries=0, asks=0, asked=NULL, task_id=NULL, "
-                            "next=excluded.next, added=excluded.added, updated=excluded.updated, note=NULL "
-                            "WHERE state NOT IN ('waiting', 'asked')", (youtube_id, refresh, now, now, now))
+            # On the list already (the other setting's): one reindex does for both.
+            self.db.execute("INSERT INTO reindex_list(youtube_id, refresh, asks, added) VALUES(?, ?, 0, ?) "
+                            "ON CONFLICT(youtube_id) DO UPDATE SET refresh=excluded.refresh, asks=0, asked=NULL, "
+                            "added=excluded.added, done=NULL WHERE done IS NOT NULL", (youtube_id, refresh, now))
             self.db.execute("INSERT OR REPLACE INTO reindex_asked(youtube_id, why, at) VALUES(?, ?, ?)",
                             (youtube_id, why, now))
             new += 1
         return new
 
-    def _set(self, youtube_id: str, **values) -> None:
-        values["updated"] = self.clock()
-        self.db.execute(f"UPDATE reindex_jobs SET {', '.join(f'{k}=?' for k in values)} WHERE youtube_id=?",
-                        (*values.values(), youtube_id))
-
-    def follow(self) -> None:
-        """What came of the videos asked for."""
-        jobs = self.db.all("SELECT * FROM reindex_jobs WHERE state='asked' ORDER BY asked, youtube_id")
-        if not jobs:
-            self.moved = None
-            return
-        # The tasks before the videos: a task over by now has left each video as it stays.
-        tasks = [t for t in self.ta.task_results() if t.get("name") == "check_reindex"]
-        running = any(t.get("status") == "PENDING" for t in tasks)
-        known = {str(t.get("task_id")) for t in tasks}
-        missed, done, last_done = [], 0, 0.0
-        for job in jobs:
+    def check(self) -> None:
+        """Takes off the list what TubeArchivist has reindexed since it went on, or doesn't have any more."""
+        now = self.clock()
+        for row in self.db.all("SELECT * FROM reindex_list WHERE done IS NULL"):
             if self.stopping.is_set():
                 return
-            video = self.ta.video(job["youtube_id"])
+            video = self.ta.video(row["youtube_id"])
             if video is None:
-                self._set(job["youtube_id"], state="gone", note="not in TubeArchivist any more")
+                self.db.execute("DELETE FROM reindex_list WHERE youtube_id=?", (row["youtube_id"],))
                 continue
             refresh = video.get("vid_last_refresh")
-            when = parse_time(refresh) or 0.0
-            if refresh and (refresh != job["refresh"] if job["refresh"] else when >= job["asked"] - 60):
-                self._set(job["youtube_id"], state="done", note=None)
-                done += 1
-                last_done = max(last_done, when)
-            else:
-                missed.append((job, video))
-        if done:
-            log.info("TubeArchivist reindexed %d of the %d videos asked for", done, len(jobs))
-            with self.hold_lock:
-                held = self.hold()
-                if held and last_done > held["at"]:      # it works again
-                    self.db.set_meta("reindex_hold", None)
-        if not missed:
-            return
-        if running:
-            self.watch_stuck(len(missed))
-            return
-        self.moved, self.stuck_told = None, False
-        self.miss([(job, video) for job, video in missed
-                   if str(job["task_id"]) in known or self.clock() - job["asked"] >= UNSTARTED], tasks)
-
-    def watch_stuck(self, left: int) -> None:
-        """A task that died without a word stays "running" until TubeArchivist is started again, and
-        every new one gives way to it."""
-        now = self.clock()
-        looks = (left, self.ta.reindex_queue())
-        if self.moved is None or self.moved[0] != looks:
-            self.moved, self.stuck_told = (looks, now), False
-        elif now - self.moved[1] >= STUCK and not self.stuck_told:
-            self.stuck_told = True
-            self.say("warning", "TubeArchivist says a reindex is running, but it hasn't got any further for "
-                                f"{STUCK / 3600:.0f} hours. Restarting TubeArchivist clears it; the coordinator "
-                                "then asks again for what's left.")
-
-    def miss(self, missed: list, tasks: list[dict]) -> None:
-        """TubeArchivist's task is over and these weren't reindexed: when to ask again, or give up."""
-        now = self.clock()
-        ended = [(parse_time(t.get("date_done")), *ended_how(t)) for t in tasks]
-        refused = 0
-        lost: dict[str, list[str]] = {"unreadable": [], "gave_up": []}
-        stalled = ""
-        queued = self.ta.reindex_queue()
-        for job, video in missed:
-            since = [(when, how, words) for when, how, words in ended if when is None or when >= job["asked"] - 1]
-            block = max((when or now for when, how, _ in since if how == "blocked"), default=None)
-            if block is not None:
-                self.blocked(block, "YouTube blocked TubeArchivist", resume=True)
-            tries, wait, note = job["tries"], 0.0, "TubeArchivist stopped before it got to it"
-            if video.get("active") is False:
-                refused += 1
-                tries += 1
-                wait = RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1]
-                note = "YouTube didn't give it to TubeArchivist, which marked it as removed"
-            elif queued and self.ta.reindex_state(job["youtube_id"]) == "in_queue":
-                if since and all(how == "ended" for _, how, _ in since):
-                    stalled = ("TubeArchivist ended its reindex without working through the queue, as it does "
-                               "when its YouTube cookie isn't valid")
-            elif block is not None:
-                note = "YouTube's bot detection stopped TubeArchivist"
-            elif any(how in ("offline", "restart") for _, how, _ in since) or not since:
-                note = "TubeArchivist lost it when it was restarted, or had no connection"
-            else:
-                tries += 1
-                wait = RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1] if tries > 1 else 0.0
-                words = next((words for _, how, words in since if how == "error" and words), "")
-                note = "TubeArchivist's reindex stopped on it" + (f": {words}" if words else "")
-            if tries >= TRIES or now - job["added"] >= GIVE_UP:
-                state = "unreadable" if video.get("active") is False else "gave_up"
-                self._set(job["youtube_id"], state=state, tries=tries, note=note)
-                lost[state].append(video.get("title") or job["youtube_id"])
-            else:
-                self._set(job["youtube_id"], state="waiting", tries=tries, next=now + wait, note=note,
-                          refresh=video.get("vid_last_refresh"))
-        if refused >= REFUSED_TOGETHER:
-            self.blocked(now, f"YouTube refused {refused} videos at once")
-        elif stalled:
-            self.blocked(now, stalled)
-        for state, titles in lost.items():
-            if titles:
-                more = f" and {len(titles) - 3} more" if len(titles) > 3 else ""
-                self.say("warning", ("YouTube doesn't give TubeArchivist these any more, so they weren't reindexed: "
-                                     if state == "unreadable" else "Gave up on having these reindexed: ")
-                         + "; ".join(titles[:3]) + more)
+            if refresh and (refresh != row["refresh"] if row["refresh"]
+                            else (parse_time(refresh) or 0) >= (row["asked"] or row["added"]) - 60):
+                self.db.execute("UPDATE reindex_list SET done=? WHERE youtube_id=?", (now, row["youtube_id"]))
+            elif video.get("active") is False and now - row["added"] >= REMOVED_KEPT:
+                self.db.execute("DELETE FROM reindex_list WHERE youtube_id=?", (row["youtube_id"],))
+                log.info("Reindex: %s stays removed from YouTube, off the list", row["youtube_id"])
 
     def send(self) -> int:
-        """Asks TubeArchivist for what's waiting, at most a batch under way at a time, so that a block
-        leaves the rest here."""
+        """Asks TubeArchivist for everything on the list: the new ones first, then what's left of before."""
+        rows = self.db.all("SELECT * FROM reindex_list WHERE done IS NULL ORDER BY added, youtube_id")
+        new = [row["youtube_id"] for row in rows if not row["asks"]]
+        left = [row for row in rows if row["asks"]]
         now = self.clock()
-        held = self.hold()
-        if held and held["until"] > now:
+        if left and any(task.get("name") == "check_reindex" and task.get("status") == "PENDING"
+                        for task in self.ta.task_results()):
+            # Still at it: asked for again, the one being read now would be reindexed twice.
+            left = [row for row in left if now - row["asked"] >= STILL_RUNNING]
+        before = [row["youtube_id"] for row in left]
+        random.shuffle(before)   # one that breaks TubeArchivist's task mustn't always come before the same others
+        ids = new + before
+        if not ids:
             return 0
-        under_way = self.db.one("SELECT COUNT(*) AS n FROM reindex_jobs WHERE state='asked'")["n"]
-        rows = self.db.all("SELECT * FROM reindex_jobs WHERE state='waiting' AND next <= ? "
-                           "ORDER BY tries, added, youtube_id LIMIT ?", (now, max(0, BATCH - under_way)))
-        if rows:
-            ids = [row["youtube_id"] for row in rows]
-            what = f"{len(ids)} new download{'' if len(ids) == 1 else 's'}"
-            with self.activity.task("reindex", f"Asking TubeArchivist to reindex {what}",
-                                    f"Asked TubeArchivist to reindex {what}"):
-                task_id = self.ta.reindex_videos(ids)
-            for youtube_id in ids:
-                self.db.execute("UPDATE reindex_jobs SET state='asked', asked=?, task_id=?, asks=asks+1, updated=? "
-                                "WHERE youtube_id=?", (now, task_id, now, youtube_id))
-            again = sum(1 for row in rows if row["asks"])
-            self.say("info", f"Asked TubeArchivist to reindex {what}"
-                             + (f", {again} of them again" if again else ""))
-        if held and held.get("resume"):
-            # Its own reindex was stopped too. Asking for videos starts it again; so does asking for none.
-            if not rows and self.ta.reindex_queue():
-                self.ta.reindex_videos([])
-                self.say("info", "Started TubeArchivist's reindex again after the block")
-            with self.hold_lock:
-                latest = self.hold()
-                if latest and latest["at"] == held["at"]:
-                    self.db.set_meta("reindex_hold", json.dumps({**latest, "resume": False}))
-        return len(rows)
+        what = " and ".join(part for part in (
+            f"{len(new)} new download{'' if len(new) == 1 else 's'}" if new else "",
+            f"{len(before)} it hadn't reindexed before" if before else "") if part)
+        with self.activity.task("reindex", f"Asking TubeArchivist to reindex {what}",
+                                f"Asked TubeArchivist to reindex {what}"):
+            for start in range(0, len(ids), BATCH):
+                part = ids[start:start + BATCH]
+                self.ta.reindex_videos(part)
+                for youtube_id in part:
+                    self.db.execute("UPDATE reindex_list SET asks=asks+1, asked=? WHERE youtube_id=?", (now, youtube_id))
+        self.say("info", f"Asked TubeArchivist to reindex {what}")
+        return len(ids)
 
-    def counts(self, days: float = 7) -> dict:
-        """For the Settings page: how the last days' videos fared, and those with trouble."""
-        since = self.clock() - days * 24 * 3600
-        counts = {row["state"]: row["n"] for row in self.db.all(
-            "SELECT state, COUNT(*) AS n FROM reindex_jobs WHERE updated >= ? OR state IN ('waiting', 'asked') "
-            "GROUP BY state", (since,))}
-        trouble = [dict(row) for row in self.db.all(
-            "SELECT * FROM reindex_jobs WHERE note IS NOT NULL AND ((state IN ('unreadable', 'gave_up') AND updated >= ?) "
-            "OR state IN ('waiting', 'asked')) ORDER BY updated DESC, youtube_id LIMIT 8", (since,))]
-        return {"counts": counts, "trouble": trouble}
+    def on_the_list(self, days: float = 7) -> dict:
+        """For the Settings page: how many were reindexed in the last days, and what was asked for and
+        is still on the list."""
+        done = self.db.one("SELECT COUNT(*) AS n FROM reindex_list WHERE done >= ?",
+                           (self.clock() - days * 24 * 3600,))["n"]
+        left = [dict(row) for row in self.db.all(
+            "SELECT * FROM reindex_list WHERE done IS NULL ORDER BY added DESC, youtube_id")]
+        return {"done": done, "left": left}
 
     def daily_due(self, now: float) -> float | None:
         """Today's run time when it has come and hasn't run, else None."""
@@ -446,17 +277,15 @@ class Reindexer(threading.Thread):
         return run
 
     def run_once(self) -> dict:
-        """One look: what came of the videos asked for, the 'after' videos due, the day's run when its
-        time has come, and then TubeArchivist asked for what's waiting."""
+        """One look: what TubeArchivist has reindexed goes off the list, what's due goes on it, and when
+        there's something new or it's the daily time, TubeArchivist is asked for all of the list."""
         with self.lock:
-            self.follow()
+            self.check()
             done = self.look()
-            self.send()
             self.state["error"] = None
             return done
 
     def look(self) -> dict:
-        """Takes on the videos due."""
         now = self.clock()
         settings = self.settings()
         done = {"after": 0, "daily": 0}
@@ -485,10 +314,12 @@ class Reindexer(threading.Thread):
             self.db.set_meta("reindex_after_done", str(due_before))
         if run is not None:
             done["daily"] = self.take_on([v for v in downloads if daily_start <= v[1] <= run], "daily")
-            self.db.set_meta("reindex_daily_last", str(run))
+        if run is not None or self.db.one("SELECT 1 FROM reindex_list WHERE done IS NULL AND asks=0"):
+            self.send()
+        if run is not None:
+            self.db.set_meta("reindex_daily_last", str(run))   # once asked, so that it isn't skipped for an error
         self.db.execute("DELETE FROM reindex_asked WHERE at < ?", (now - KEEP_ASKED,))
-        self.db.execute("DELETE FROM reindex_jobs WHERE updated < ? AND state NOT IN ('waiting', 'asked')",
-                        (now - KEEP_ASKED,))
+        self.db.execute("DELETE FROM reindex_list WHERE done < ?", (now - KEEP_ASKED,))
         if done["after"] or done["daily"]:
             self.state["last"] = {"at": now, **done}
         return done
@@ -511,8 +342,5 @@ class Reindexer(threading.Thread):
                 if run <= now:
                     run = self.local(now, when, days=1)
                 wait = min(wait, max(1.0, run - now + 1))
-            held = self.hold()
-            if held and held["until"] > now:
-                wait = min(wait, held["until"] - now + 1)
             self.wake.wait(wait)
             self.wake.clear()

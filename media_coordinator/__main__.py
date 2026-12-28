@@ -185,7 +185,6 @@ def run_coordinator(cfg: config.Config) -> int:
     lists.progress_record = progress_record
     events.listen(lists.downloaded)
     events.listen(seen.downloaded)
-    events.listen(reindex.heard)   # before the switcher's, so a block is known before its new server
     events.listen(vpn.heard)
     progress.after_ta_write = lambda youtube_id: lists.nudge_watch_later()
     pusher = Pusher(Registrations(db), events, watcher.stopping, say=watcher.say)

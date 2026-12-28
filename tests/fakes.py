@@ -399,12 +399,6 @@ class FakeTA:
             elif query.get("sort") == "downloaded":       # SortEnum.DOWNLOADED: date_downloaded
                 items.sort(key=lambda v: v.get("date_downloaded") or 0, reverse=query.get("order") != "asc")
             return self._page(items, query)
-        if path == "/api/refresh/" and method == "GET":
-            wanted = query.get("id")
-            state = ("in_queue" if wanted in self.reindex_queue else "not_in_queue") if wanted else \
-                ("running" if self.reindex_queue else "empty")
-            return 200, {"id": wanted, "state": state, "total_queued": len(self.reindex_queue),
-                         "queue_type": query.get("type", "all"), "queue_position": None}
         if path == "/api/refresh/" and method == "POST":
             if (body or {}).get("video") is not None:
                 self.reindexed.append(list(body["video"]))

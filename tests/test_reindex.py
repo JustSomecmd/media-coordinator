@@ -16,7 +16,7 @@ from media_coordinator.connections import Connections  # noqa: E402
 from media_coordinator.db import DB  # noqa: E402
 from media_coordinator.devices import Devices  # noqa: E402
 from media_coordinator.reindex import Reindexer, parse_daily  # noqa: E402
-from media_coordinator.ta import TubeArchivist  # noqa: E402
+from media_coordinator.ta import TAError, TubeArchivist  # noqa: E402
 from media_coordinator.watcher import Watcher  # noqa: E402
 from tests.fakes import FakeTA, FakeYouTube  # noqa: E402
 from tests.test_watcher import CH_A, Browser, make_config  # noqa: E402
@@ -49,8 +49,8 @@ class Fixture(unittest.TestCase):
     def download(self, video_id: str, when: float) -> None:
         self.ta.add_video(video_id, downloaded=int(when))
 
-    def states(self) -> dict:
-        return {row["youtube_id"]: row["state"] for row in self.db.all("SELECT * FROM reindex_jobs")}
+    def left(self) -> list[str]:
+        return sorted(row["youtube_id"] for row in self.reindex.on_the_list()["left"])
 
     def later(self, seconds: float) -> None:
         self.now[0] += seconds
@@ -134,10 +134,6 @@ class DailyTest(Fixture):
         for n in range(250):
             self.download(f"b{n:010d}", at(16, 12) + n)
         self.reindex.run_once()
-        self.assertEqual([len(b) for b in self.ta.reindexed], [100])   # a batch at a time (0.29.0)
-        self.later(600)
-        self.later(600)
-        self.later(600)
         self.assertEqual([len(b) for b in self.ta.reindexed], [100, 100, 50])
         self.assertEqual(len(set(self.asked())), 250)
 
@@ -171,8 +167,11 @@ class DailyTest(Fixture):
 BOT = "YouTube bot detection, abort!"
 
 
-class AskedAgainTest(Fixture):
-    """0.29.0: a video is done when its vid_last_refresh has changed, not when it was asked for."""
+class ListTest(Fixture):
+    """0.30.0: a video is on the list until its vid_last_refresh has changed, and goes along with the
+    next reindex that's asked for."""
+
+    A, B, C, D = "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"
 
     def due(self, *ids: str) -> None:
         self.reindex.set(6, None)
@@ -180,179 +179,125 @@ class AskedAgainTest(Fixture):
             self.download(video_id, at(17, 12, 1) + n)
         self.now[0] = at(17, 19)
 
-    def block(self, **more) -> None:
-        self.reindex.heard({"type": "ta_blocked", "data": {
-            "name": "check_reindex", "date_done": datetime.datetime.fromtimestamp(
-                self.now[0], datetime.timezone.utc).isoformat(), **more}})
-
-    A, B, C = "aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"
-
-    def test_done_once_reindexed(self):
+    def test_off_the_list_once_reindexed(self):
         self.due(self.A)
         self.reindex.run_once()
-        self.assertEqual(self.states(), {self.A: "asked"})
+        self.assertEqual(self.left(), [self.A])
         self.later(600)
-        self.assertEqual(self.states(), {self.A: "done"})
+        self.assertEqual((self.left(), self.reindex.on_the_list()["done"]), ([], 1))
         self.later(600)
         self.assertEqual(self.asked(), [self.A])
 
-    def test_bot_detection_then_a_new_server(self):
-        """The video it stopped on has left TubeArchivist's queue, the others are still in it."""
+    def test_bot_detection_leaves_them_for_the_next_reindex(self):
         self.due(self.A, self.B, self.C)
         self.ta.reindex_stops = {self.B: BOT}
         self.reindex.run_once()
-        self.assertEqual(len(self.ta.reindex_queue), 1)
-        self.block()
-        self.later(30)
-        self.assertEqual(sorted(self.states().values()), ["done", "waiting", "waiting"])
-        self.assertEqual(len(self.ta.reindexed), 1)            # not while YouTube blocks it
-        self.later(600)
-        self.assertEqual(len(self.ta.reindexed), 1)
         self.ta.reindex_stops = {}
-        self.reindex.heard({"type": "vpn_server_changed", "data": {"same_address": False}})
-        self.later(30)
-        self.assertIn(self.B, self.ta.reindexed[1])
-        self.assertEqual(len(self.ta.reindexed[1]), 2)
-        self.later(600)
-        self.assertEqual(set(self.states().values()), {"done"})
-        self.assertIsNone(self.reindex.hold())
-        self.assertEqual({r["tries"] for r in self.db.all("SELECT tries FROM reindex_jobs")}, {0})
-
-    def test_without_a_new_server_it_waits_longer_each_time(self):
-        self.due(self.A)
-        self.ta.reindex_stops = {self.A: BOT}
-        self.reindex.run_once()
-        begin, times = self.now[0], []
-        for _ in range(6 * 41):
-            before = len(self.ta.reindexed)
+        for _ in range(6 * 24):                                # a day without a new download: nothing
             self.later(600)
-            if len(self.ta.reindexed) > before:
-                times.append(round((self.now[0] - begin) / 3600))
-        self.assertEqual(times, [1, 3, 8, 16, 28, 40])         # 1, 2, 4, 8, 12 and 12 hours after each block
-        self.assertEqual(self.states(), {self.A: "waiting"})
-        self.ta.reindex_stops = {}
-        for _ in range(6 * 13):
-            self.later(600)
-        self.assertEqual(self.states(), {self.A: "done"})
-
-    def test_same_address_is_no_new_server(self):
-        self.due(self.A)
-        self.ta.reindex_stops = {self.A: BOT}
-        self.reindex.run_once()
-        self.block()
-        self.reindex.heard({"type": "vpn_server_changed", "data": {"same_address": True}})
-        self.later(60)
         self.assertEqual(len(self.ta.reindexed), 1)
+        left = self.left()
+        self.assertEqual(len(left), 2)
+        self.assertIn(self.B, left)
+        self.download(self.D, self.now[0] - 7 * HOUR)
+        self.later(600)
+        self.assertEqual(self.ta.reindexed[1][0], self.D)      # the new one first
+        self.assertEqual(sorted(self.ta.reindexed[1][1:]), left)
+        self.later(600)
+        self.assertEqual(self.left(), [])
 
-    def test_a_blocked_download_holds_new_ones_too(self):
-        self.due(self.A)
-        self.block(name="download_pending")
+    def test_the_daily_run_takes_them_along_with_nothing_new(self):
+        self.reindex.set(None, "23:30")
+        self.download(self.A, at(17, 20))
+        self.ta.reindex_stops = {self.A: BOT}
+        self.now[0] = at(17, 23, 31)
         self.reindex.run_once()
-        self.assertEqual((self.ta.reindexed, self.states()), ([], {self.A: "waiting"}))
-        self.later(3601)
+        self.ta.reindex_stops = {}
+        self.now[0] = at(18, 23, 20)
+        self.reindex.run_once()
+        self.assertEqual(self.asked(), [self.A])
+        self.now[0] = at(18, 23, 31)
+        self.reindex.run_once()
+        self.assertEqual(self.asked(), [self.A, self.A])
+        self.later(600)
+        self.assertEqual(self.left(), [])
+
+    def test_a_daily_run_that_couldnt_ask_isnt_skipped(self):
+        self.reindex.set(None, "23:30")
+        self.download(self.A, at(17, 20))
+        self.now[0] = at(17, 23, 31)
+        ask, self.reindex.ta.reindex_videos = self.reindex.ta.reindex_videos, self.refuse
+        with self.assertRaises(TAError):
+            self.reindex.run_once()
+        self.reindex.ta.reindex_videos = ask
+        self.later(600)
         self.assertEqual(self.asked(), [self.A])
 
-    def test_restarting_tubearchivist_empties_its_queue(self):
-        self.due(self.A, self.B)
+    @staticmethod
+    def refuse(ids):
+        raise TAError("TubeArchivist answered 500")
+
+    def test_while_it_is_still_running_only_new_ones(self):
+        self.due(self.A)
         self.ta.reindex_auto = False
         self.reindex.run_once()
+        self.download(self.B, self.now[0] - 6 * HOUR)
         self.later(600)
-        self.assertEqual(len(self.ta.reindexed), 1)            # still running: left alone
-        self.ta.restart()
-        self.later(600)
-        self.assertEqual(len(self.ta.reindexed), 2)
+        self.assertEqual(self.ta.reindexed, [[self.A], [self.B]])
         self.ta.run_reindex()
         self.later(600)
-        self.assertEqual(set(self.states().values()), {"done"})
+        self.assertEqual(self.left(), [])
 
-    def test_a_task_that_never_began(self):
+    def test_restarting_tubearchivist_empties_its_queue(self):
         self.due(self.A)
         self.ta.reindex_auto = False
         self.reindex.run_once()
         self.ta.restart()
-        self.ta.task_results.clear()                           # Redis emptied
+        self.ta.reindex_auto = True
+        self.download(self.B, self.now[0] - 6 * HOUR)
         self.later(600)
-        self.assertEqual(len(self.ta.reindexed), 1)
-        self.later(1300)
-        self.assertEqual(len(self.ta.reindexed), 2)
+        self.assertEqual(self.ta.reindexed[1], [self.B, self.A])
+        self.later(600)
+        self.assertEqual(self.left(), [])
 
-    def test_an_invalid_cookie(self):
-        self.due(self.A)
-        self.ta.cookie_valid = False
-        self.reindex.run_once()
-        self.later(600)
-        self.assertIn("cookie", self.reindex.hold()["why"])
-        self.assertEqual(len(self.ta.reindexed), 1)
-        self.ta.cookie_valid = True
-        self.later(3600)
-        self.later(600)
-        self.assertEqual(self.states(), {self.A: "done"})
-
-    def test_marked_as_removed_is_tried_again(self):
-        """Any error but bot detection makes TubeArchivist mark the video as removed."""
+    def test_marked_as_removed_stays_a_week(self):
         self.due(self.A)
         self.ta.reindex_stops = {self.A: "inactive"}
         self.reindex.run_once()
-        self.later(600)
-        self.assertEqual(self.states(), {self.A: "waiting"})
+        self.later(6 * 24 * HOUR)
+        self.assertEqual(self.left(), [self.A])
+        self.later(24 * HOUR)
+        self.assertEqual((self.left(), self.reindex.on_the_list()["done"]), ([], 0))
+
+    def test_marked_as_removed_by_mistake(self):
+        self.due(self.A)
+        self.ta.reindex_stops = {self.A: "inactive"}
+        self.reindex.run_once()
         self.ta.reindex_stops = {}
-        self.later(3601)
+        self.download(self.B, self.now[0] - 6 * HOUR)
         self.later(600)
-        self.assertEqual(self.states(), {self.A: "done"})
+        self.later(600)
+        self.assertEqual(self.left(), [])
         self.assertTrue(self.ta.videos[self.A]["active"])
 
-    def test_really_removed_is_given_up(self):
-        self.due(self.A)
-        self.ta.reindex_stops = {self.A: "inactive"}
-        for _ in range(6 * 24 * 3):
-            self.later(600)
-        self.assertEqual(self.states(), {self.A: "unreadable"})
-        self.assertEqual(len(self.ta.reindexed), 4)
-        self.assertEqual(sum(level == "warning" for level, _ in self.said), 1)
-
-    def test_many_removed_at_once_is_youtube_refusing(self):
-        ids = [f"r{n:010d}" for n in range(4)]
-        self.due(*ids)
-        self.ta.reindex_stops = dict.fromkeys(ids, "inactive")
-        self.reindex.run_once()
-        self.later(600)
-        self.assertIn("4 videos at once", self.reindex.hold()["why"])
-
-    def test_one_that_breaks_the_task_doesnt_stop_the_rest(self):
-        ids = [f"p{n:010d}" for n in range(4)]
-        self.due(*ids)
-        self.ta.reindex_stops = {ids[2]: "ffprobe error"}
-        for _ in range(6 * 24 * 3):
-            self.later(600)
-        self.assertEqual(self.states(), {ids[0]: "done", ids[1]: "done", ids[2]: "gave_up", ids[3]: "done"})
-
-    def test_deleted_meanwhile(self):
+    def test_deleted_from_tubearchivist(self):
         self.due(self.A)
         self.ta.reindex_auto = False
         self.reindex.run_once()
         del self.ta.videos[self.A]
         self.later(600)
-        self.assertEqual(self.states(), {self.A: "gone"})
+        self.assertEqual(self.left(), [])
 
-    def test_a_task_stuck_running_is_told_once(self):
-        self.due(self.A)
-        self.ta.reindex_auto = False
-        self.reindex.run_once()
-        for _ in range(30):
-            self.later(600)
-        self.assertEqual(sum("hasn't got any further" in text for _, text in self.said), 1)
-
-    def test_tubearchivists_own_reindex_goes_on_after_a_block(self):
-        self.reindex.set(None, None)
-        self.ta.reindex_queue = [self.A]
-        self.download(self.A, at(10, 1))
-        self.block()
-        self.reindex.heard({"type": "vpn_server_changed", "data": {"same_address": False}})
-        self.later(10)
-        self.assertEqual(self.ta.reindexed, [[]])
-        self.assertEqual(self.ta.reindex_queue, [])
-        self.later(600)
-        self.assertEqual(self.ta.reindexed, [[]])
+    def test_one_that_breaks_the_task_doesnt_keep_the_rest(self):
+        ids = [f"p{n:010d}" for n in range(4)]
+        self.reindex.set(None, "23:30")
+        for video_id in ids:
+            self.download(video_id, at(17, 20))
+        self.ta.reindex_stops = {ids[0]: "ffprobe error"}
+        for day in range(40):
+            self.now[0] = at(17, 23, 31) + day * 24 * HOUR
+            self.reindex.run_once()
+        self.assertEqual(self.left(), [ids[0]])
 
     def test_downloaded_again(self):
         self.due(self.A)
@@ -363,7 +308,15 @@ class AskedAgainTest(Fixture):
         self.reindex.run_once()
         self.assertEqual(self.asked(), [self.A, self.A])
 
-    def test_the_update_checks_what_was_asked_before(self):
+    def test_turned_off_the_list_is_emptied(self):
+        self.due(self.A)
+        self.ta.reindex_stops = {self.A: BOT}
+        self.reindex.run_once()
+        self.reindex.set(None, None)
+        self.assertEqual(self.left(), [])
+
+    def test_from_0_28(self):
+        """What was asked before was never checked: only what wasn't reindexed stays."""
         self.reindex.set(6, None)
         for video_id, reindexed in ((self.A, True), (self.B, False)):
             self.download(video_id, at(16, 1))
@@ -371,13 +324,25 @@ class AskedAgainTest(Fixture):
             if reindexed:
                 self.ta.videos[video_id]["vid_last_refresh"] = datetime.datetime.fromtimestamp(
                     at(16, 9), datetime.timezone.utc).isoformat()
-        self.db.execute("DELETE FROM meta WHERE key='reindex_checking'")
+        self.db.execute("DELETE FROM meta WHERE key='reindex_listed'")
         self.reindex.take_over()
         self.reindex.run_once()
-        self.assertEqual(self.states(), {self.A: "done", self.B: "asked"})
-        self.assertEqual(self.asked(), [self.B])
-        self.later(600)
-        self.assertEqual(self.states()[self.B], "done")
+        self.assertEqual((self.left(), self.asked()), ([self.B], []))
+
+    def test_from_0_29(self):
+        self.reindex.set(6, None)
+        self.db.execute("CREATE TABLE reindex_jobs (youtube_id TEXT PRIMARY KEY, state TEXT, refresh TEXT, "
+                        "tries INTEGER, asks INTEGER, asked REAL, task_id TEXT, next REAL, added REAL, updated REAL, "
+                        "note TEXT)")
+        for video_id, state, asks in ((self.A, "waiting", 2), (self.B, "done", 1), (self.C, "unreadable", 4)):
+            self.db.execute("INSERT INTO reindex_jobs(youtube_id, state, tries, asks, asked, next, added, updated) "
+                            "VALUES(?, ?, 0, ?, ?, 0, ?, 0)", (video_id, state, asks, self.now[0], self.now[0]))
+        self.db.set_meta("reindex_hold", "{}")
+        self.db.execute("DELETE FROM meta WHERE key='reindex_listed'")
+        self.reindex.take_over()
+        self.assertEqual(self.left(), [self.A])
+        self.assertIsNone(self.db.get_meta("reindex_hold"))
+        self.reindex.take_over()
 
 
 class PageTest(Fixture):
@@ -409,14 +374,11 @@ class PageTest(Fixture):
             self.assertIn("<h2>Reindex new downloads</h2>", page)
             self.assertIn('name="daily_at" value="22:15"', page)
             now = time.time()
-            self.db.execute("INSERT INTO reindex_jobs(youtube_id, state, tries, asks, next, added, updated, note) "
-                            "VALUES('aaaaaaaaaaa', 'waiting', 0, 1, ?, ?, ?, 'stopped <by> YouTube')", (now, now, now))
-            self.reindex.clock = time.time
-            self.reindex.blocked(now, "YouTube blocked TubeArchivist")
+            self.db.execute("INSERT INTO reindex_list(youtube_id, asks, asked, added) VALUES('aaaaaaaaaaa', 1, ?, ?)",
+                            (now, now))
             _, _, page = browser.get("/settings")
-            self.assertIn("1 waiting to be asked", page)
-            self.assertIn("YouTube blocked TubeArchivist: asking again", page)
-            self.assertIn("stopped &lt;by&gt; YouTube (will be asked again)", page)
+            self.assertIn("Still on the list: <b>1</b>", page)
+            self.assertIn("<li>aaaaaaaaaaa (asked just now)</li>", page)
         finally:
             watcher.stop()
             server.shutdown()
