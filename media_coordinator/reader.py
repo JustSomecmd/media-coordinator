@@ -3,7 +3,8 @@
 It runs behind its own VPN exit and holds no key to TubeArchivist, Jellyfin or the archiver. It
 asks the coordinator for the next due feed, reads it from YouTube, and reports what it found. The
 coordinator keeps every feed's schedule, health and ETag, and decides what's new. Since 0.26.0 it
-also reads channels' own pages, for their subscriber counts, when the coordinator asks.
+also reads channels' own pages, for their subscriber counts, when the coordinator asks, and since
+0.31.0 asks YouTube whether a video TubeArchivist marks as removed is.
 
 Its one credential is a "feeds" token, got by pairing (see devices.py) and kept in its data
 folder, or given as FEEDS_TOKEN.
@@ -79,12 +80,17 @@ class CoordinatorClient:
         return self._call("GET", f"/api/feeds/pair/{request}")
 
     def next_job(self, token: str, wait: float) -> dict | None:
-        """{"feed": ...} to read, or (0.26.0) {"channel": ...} whose page to read."""
-        status, data = self._call("GET", f"/api/feeds/next?wait={int(wait)}&channels=yes", token=token)
+        """{"feed": ...} to read, (0.26.0) {"channel": ...} whose page to read, or (0.31.0) {"video": ...}
+        to ask YouTube about."""
+        status, data = self._call("GET", f"/api/feeds/next?wait={int(wait)}&channels=yes&videos=yes", token=token)
         return data if status == 200 and isinstance(data, dict) else None
 
     def report_channel(self, token: str, result: dict) -> bool:
         _, data = self._call("POST", "/api/feeds/channel", result, token=token)
+        return bool((data or {}).get("kept"))
+
+    def report_video(self, token: str, result: dict) -> bool:
+        _, data = self._call("POST", "/api/feeds/video", result, token=token)
         return bool((data or {}).get("kept"))
 
     def report(self, token: str, result: dict) -> int:
@@ -116,6 +122,7 @@ class FeedReader:
         self.stopping = threading.Event()
         self._last_youtube = 0.0
         self._down_since: float | None = None
+        self._visitors: dict = {}          # YouTube's visitor IDs, while they work
 
     # -- the token ---------------------------------------------------------------------------
 
@@ -209,13 +216,33 @@ class FeedReader:
             return {"channel_id": job["channel_id"], "status": "error", "error": str(err)}
         return {"channel_id": job["channel_id"], "status": "ok", "error": None, **found}
 
+    def check_video(self, job: dict) -> dict:
+        """(0.31.0) Whether a video is still on YouTube: what POST /api/feeds/video takes."""
+        def gap():
+            self.wait_gap()
+            self._last_youtube = time.monotonic()
+        result = {"video_id": job["video_id"], "status": "error", "error": None}
+        try:
+            verdict, words = youtube.fetch_video(self.cfg.feed_base, job["video_id"], self._visitors, gap)
+        except youtube.FeedError as err:
+            self._visitors.clear()
+            return {**result, "error": str(err)}
+        if verdict == "refused":
+            return {**result, "error": f"YouTube turned the feed reader away: {words}"}
+        return {**result, "status": "ok", "verdict": verdict, "words": words}
+
     def read_one(self, wait: float = LONG_POLL) -> bool:
-        """Ask for the next feed (or channel), read it and report it. False when none was due."""
+        """Ask for the next feed (or channel, or video), read it and report it. False when none was due."""
         job = self.client.next_job(self.token, wait) or {}
         if job.get("channel"):
             result = self.read_channel(job["channel"])
             self.client.report_channel(self.token, result)
             log.debug("%s's page: %s", result["channel_id"], result["error"] or "read")
+            return True
+        if job.get("video"):
+            result = self.check_video(job["video"])
+            self.client.report_video(self.token, result)
+            log.debug("%s on YouTube: %s", result["video_id"], result["error"] or result["verdict"])
             return True
         feed = job.get("feed")
         if not feed:

@@ -207,6 +207,16 @@ class Reindexer(threading.Thread):
             new += 1
         return new
 
+    def add(self, youtube_id: str, refresh: str | None) -> None:
+        """(0.31.0) A video TubeArchivist marks as removed that's on YouTube after all: a reindex that works
+        takes the mark off. It goes along with the next one, and doesn't start one."""
+        settings = self.settings()
+        if settings["after_hours"] or settings["daily_at"]:
+            self.db.execute("INSERT INTO reindex_list(youtube_id, refresh, asks, added) VALUES(?, ?, 1, ?) "
+                            "ON CONFLICT(youtube_id) DO UPDATE SET refresh=excluded.refresh, asks=1, asked=NULL, "
+                            "added=excluded.added, done=NULL WHERE done IS NOT NULL",
+                            (youtube_id, refresh, self.clock()))
+
     def check(self) -> None:
         """Takes off the list what TubeArchivist has reindexed since it went on, or doesn't have any more."""
         now = self.clock()
@@ -234,7 +244,7 @@ class Reindexer(threading.Thread):
         if left and any(task.get("name") == "check_reindex" and task.get("status") == "PENDING"
                         for task in self.ta.task_results()):
             # Still at it: asked for again, the one being read now would be reindexed twice.
-            left = [row for row in left if now - row["asked"] >= STILL_RUNNING]
+            left = [row for row in left if now - (row["asked"] or 0) >= STILL_RUNNING]
         before = [row["youtube_id"] for row in left]
         random.shuffle(before)   # one that breaks TubeArchivist's task mustn't always come before the same others
         ids = new + before

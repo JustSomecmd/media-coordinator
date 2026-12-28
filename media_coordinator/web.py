@@ -245,6 +245,7 @@ class Services:
         self.vpn = None      # VpnSwitcher (0.21.0)
         self.playlists = None   # Playlists (0.24.0)
         self.on_youtube = None  # YouTubeChannels (0.26.0)
+        self.removed_checks = None  # RemovedChecks (0.31.0)
         self.topics = None      # Topics (0.27.0)
         self.search = None      # Search (0.28.0)
         self.client_configs = None   # ClientConfigs (0.28.0)
@@ -273,6 +274,8 @@ class Services:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes", "channel_videos"]
+                if self.removed_checks is not None:
+                    extra += ["removed_checked"]
                 if self.on_youtube is not None:
                     extra += ["youtube_channels"]
             if self.seen is not None:
@@ -1042,6 +1045,27 @@ class Page:
                 "<form method=\"post\" action=\"settings/account/playlists\"><button class=\"quiet\">Read "
                 "Jellyfin's playlist places now</button></form></div>")
 
+    def removed_line(self, now: float) -> str:
+        """(0.31.0) What YouTube said of the videos TubeArchivist marks as removed."""
+        found = self.services.removed_checks.summary()
+        if not found["marked"]:
+            return ""
+        counts = found["counts"]
+        said = [text for text in (
+            f"{counts.get('removed', 0) + counts.get('account_terminated', 0)} gone",
+            f"{counts.get('private', 0)} private" if counts.get("private") else "",
+            f"{counts.get('members_only', 0)} for members only" if counts.get("members_only") else "",
+            f"{found['available']} still there, so not on the apps' list" if found["available"] else "",
+            f"{found['checking']} still to be checked" if found["checking"] else "") if text]
+        line = f"<br>By the coordinator's own check: {', '.join(said)}."
+        last = found["last"] or {}
+        if last.get("error"):
+            again = f" Tried again {until_span(found['retry_at'], now)}." if found["retry_at"] else ""
+            line += f" <span class=\"bad\">{esc(last['error'])} ({esc(ago(last['at'], now))}).{again}</span>"
+        elif found["checking"] and now - (last.get("at") or 0) > 1800:
+            line += " The feed reader does the checking, from version 0.31.0."
+        return line
+
     def lists_panel(self) -> str:
         lists = self.services.lists
         if lists is None:
@@ -1056,11 +1080,13 @@ class Page:
         if state["reading"]:
             removed = "<span class=\"ok\">reading now…</span>"
         elif read:
-            removed = f"{plural(count, 'video')}, read whole {esc(ago(float(read), now))}"
+            removed = f"{plural(count, 'video')} marked so in TubeArchivist, read whole {esc(ago(float(read), now))}"
         else:
             removed = "not read yet"
         if state["error"]:
             removed += f" <span class=\"bad\">{esc(state['error'])}</span>"
+        if self.services.removed_checks is not None:
+            removed += self.removed_line(now)
         wl = lists.watch_later()
         if wl["checked"] is None:
             later = "not read yet"
@@ -1096,8 +1122,14 @@ class Page:
                 f"<li><b>Watch Later:</b> {later}</li>"
                 f"<li><b>Channel sizes:</b> {sizes}</li>{topics}</ul>"
                 "<form method=\"post\" action=\"settings/lists\"><button class=\"quiet\">Read them again"
-                "</button></form><p class=\"hint\">Removed from YouTube is checked against TubeArchivist's "
-                "stats every 15 minutes and read whole when they change, and once a day. Watch Later is read "
+                "</button></form>"
+                + ("<form method=\"post\" action=\"settings/lists\"><input type=\"hidden\" name=\"check\" value=\"1\">"
+                   "<button class=\"quiet\">Check every removed video on YouTube again</button></form>"
+                   if self.services.removed_checks is not None else "")
+                + "<p class=\"hint\">TubeArchivist marks a video as removed after almost any error from YouTube, so the "
+                "feed reader asks YouTube itself, and again a day later. The apps' list, and the notification, have "
+                "only what can't be watched there any more, private and members-only videos too. TubeArchivist's "
+                "marks are looked at every 15 minutes, and read whole when they change and once a day. Watch Later is read "
                 "every minute while an app holds the stream, else every 10 minutes. Channel sizes are read whole every "
                 "6 hours and 10 minutes after a download.</p></div>")
 
@@ -2132,6 +2164,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         elif what == "lists":
             if services.lists is None:
                 flash = ("bad", "The lists aren't kept.")
+            elif form.get("check") and services.removed_checks is not None:
+                count = services.removed_checks.check_all()
+                flash = ("ok", f"Checking {plural(count, 'video')} on YouTube again, two or so a minute. What's on the "
+                               "apps' list stays there meanwhile.")
             else:
                 services.lists.read_again()
                 flash = ("ok", "Reading Removed from YouTube, Watch Later and the channel sizes again; a big library takes a few minutes.")

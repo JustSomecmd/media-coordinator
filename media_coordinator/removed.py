@@ -1,0 +1,191 @@
+"""Whether a video TubeArchivist marks as removed from YouTube is (0.31.0, the user, 2026-12-28).
+
+TubeArchivist marks a video `active: false` after any error from YouTube but bot detection, a "try
+again later" too. So the coordinator finds out for itself: the feed reader asks YouTube's internal
+API about each (`youtube.fetch_video()`), through its own way out, and only a video that can't be
+watched there is on the list the apps get and in the notifications.
+
+- **The first time,** every video marked so is checked; after that each new one. None is on the list,
+  or told of, before its first answer.
+- **Listed at once,** with a reason: `removed`, `account_terminated`, `private` or `members_only`. It's
+  asked again a day later, and taken off the list if it's there after all.
+- **There after all:** it goes on the list of videos to reindex, as only a reindex that works takes
+  TubeArchivist's mark off. While the mark stays it's asked about again every week.
+- **No answer** (bot detection, too many requests, words it doesn't know) decides nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+
+from . import youtube
+from .events import iso
+
+log = logging.getLogger("media_coordinator")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS removed_checks (
+    youtube_id TEXT PRIMARY KEY,   -- every video in removed_videos
+    verdict TEXT,                  -- one of LISTED or available; NULL before the first answer
+    words TEXT,                    -- YouTube's own
+    checked REAL,                  -- the last answer
+    since REAL,                    -- on the list from then
+    next REAL,                     -- asked again from then; NULL for not again
+    again INTEGER NOT NULL,        -- asked a second time since it was listed
+    quiet INTEGER NOT NULL,        -- marked before the coordinator checked, so not news
+    told INTEGER NOT NULL
+);
+"""
+
+LISTED = ("removed", "account_terminated", "private", "members_only")
+AGAIN_AFTER = 24 * 3600.0
+THERE_EVERY = 7 * 24 * 3600.0
+UNDECIDED = 6 * 3600.0
+GAP = 15.0                 # the least time between two
+LEASE = 180.0
+RETRY = 3600.0             # when YouTube refuses the feed reader; doubled each time, up to RETRY_MOST
+RETRY_MOST = 12 * 3600.0
+IN_LIST = "c.verdict IN ('removed', 'account_terminated', 'private', 'members_only')"
+
+
+class RemovedChecks:
+    def __init__(self, db, events=None, say=None, clock=time.time):
+        self.db = db
+        self.events = events
+        self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
+        self.clock = clock
+        self.reindex = lambda youtube_id, refresh: None
+        self.lock = threading.Lock()
+        self.job: tuple[float, str] | None = None
+        self.last_job = 0.0
+        self.errors = 0
+        self.retry_at = 0.0
+        db.connect().executescript(SCHEMA)
+
+    def follow(self, youtube_ids: list[str], quiet: bool) -> None:
+        """The videos TubeArchivist marks as removed now. `quiet`: they were so before, so no news."""
+        now = self.clock()
+        held = {row["youtube_id"] for row in self.db.all("SELECT youtube_id FROM removed_checks")}
+        conn = self.db.connect()
+        conn.execute("BEGIN")
+        try:
+            conn.executemany("DELETE FROM removed_checks WHERE youtube_id=?",
+                             [(i,) for i in held - set(youtube_ids)])
+            conn.executemany("INSERT INTO removed_checks(youtube_id, next, again, quiet, told) VALUES(?, ?, 0, ?, 0)",
+                             [(i, now, int(quiet)) for i in dict.fromkeys(youtube_ids) if i not in held])
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def check_all(self) -> int:
+        """Every one again, listed or not, starting with the feed reader's next question."""
+        with self.lock:
+            self.errors, self.retry_at, self.job = 0, 0.0, None
+            return self.db.execute("UPDATE removed_checks SET next=?, again=0", (self.clock(),)).rowcount
+
+    # -- the feed reader's calls -------------------------------------------------------------
+
+    def claim(self) -> dict | None:
+        """The next video to ask YouTube about: new ones first, then those never asked about."""
+        with self.lock:
+            now = self.clock()
+            if now < self.retry_at or now - self.last_job < GAP or (self.job and now - self.job[0] < LEASE):
+                return None
+            for row in self.db.all("SELECT youtube_id FROM removed_checks WHERE next <= ? "
+                                   "ORDER BY verdict IS NOT NULL, quiet, next, youtube_id", (now,)):
+                if youtube.VIDEO_ID.fullmatch(row["youtube_id"]):
+                    self.job, self.last_job = (now, row["youtube_id"]), now
+                    return {"video_id": row["youtube_id"]}
+        return None
+
+    def report(self, report: dict) -> bool:
+        """What YouTube said. Returns whether it was kept (only the video handed out is)."""
+        tell = None
+        with self.lock:
+            if self.job is None or report.get("video_id") != self.job[1]:
+                return False
+            youtube_id, self.job = self.job[1], None
+            now = self.clock()
+            words = report.get("words") if isinstance(report.get("words"), str) else ""
+            words = " ".join(words.split())[:300] or None
+            before = self.last() or {}
+            if report.get("status") != "ok":
+                error = str(report.get("error") or "the check failed")[:300]
+                self.retry_at = now + min(RETRY * 2 ** min(self.errors, 10), RETRY_MOST)
+                self.errors += 1
+                self.db.set_meta("removed_checks_last", json.dumps({"at": now, "error": error}))
+                if before.get("error") != error:
+                    self.say("warning", f"Checking videos removed from YouTube: {error}")
+                return False
+            self.errors = 0
+            self.db.set_meta("removed_checks_last", json.dumps({"at": now, "error": None}))
+            row = self.db.one("SELECT * FROM removed_checks WHERE youtube_id=?", (youtube_id,))
+            if row is None:              # TubeArchivist took its mark off meanwhile
+                return False
+            verdict = report.get("verdict")
+            if verdict in LISTED:
+                listed = row["verdict"] in LISTED
+                second = listed and now - (row["since"] or now) >= AGAIN_AFTER / 2
+                self.db.execute(
+                    "UPDATE removed_checks SET verdict=?, words=?, checked=?, since=?, next=?, again=?, told=1 "
+                    "WHERE youtube_id=?",
+                    (verdict, words, now, row["since"] if listed else now,
+                     None if second else now + AGAIN_AFTER, int(second), youtube_id))
+                if not row["told"] and not row["quiet"]:
+                    tell = (youtube_id, verdict, words)
+            elif verdict == "available":
+                if row["verdict"] != "available":
+                    log.info("%s is marked as removed in TubeArchivist, but it's on YouTube", youtube_id)
+                self.db.execute(
+                    "UPDATE removed_checks SET verdict='available', words=?, checked=?, since=NULL, next=?, again=0, "
+                    "quiet=0, told=0 WHERE youtube_id=?", (words, now, now + THERE_EVERY, youtube_id))
+                self.reindex(youtube_id, self._video(youtube_id).get("vid_last_refresh"))
+            else:
+                self.db.execute("UPDATE removed_checks SET next=?, words=COALESCE(words, ?) WHERE youtube_id=?",
+                                (now + UNDECIDED, words, youtube_id))
+                log.info("YouTube's answer about %s decides nothing: %s", youtube_id, words)
+        if tell:
+            self.tell(*tell)
+        return True
+
+    def _video(self, youtube_id: str) -> dict:
+        row = self.db.one("SELECT video FROM removed_videos WHERE youtube_id=?", (youtube_id,))
+        return json.loads(row["video"]) if row else {}
+
+    def tell(self, youtube_id: str, reason: str, words: str | None) -> None:
+        video = self._video(youtube_id)
+        channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
+        what = {"private": "Private on YouTube now", "members_only": "For members only on YouTube now"}.get(
+            reason, "Removed from YouTube")
+        self.say("info", f"{what}: {video.get('title') or youtube_id}")
+        if self.events is not None:
+            self.events.add("video_removed", {
+                "youtube_id": youtube_id, "title": video.get("title"), "channel_id": channel.get("channel_id"),
+                "channel": channel.get("channel_name"), "published": video.get("published"),
+                "reason": reason, "words": words})
+
+    # -- for the apps and the page -------------------------------------------------------------
+
+    @staticmethod
+    def details(row) -> dict:
+        """What each video of GET /api/removed has as `unavailable` (contract v0.24)."""
+        return {"reason": row["verdict"], "words": row["words"], "since": iso(row["listed_since"]),
+                "checked": iso(row["checked"])}
+
+    def last(self) -> dict | None:
+        try:
+            return json.loads(self.db.get_meta("removed_checks_last") or "null")
+        except ValueError:
+            return None
+
+    def summary(self) -> dict:
+        counts = {row["verdict"]: row["n"] for row in self.db.all(
+            "SELECT verdict, COUNT(*) AS n FROM removed_checks GROUP BY verdict")}
+        return {"marked": sum(counts.values()), "checking": counts.get(None, 0),
+                "available": counts.get("available", 0), "listed": sum(counts.get(v, 0) for v in LISTED),
+                "counts": counts, "last": self.last(),
+                "retry_at": self.retry_at if self.retry_at > self.clock() else None}

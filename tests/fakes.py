@@ -511,12 +511,30 @@ class FakeTA:
         return 404, {"error": "not found"}
 
 
+# A video's playabilityStatus, recorded (NewPipeExtractor's youtubestreamextractordefault/notavailable).
+GONE = {"status": "ERROR", "reason": "This video is unavailable"}
+PRIVATE = {"status": "LOGIN_REQUIRED", "reason": "Please sign in",
+           "messages": ["This is a private video. Please sign in to verify that you may see it."]}
+MEMBERS = {"status": "UNPLAYABLE", "details": True,
+           "reason": "This video is available to this channel's members on level: Magnificent Members (or any higher "
+                     "level). Join this YouTube channel from your computer or mobile app."}
+PREMIUM = {"status": "UNPLAYABLE", "reason": "This video is only available to Music Premium members", "details": True}
+FOR_KIDS = {"status": "UNPLAYABLE", "reason": "This video is not available", "details": True}
+# By yt-dlp's and NewPipeExtractor's code, not recorded.
+BOT = {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you\u2019re not a bot"}
+THERE = {"status": "OK"}
+
+
 class FakeYouTube:
     def __init__(self):
         self.feeds: dict[str, tuple[int, bytes]] = {}   # "channel_id=UC..." or "playlist_id=UULF..." -> answer
         # Channel ID -> what its page shows: {"subscribers": "2.51M", "videos": "117"} (either may be
         # left out) with "about", {"gone": "YouTube's words"}, or {"status": 429}.
         self.channels: dict[str, dict] = {}
+        # (0.31.0) Video ID -> its playabilityStatus, for both clients or as {"VISIONOS": ..., "WEB": ...};
+        # one that isn't here doesn't exist.
+        self.videos: dict[str, dict] = {}
+        self.players: list[tuple[str, str]] = []        # (client, video ID) of what was asked of /player
         self.browses: list[dict] = []                   # the bodies of what was asked of /youtubei/v1/browse
         self.requests: list[str] = []
         self.server: _Server | None = None
@@ -531,8 +549,15 @@ class FakeYouTube:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
                 fake.requests.append(self.path)
-                fake.browses.append(body)
-                status, answer = fake.browse(body) if urlparse(self.path).path == "/youtubei/v1/browse" else (404, {})
+                call = urlparse(self.path).path.removeprefix("/youtubei/v1/")
+                if call == "player":
+                    status, answer = fake.player(body)
+                elif call == "visitor_id":
+                    client = body["context"]["client"]["clientName"]
+                    status, answer = 200, {"responseContext": {"visitorData": f"visitor-{client}"}}
+                else:
+                    fake.browses.append(body)
+                    status, answer = fake.browse(body) if call == "browse" else (404, {})
                 data = gzip.compress(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=UTF-8")
@@ -610,6 +635,22 @@ class FakeYouTube:
                     "description": {"content": "5 videos"},
                     "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {
                         "showEngagementPanelEndpoint": {"continuationEndpoint": token}}}}}}}}}}}}
+
+    def player(self, body: dict) -> tuple[int, dict]:
+        """As YouTube answers, by the answers recorded in NewPipeExtractor's tests (December 2026): 200 for a
+        video that's gone too, and `videoDetails` only for one that exists."""
+        client, video_id = body["context"]["client"], body["videoId"]
+        name = client["clientName"]
+        assert client.get("visitorData") == f"visitor-{name}", "asked without a visitor's ID"
+        self.players.append((name, video_id))
+        play = self.videos.get(video_id, GONE)
+        play = play.get(name, GONE) if "status" not in play else play
+        if isinstance(play["status"], int):
+            return play["status"], {"error": {"code": play["status"]}}
+        answer = {"responseContext": {}, "playabilityStatus": {k: v for k, v in play.items() if k != "details"}}
+        if play.get("details", play["status"] == "OK"):
+            answer["videoDetails"] = {"videoId": video_id}
+        return 200, answer
 
     def set_feed(self, channel_id: str, kind: str, entries: list[tuple[str, str, str]], status: int = 200) -> None:
         prefixes = {"videos": "UULF", "shorts": "UUSH", "streams": "UULV"}

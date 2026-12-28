@@ -30,7 +30,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.23"
+CONTRACT = "0.24"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -192,6 +192,9 @@ class ApiMixin:
         elif path == "/api/feeds/channel":
             if self.api_device("feeds") is not None:
                 self.api_channel_read()
+        elif path == "/api/feeds/video":
+            if self.api_device("feeds") is not None:
+                self.api_video_check()
         elif path == "/api/push/test":
             self.api_push("TEST")
         elif path in ("/api/watch-later/changed", "/api/channels/changed"):
@@ -1014,6 +1017,12 @@ class ApiMixin:
             wait = min(max(float(query.get("wait") or 0), 0.0), 30.0)
         except ValueError:
             wait = 0.0
+        checks = self.page.services.removed_checks
+        if checks is not None and query.get("videos") == "yes":         # (0.31.0)
+            video = checks.claim()
+            if video is not None:
+                self.api_json(200, {"video": video})
+                return
         on_youtube = self.page.services.on_youtube
         if on_youtube is not None and query.get("channels") == "yes":   # (0.26.0)
             channel = on_youtube.claim()
@@ -1036,6 +1045,17 @@ class ApiMixin:
             self.api_error(400, "bad_request", "Expected what a channel's page gave (see the contract)")
         else:
             self.api_json(200, {"kept": on_youtube.report(report)})
+
+    def api_video_check(self) -> None:
+        """(0.31.0) What YouTube told the feed reader about a video."""
+        report = self.read_json()
+        checks = self.page.services.removed_checks
+        if checks is None:
+            self.api_error(404, "not_found", "No such endpoint")
+        elif not isinstance(report, dict) or report.get("status") not in ("ok", "error"):
+            self.api_error(400, "bad_request", "Expected what YouTube said of a video (see the contract)")
+        else:
+            self.api_json(200, {"kept": checks.report(report)})
 
     def api_read(self) -> None:
         report = self.read_json()

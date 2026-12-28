@@ -36,6 +36,7 @@ from datetime import datetime
 from .activity import NO_ACTIVITY
 from .events import Events, iso
 from .playlists import slim
+from .removed import IN_LIST
 from .ta import TAError
 
 log = logging.getLogger("media_coordinator")
@@ -157,6 +158,7 @@ class Lists(threading.Thread):
         self.clock = clock
         self.say = say or (lambda level, text: getattr(log, level, log.info)(text))
         self.streams_open = lambda: 0        # set once the web server exists
+        self.checks = None              # (0.31.0) RemovedChecks: which of the marked videos are gone
         self.on_youtube = None          # what channels' own pages say, by channel (youtube_channels, 0.26.0)
         # (0.27.0) the topics: each channel's place for the sizes, and word of what changed
         self.topics_of = None
@@ -502,28 +504,38 @@ class Lists(threading.Thread):
             conn.execute("ROLLBACK")
             raise
         self.db.set_meta("removed_read", str(stamp))
-        if not first:
+        if self.checks is not None:     # told of once YouTube has said so
+            self.checks.follow([v["youtube_id"] for v in videos if v.get("youtube_id")], quiet=first)
+        elif not first:
             for video in added:
                 channel_id, channel_name = _channel(video)
                 self.events.add("video_removed", {
                     "youtube_id": video["youtube_id"], "title": video.get("title"), "channel_id": channel_id,
                     "channel": channel_name, "published": video.get("published")})
         if added or len(before) != len(videos):
-            self.say("info", f"Removed from YouTube: {len(videos)} video{'' if len(videos) == 1 else 's'}"
+            self.say("info", f"Marked as removed from YouTube in TubeArchivist: {len(videos)} "
+                             f"video{'' if len(videos) == 1 else 's'}"
                              + (f", {len(added)} new" if added and not first else ""))
         return len(added)
 
     def removed_page(self, page: int = 1, size: int = REMOVED_PAGE) -> dict:
         size = min(max(size, 1), REMOVED_PAGE_MAX)
         page = max(page, 1)
-        total = (self.db.one("SELECT COUNT(*) AS n FROM removed_videos") or {"n": 0})["n"]
-        rows = self.db.all("SELECT * FROM removed_videos ORDER BY published DESC, youtube_id LIMIT ? OFFSET ?",
+        # (0.31.0) Only what YouTube doesn't show any more, by the coordinator's own check.
+        table = "removed_videos v" if self.checks is None else \
+            f"removed_videos v JOIN removed_checks c ON c.youtube_id=v.youtube_id AND {IN_LIST}"
+        total = (self.db.one(f"SELECT COUNT(*) AS n FROM {table}") or {"n": 0})["n"]
+        kept = "" if self.checks is None else ", c.verdict, c.words, c.since AS listed_since, c.checked"
+        rows = self.db.all(f"SELECT v.youtube_id, v.video, v.seen{kept} FROM {table} ORDER BY v.published DESC, v.youtube_id LIMIT ? OFFSET ?",
                            (size, (page - 1) * size))
         videos = [self.fresh(row) for row in rows]
+        if self.checks is not None:
+            videos = [{**video, "unavailable": self.checks.details(row)} for video, row in zip(videos, rows)]
         read = self.db.get_meta("removed_read")
         pages = -(-total // size) if total else 0
         return {"videos": videos, "total": total, "page": page, "page_size": size,
-                "more": page < pages, "indexed": iso(float(read)) if read else None}
+                "more": page < pages, "indexed": iso(float(read)) if read else None,
+                **({"checking": self.checks.summary()["checking"]} if self.checks is not None else {})}
 
     def fresh(self, row) -> dict:
         """The kept video, with the coordinator's own place and mark when they're newer than the read."""

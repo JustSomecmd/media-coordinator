@@ -15,12 +15,16 @@ it (0.26.0): `POST /youtubei/v1/browse` with the channel's ID, which needs no ke
 It isn't documented, so its answer can change; `parse_channel()` goes by the words of the numbers
 ("2.51M subscribers") rather than only by where they stand. Its shape follows yt-dlp, Invidious,
 YouTube.js and the answers recorded in NewPipeExtractor's tests in October 2026.
+
+Whether a video is still there (0.31.0) is asked the same way, `POST /youtubei/v1/player`: the answer
+is 200 for a video that's gone too, with the reason in its `playabilityStatus`. See `parse_video()`.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import secrets
 import socket
 import zlib
 from dataclasses import dataclass
@@ -50,6 +54,12 @@ USER_AGENT = f"Mozilla/5.0 (compatible; ta-feedwatch/{VERSION})"
 WEB_CLIENT = {"clientName": "WEB", "clientVersion": "2.20261019.01.00", "hl": "en", "gl": "US",
               "platform": "DESKTOP", "utcOffsetMinutes": 0}
 WEB_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+# YouTube's app for the Vision Pro, as NewPipe and yt-dlp ask about a video: it needs no proof of being
+# a browser, which the web client is often asked for. Versions from NewPipeExtractor, December 2026.
+VISION_CLIENT = {"clientName": "VISIONOS", "clientVersion": "1.04", "clientScreen": "WATCH", "platform": "MOBILE",
+                 "deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS",
+                 "osVersion": "26.6.0.23O770", "hl": "en", "gl": "US", "utcOffsetMinutes": 0}
+VISION_AGENT = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
 VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
 MAX_PAGE = 8 * 1024 * 1024
 COUNT = r"(no|[\d.,]+)\s*(k|m|b|thousand|million|billion)?\s+"
@@ -153,30 +163,37 @@ def fetch_feed(url: str, etag: str | None = None, last_modified: str | None = No
 # -- a channel's own page -------------------------------------------------------------------------
 
 def _browse(base: str, body: dict, visitor: str | None = None, timeout: float = 20) -> dict:
-    client = {**WEB_CLIENT, **({"visitorData": visitor} if visitor else {})}
-    request = Request(f"{base}/youtubei/v1/browse?prettyPrint=false", method="POST",
-                      data=json.dumps({"context": {"client": client}, **body}).encode(), headers={
-                          "Content-Type": "application/json", "Accept": "application/json",
-                          "Accept-Encoding": "gzip", "User-Agent": WEB_AGENT, "Origin": base, "Referer": base + "/",
-                          "X-YouTube-Client-Name": "1", "X-YouTube-Client-Version": WEB_CLIENT["clientVersion"],
-                          "Cookie": "SOCS=CAI"})
+    return _ask(base, "browse", body, WEB_CLIENT, visitor, timeout, "a channel's page")
+
+
+def _ask(base: str, call: str, body: dict, client: dict, visitor: str | None, timeout: float, what: str) -> dict:
+    """One question to YouTube's internal API, as youtube.com or one of its apps asks it."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "gzip"}
+    if client is WEB_CLIENT:
+        headers |= {"User-Agent": WEB_AGENT, "Origin": base, "Referer": base + "/", "X-YouTube-Client-Name": "1",
+                    "X-YouTube-Client-Version": WEB_CLIENT["clientVersion"], "Cookie": "SOCS=CAI"}
+    else:
+        headers |= {"User-Agent": VISION_AGENT, "X-Goog-Api-Format-Version": "2"}
+    client = {**client, **({"visitorData": visitor} if visitor else {})}
+    request = Request(f"{base}/youtubei/v1/{call}?prettyPrint=false", method="POST",
+                      data=json.dumps({"context": {"client": client}, **body}).encode(), headers=headers)
     try:
         with urlopen(request, timeout=timeout) as response:
             data = response.read(MAX_PAGE + 1)
             if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
                 data = zlib.decompressobj(31).decompress(data, MAX_PAGE + 1)
     except HTTPError as err:
-        raise FeedError(f"YouTube answered {err.code} for a channel's page", err.code) from err
+        raise FeedError(f"YouTube answered {err.code} for {what}", err.code) from err
     except (URLError, socket.timeout, ConnectionError, OSError, zlib.error) as err:
         raise FeedError(f"YouTube can't be reached: {getattr(err, 'reason', err)}") from err
     if len(data) > MAX_PAGE:
-        raise FeedError("the channel's page is larger than one should be")
+        raise FeedError(f"YouTube's answer for {what} is larger than one should be")
     try:
         answer = json.loads(data)
     except ValueError as err:
-        raise FeedError("YouTube answered with something other than a channel's page") from err
+        raise FeedError(f"YouTube answered with something other than {what}") from err
     if not isinstance(answer, dict):
-        raise FeedError("YouTube answered with something other than a channel's page")
+        raise FeedError(f"YouTube answered with something other than {what}")
     return answer
 
 
@@ -298,3 +315,85 @@ def fetch_channel(base: str, channel_id: str, about: bool = False, gap=lambda: N
         except FeedError:
             pass                                     # the count is what matters; asked again next time
     return found
+
+
+# -- whether a video is still there ---------------------------------------------------------------
+
+REFUSED = ("not a bot", "try again", "unusual traffic")
+IS_GONE = re.compile(r"unavailable|no longer|removed|deleted|n[o']t available|doesn't exist|does not exist")
+
+
+def parse_video(answer: dict, video_id: str) -> tuple[str, str]:
+    """What the player's answer says of a video, and YouTube's words for it.
+
+    `available`, or why it can't be watched: `removed`, `account_terminated`, `private`, `members_only`.
+    `refused` when YouTube turns the asker away, and `unknown` for anything else. A video that's blocked in
+    a country, sold or for some ages is `available`: it's still on YouTube.
+
+    The status alone doesn't tell: a private video and bot detection are both LOGIN_REQUIRED. So it goes
+    by the words, as NewPipeExtractor's checkPlayabilityStatus() and yt-dlp do. NewPipeExtractor's tests
+    have the answers for a private video, one for members and one that doesn't exist."""
+    play = answer.get("playabilityStatus")
+    if not isinstance(play, dict):
+        return "unknown", "no playabilityStatus"
+    status = str(play.get("status") or "")
+    screen = play.get("errorScreen") if isinstance(play.get("errorScreen"), dict) else {}
+    shown = _dig(screen, "playerErrorMessageRenderer") or {}
+    panel = _dig(screen, "playerInterstitialRenderer", "content", "interstitialViewModel") or {}
+    parts = [str(play.get("reason") or ""), *[m for m in play.get("messages") or [] if isinstance(m, str)],
+             _text(shown.get("reason")), _text(shown.get("subreason")),
+             _text(panel.get("title")), _text(panel.get("description"))]
+    parts = list(dict.fromkeys(" ".join(p.split()) for p in parts if p and p.strip()))
+    words = " ".join(p if p[-1] in ".!?" else p + "." for p in parts)[:300]
+    said = words.lower().replace("\u2019", "'")
+    about = _dig(answer, "videoDetails", "videoId")
+    if any(text in said for text in REFUSED) or "playerCaptchaViewModel" in screen:
+        return "refused", words
+    if about and about != video_id:              # what YouTube answers some it blocks
+        return "refused", f"YouTube answered about another video ({str(about)[:20]})"
+    if status in ("OK", "LIVE_STREAM_OFFLINE", "AGE_CHECK_REQUIRED", "AGE_VERIFICATION_REQUIRED"):
+        return "available", words
+    if "private" in said:
+        return "private", words
+    if "members" in said and "music premium" not in said:
+        return "members_only", words
+    if status == "LOGIN_REQUIRED":
+        return ("available" if "your age" in said or "inappropriate" in said or "age-restricted" in said
+                else "unknown"), words
+    if "your country" in said or about:          # its details come along only when it exists
+        return "available", words
+    if status == "ERROR":
+        if "terminated" in said or "closed" in said:
+            return "account_terminated", words
+        if IS_GONE.search(said):
+            return "removed", words
+    return "unknown", words or status
+
+
+def _video(base: str, video_id: str, client: dict, visitors: dict, gap, timeout: float) -> tuple[str, str]:
+    name = client["clientName"]
+    if not visitors.get(name):                   # without one, some answers aren't the real ones
+        gap()
+        answer = _ask(base, "visitor_id", {}, client, None, timeout, "a visitor's ID")
+        visitors[name] = _dig(answer, "responseContext", "visitorData")
+    gap()
+    found = parse_video(_ask(base, "player", {
+        "videoId": video_id, "cpn": secrets.token_urlsafe(12), "contentCheckOk": True, "racyCheckOk": True,
+    }, client, visitors.get(name), timeout, "a video"), video_id)
+    if found[0] == "refused":
+        visitors.pop(name, None)
+    return found
+
+
+def fetch_video(base: str, video_id: str, visitors: dict, gap=lambda: None, timeout: float = 20) -> tuple[str, str]:
+    """`parse_video()` of the app's answer. When that isn't that it's there, the web page's answer too:
+    the app says "unavailable" for videos made for kids, and doesn't say why one is gone. `visitors`
+    keeps YouTube's visitor IDs between calls."""
+    verdict, words = _video(base, video_id, VISION_CLIENT, visitors, gap, timeout)
+    if verdict not in ("removed", "account_terminated", "unknown"):
+        return verdict, words
+    try:
+        second = _video(base, video_id, WEB_CLIENT, visitors, gap, timeout)
+    except FeedError:
+        return verdict, words
+    return second if second[0] not in ("refused", "unknown") else (verdict, words)

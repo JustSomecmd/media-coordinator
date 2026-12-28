@@ -64,7 +64,9 @@ def message_for(event: dict, ta_public_url: str | None = None) -> dict | None:
             name = f"{data['series']}{where}: {name}"
         return {"title": "New in Jellyfin", "message": name, "tags": ["tv"]}
     if kind == "video_removed":
-        return {"title": f"Removed from YouTube: {channel}" if channel else "Removed from YouTube",
+        what = {"private": "Private on YouTube now", "members_only": "Members only on YouTube now"}.get(
+            data.get("reason"), "Removed from YouTube")
+        return {"title": f"{what}: {channel}" if channel else what,
                 "message": title, "tags": ["wastebasket"], "click": click}
     if kind == "vpn_server_changed":
         to = data.get("to") or {}

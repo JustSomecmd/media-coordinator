@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.23)
+# media-coordinator API contract (v0.24)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.24 (coordinator 0.31.0, asked for by the user on 2026-12-28):** `GET /api/removed` has only the
+  videos YouTube itself says can't be watched there any more, private and members-only ones too, each
+  with the reason in `unavailable` (feature `removed_checked`); `checking` beside `total`. `video_removed`
+  comes after that check, with `reason` and `words`. For the feed reader: `videos=yes` on
+  `GET /api/feeds/next`, and `POST /api/feeds/video`.
 - **v0.23 (coordinator 0.28.0, from the Tubedroid chat's two requests of 2026-12-27 in
   `claude/coordinator-request-search.md` and `claude/coordinator-request-client-configs.md`, asked for by
   the user):** a search that forgives typos, `GET /api/search` (feature `search`), and each app's own
@@ -174,6 +179,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/feeds/next?wait=<s>` | `feeds` | The next feed to read. |
 | `POST /api/feeds/read` | `feeds` | What a read found. |
 | `POST /api/feeds/channel` | `feeds` | (v0.21) What a channel's page gave. |
+| `POST /api/feeds/video` | `feeds` | (v0.24) What YouTube said of a video. |
 | `GET /api/links?youtube_id=&jellyfin_id=&jrwi_post=` | `app` | (v0.3) What these are on the other servers (Links, below). |
 | `POST /api/links` | `app` | (v0.3) The same, for many at once. |
 | `PUT /api/push` | `app` | (v0.3) Push this device's events to its UnifiedPush endpoint (Push, below). |
@@ -267,6 +273,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     while the coordinator has a TubeArchivist token;
   - `removed_list` (v0.7): `GET /api/removed` and the `video_removed` event. Listed while the
     coordinator has a TubeArchivist token;
+  - `removed_checked` (v0.24): the list has only what YouTube itself says is gone, private or for members
+    only, with `unavailable` on each video. Listed with `removed_list`;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
     `watch_later_changed` event. Listed while it has a TubeArchivist token;
   - `featured_channels` (v0.7): `GET /api/channels/featured`. Listed while it has a
@@ -468,6 +476,28 @@ POST /api/feeds/channel
   long after each error in a row, 12 hours at most. Feeds go on as usual.
 - **One channel at a time,** at least 15 seconds apart, each once a day and spread over it. A job
   not reported within 2 minutes is handed out again. `kept` is `false` for any other channel.
+
+**Videos marked as removed (v0.24):** a reader that sends `videos=yes` on `GET /api/feeds/next` can get a
+video to ask YouTube about in place of a feed:
+
+```
+→ {"video": {"video_id": "…"}}
+
+POST /api/feeds/video
+{"video_id": "…", "status": "ok", "error": null, "verdict": "private",
+ "words": "Please sign in. This is a private video. Please sign in to verify that you may see it."}
+→ {"kept": true}
+```
+
+- **How it's asked:** `POST /youtubei/v1/player`, as YouTube's Vision Pro app asks (no key, no account), with
+  a visitor's ID from `/youtubei/v1/visitor_id`. YouTube answers 200 for a video that's gone too, with the
+  reason in `playabilityStatus`. When that says it's gone, or nothing clear, youtube.com's own client is
+  asked too: the app calls videos made for kids unavailable, and doesn't say why one is gone.
+- **`verdict`:** `removed`, `account_terminated`, `private`, `members_only`, `available` or `unknown`. A video
+  that's blocked in a country, sold, or for some ages is `available`.
+- **`status` `error`:** YouTube turned the reader away (bot detection, too many requests) or couldn't be
+  reached. The next video waits an hour, twice as long after each in a row, 12 hours at most.
+- **One video at a time,** at least 15 seconds apart. One not reported within 3 minutes is handed out again.
 
 ### Links (v0.3)
 
@@ -841,13 +871,24 @@ videos and channels in them are TubeArchivist's own objects, as `GET /api/video/
 ```
 GET /api/removed?page=1&size=25
 → {"videos": [{"youtube_id": "…", "title": "…", "active": false, "published": "…", "channel": {…},
-               "player": {…}, …}],
-   "total": 41, "page": 1, "page_size": 25, "more": true, "indexed": "2026-12-15T14:02:11+00:00"}
+               "player": {…}, …,
+               "unavailable": {"reason": "private", "words": "…", "since": "2026-12-28T12:00:00+00:00",
+                               "checked": "2026-12-29T12:01:00+00:00"}}],
+   "total": 41, "checking": 0, "page": 1, "page_size": 25, "more": true, "indexed": "2026-12-15T14:02:11+00:00"}
 ```
 
-- **What's in it:** every video TubeArchivist marks `active: false`, which a reindex does when it
-  finds the video gone from YouTube. Newest published first. `size` up to 100 (default 25);
-  `more` says whether a later page has any.
+- **What's in it (v0.24):** the videos TubeArchivist marks `active: false` that YouTube itself says can't be
+  watched there any more. TubeArchivist marks one after any error in a reindex but bot detection, so the
+  coordinator has the feed reader ask YouTube about each. Newest published first. `size` up to 100
+  (default 25); `more` says whether a later page has any. Up to v0.23 it had every one marked so.
+- **`unavailable`** (v0.24): `reason` is `removed`, `account_terminated` (the channel's account is gone),
+  `private` or `members_only`; take one you don't know as `removed`. `words` is what YouTube says, in English
+  (or `null`), `since` when it came on the list, `checked` when YouTube was last asked.
+- **When it's checked** (v0.24): each newly marked video within a minute or so, and again a day later, when it
+  comes off the list if it's there after all. A video that's there stays off the list, and is asked about
+  again every week while TubeArchivist's mark stays. `checking` is how many marked videos YouTube hasn't
+  been asked about yet: they're not in the list or in `total`. After the update to 0.31.0 that's all of
+  them, two or so a minute. A video TubeArchivist's stats count as removed needn't be in the list.
 - **How it's kept:** the coordinator reads TubeArchivist's video stats
   (`GET /api/stats/video/`, `active_false.doc_count`) every 15 minutes, and the list again whole
   when that count changes, and once a day whatever it is (one video back and another gone leaves
@@ -859,10 +900,11 @@ GET /api/removed?page=1&size=25
   keeps its own lookup).
 - **`player`:** TubeArchivist's as read, except where the coordinator holds a newer place or mark
   for the video (phase 3); then `watched` and `position` are the coordinator's.
-- **`video_removed` event** (kept and numbered, with the feature): a video found removed since
-  the last whole read. `data`: `{"youtube_id", "title", "channel_id", "channel", "published"}`.
-  Not sent for the first read, which finds them all. It can go to ntfy and UnifiedPush too (not
-  by default).
+- **`video_removed` event** (kept and numbered, with the feature): a video that came on the list.
+  `data`: `{"youtube_id", "title", "channel_id", "channel", "published", "reason", "words"}`, the last two
+  (v0.24) as in `unavailable`, so it can be private or for members only. Not sent for videos marked before
+  the coordinator's first read, or before the update to 0.31.0. None is sent when one comes off the list.
+  It can go to ntfy and UnifiedPush too (not by default).
 
 **Watch Later** (feature `watch_later`):
 

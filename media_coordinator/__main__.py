@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import sys
 import threading
+import time
 import urllib.request
 
 from . import VERSION, config, web
@@ -25,6 +26,7 @@ from .lists import Lists
 from .account import Account
 from .holdings import Holdings
 from .reindex import Reindexer
+from .removed import RemovedChecks
 from .search import Search
 from .seen import Seen
 from .videos import VideoLookup
@@ -101,6 +103,16 @@ def open_database(data_dir: str) -> tuple[DB, str]:
     return db, path
 
 
+def connect_checks(db, events, say) -> RemovedChecks:
+    """(0.31.0) At the first start, every video already marked as removed is to be checked, without news
+    of those that turn out to be: the versions before told of them."""
+    checks = RemovedChecks(db, events, say=say)
+    if db.get_meta("removed_checks_from") is None:
+        checks.follow([row["youtube_id"] for row in db.all("SELECT youtube_id FROM removed_videos")], quiet=True)
+        db.set_meta("removed_checks_from", str(time.time()))
+    return checks
+
+
 def connect_topics(db, events, lists, seen, playlists, subscribers, stopping) -> Topics:
     """(0.27.0) The topics, told of every change they're worked out from."""
     topics = Topics(db, events, lists, seen, playlists, stopping)
@@ -167,9 +179,11 @@ def run_coordinator(cfg: config.Config) -> int:
     archiver.on_item = links.jrwi_item
     events.listen(links.on_event)
     lists = Lists(db, events, watcher.ta, watcher.stopping, say=watcher.say)
+    checks = lists.checks = connect_checks(db, events, watcher.say)
     account = Account(db, events, connections, cfg, watcher.stopping)
     holdings = Holdings(db, events, devices, watcher.stopping)
     reindex = Reindexer(db, watcher.ta, watcher.stopping, say=watcher.say)
+    checks.reindex = reindex.add
     subscribers = SubscriberWatch(db, watcher.ta, watcher.stopping, say=watcher.say)
     seen = Seen(db, events, watcher.ta, watcher.stopping)
     seen.on_deleted = lists.read_soon
@@ -198,6 +212,7 @@ def run_coordinator(cfg: config.Config) -> int:
     services.client_configs = ClientConfigs(cfg, db)
     services.vpn = vpn
     services.on_youtube = YouTubeChannels(db, watcher)
+    services.removed_checks = checks
     lists.on_youtube = services.on_youtube.details
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
