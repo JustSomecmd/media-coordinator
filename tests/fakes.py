@@ -13,6 +13,7 @@ import gzip
 import json
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, urlsplit
 from xml.sax.saxutils import escape
@@ -105,6 +106,13 @@ class FakeTA:
         self.playlist_edits: list[tuple] = []
         self.reindexed: list[list[str]] = []   # each POST /api/refresh/'s video IDs
         self.reindexed_channels: list[list[str]] = []   # and its channel IDs
+        self.reindex_queue: list[str] = []   # Redis's reindex:ta_video
+        self.reindex_stops: dict[str, str] = {}   # video ID -> what stops the task there (its words), or
+        #                                   "inactive" for an error TubeArchivist takes as removed
+        self.reindex_auto = True             # False: a task stays running until run_reindex()
+        self.reindex_running: dict | None = None
+        self.cookie_valid = True
+        self.clock = time.time
         self.result_window = 10_000          # Pagination.MAX_RESULTS
         self.calls: list[tuple[str, str, dict, object]] = []
         self.lock = threading.Lock()
@@ -168,6 +176,7 @@ class FakeTA:
                  "vid_thumb_url": f"/media/thumb/video/{video_id}.jpg",
                  "date_downloaded": downloaded if downloaded is not None else 1_700_000_000,
                  "media_size": size}
+        video["vid_last_refresh"] = datetime.fromtimestamp(video["date_downloaded"], timezone.utc).isoformat()
         self.videos[video_id] = video
         return video
 
@@ -230,6 +239,51 @@ class FakeTA:
             "last_page": pages if page < pages and pages > 1 else False,
             "total_hits": min(len(items), self.result_window), "max_hits": len(items) >= self.result_window,
             "prev_pages": None, "next_pages": [], "params": ""}}
+
+    def start_reindex(self, ids: list[str]) -> str:
+        """check_reindex in v0.6.1's task/tasks.py: the IDs into the queue (one already there goes to
+        the end), then nothing more when one is running."""
+        for video_id in ids:
+            if video_id in self.reindex_queue:
+                self.reindex_queue.remove(video_id)
+            self.reindex_queue.append(video_id)
+        task = {"task_id": f"reindex-{next(self._ids)}", "name": "check_reindex", "status": "PENDING",
+                "result": None, "traceback": None, "date_done": "False"}
+        self.task_results.append(task)
+        if self.reindex_running is not None:
+            self._end_reindex(task, "SUCCESS")
+        else:
+            self.reindex_running = task
+            if self.reindex_auto:
+                self.run_reindex()
+        return task["task_id"]
+
+    def _end_reindex(self, task: dict, status: str, result: str | None = None) -> None:
+        task.update(status=status, result=result,
+                    date_done=datetime.fromtimestamp(self.clock(), timezone.utc).isoformat())
+
+    def run_reindex(self) -> None:
+        """Reindex.reindex_all: each video out of the queue first, then read from YouTube."""
+        task, self.reindex_running = self.reindex_running, None
+        while self.reindex_queue and self.cookie_valid:
+            video_id = self.reindex_queue.pop(0)
+            video, stop = self.videos.get(video_id), self.reindex_stops.get(video_id)
+            if stop == "inactive":
+                video["active"] = False
+            elif stop:
+                self._end_reindex(task, "FAILURE", stop)
+                return
+            elif video is not None:
+                video["active"] = True
+                video["vid_last_refresh"] = datetime.fromtimestamp(int(self.clock()), timezone.utc).isoformat()
+        self._end_reindex(task, "SUCCESS", "")
+
+    def restart(self) -> None:
+        """ta_startup: the reindex queue emptied, a running task marked FAILED."""
+        self.reindex_queue.clear()
+        if self.reindex_running is not None:
+            self.reindex_running["status"] = "FAILED"
+            self.reindex_running = None
 
     def finish_download(self, video_id: str) -> None:
         with self.lock:
@@ -345,9 +399,16 @@ class FakeTA:
             elif query.get("sort") == "downloaded":       # SortEnum.DOWNLOADED: date_downloaded
                 items.sort(key=lambda v: v.get("date_downloaded") or 0, reverse=query.get("order") != "asc")
             return self._page(items, query)
+        if path == "/api/refresh/" and method == "GET":
+            wanted = query.get("id")
+            state = ("in_queue" if wanted in self.reindex_queue else "not_in_queue") if wanted else \
+                ("running" if self.reindex_queue else "empty")
+            return 200, {"id": wanted, "state": state, "total_queued": len(self.reindex_queue),
+                         "queue_type": query.get("type", "all"), "queue_position": None}
         if path == "/api/refresh/" and method == "POST":
-            if (body or {}).get("video"):
+            if (body or {}).get("video") is not None:
                 self.reindexed.append(list(body["video"]))
+                return 200, {"message": "reindex task started", "task_id": self.start_reindex(body["video"])}
             if (body or {}).get("channel"):
                 self.reindexed_channels.append(list(body["channel"]))
             return 200, {"task_id": f"reindex-{len(self.reindexed)}", "status": "PENDING"}

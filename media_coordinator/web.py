@@ -132,6 +132,10 @@ def parse_iso(text) -> float | None:
         return None
 
 
+def has_table(db, table: str) -> bool:
+    return db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)) is not None
+
+
 def plural(count: int, word: str, many: str | None = None) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {many or word + 's'}"
 
@@ -961,13 +965,37 @@ class Page:
         daily = settings["daily_at"] or "23:30"
         state = reindex.state
         line = ""
-        if state["last"] and (state["last"]["after"] or state["last"]["daily"]):
-            line = (f"Last asked {esc(ago(state['last']['at'], now))}: "
+        if state["last"]:
+            line = (f"Last found new ones {esc(ago(state['last']['at'], now))}: "
                     f"{plural(state['last']['after'] + state['last']['daily'], 'video')}.")
         if settings["daily_last"]:
             line += f" The last daily run was for {esc(time.strftime('%Y-%m-%d %H:%M', time.localtime(settings['daily_last'])))}."
         if state["error"]:
             line += f" <span class=\"bad\">{esc(state['error'])}</span>"
+        fared = reindex.counts()
+        counts = fared["counts"]
+        words = [text for key, text in (
+            ("done", f"<b>{counts.get('done', 0)}</b> reindexed"),
+            ("asked", f"{counts.get('asked', 0)} with TubeArchivist now"),
+            ("waiting", f"{counts.get('waiting', 0)} waiting to be asked"),
+            ("unreadable", f"{counts.get('unreadable', 0)} YouTube doesn't give any more"),
+            ("gave_up", f"<span class=\"bad\">{counts.get('gave_up', 0)} given up</span>"),
+            ("gone", f"{counts.get('gone', 0)} deleted since")) if counts.get(key)]
+        went = f"<p>In the last 7 days: {', '.join(words)}.</p>" if words else ""
+        held = reindex.hold()
+        if held and held["until"] > now:
+            went += (f"<p class=\"bad\">{esc(held['why'])}: asking again {until_span(held['until'], now)}"
+                     + (", or as soon as there's a new VPN server" if self.services.connections.gluetun()
+                        and held["why"].startswith("YouTube") else "") + ".</p>")
+        rows = []
+        for job in fared["trouble"]:
+            row = reindex.db.one("SELECT title FROM channel_videos WHERE youtube_id=?", (job["youtube_id"],)) \
+                if has_table(reindex.db, "channel_videos") else None
+            title = (row["title"] if row else None) or job["youtube_id"]
+            then = {"asked": "asked again", "waiting": "will be asked again"}.get(job["state"], "given up")
+            rows.append(f"<li>{esc(_short(title))}: {esc(job['note'])} ({then})</li>")
+        if rows:
+            went += f"<details><summary>{plural(len(rows), 'video')} with trouble</summary><ul>{''.join(rows)}</ul></details>"
         return ("<div class=\"panel\"><h2>Reindex new downloads</h2>"
                 "<p>YouTube's details of a new video often change in its first hours (title, thumbnail, "
                 "chapters, SponsorBlock). These ask TubeArchivist to reindex its new downloads, as its own pages do.</p>"
@@ -978,10 +1006,11 @@ class Page:
                 f"<label class=\"check\"><input type=\"checkbox\" name=\"daily_on\"{daily_on}> Every day at "
                 f"<input type=\"time\" name=\"daily_at\" value=\"{esc(daily)}\">, every video downloaded since "
                 "the last run</label>"
-                "<button>Save</button></form>"
-                "<p class=\"hint\">The first takes only downloads from when it's turned on, so the library already "
-                "there isn't reindexed. The daily run's first covers the 24 hours before it; the time is the "
-                f"coordinator's own (its <code>TZ</code>). Each video is asked once per setting. {line}</p></div>")
+                "<button>Save</button></form>" + went +
+                "<p class=\"hint\">Each video is checked until TubeArchivist has reindexed it, and asked again "
+                "when it hasn't, such as when YouTube's bot detection stopped it. The first takes only downloads from "
+                "when it's turned on, so the library already there isn't reindexed. The daily run's first covers the 24 hours before it; the time is the "
+                f"coordinator's own (its <code>TZ</code>). {line}</p></div>")
 
     def account_panel(self) -> str:
         account = self.services.account

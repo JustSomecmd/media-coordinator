@@ -326,12 +326,25 @@ class TubeArchivist:
         """Every channel TubeArchivist has, subscribed or not."""
         return self._all_pages("/api/channel/", {}, "listing channels")
 
-    def reindex_videos(self, video_ids: list[str]) -> None:
+    def reindex_videos(self, video_ids: list[str]) -> str | None:
         """POST /api/refresh/ with {"video": [...]}: TubeArchivist adds them to its reindex queue and
         starts the reindex task, or leaves them for the one already running (`check_reindex` in its
-        task/tasks.py adds the IDs before it looks)."""
+        task/tasks.py adds the IDs before it looks). Answers the task's ID. An empty list starts the
+        task on what's in the queue already, and adds nothing."""
         status, body = self._request("POST", "/api/refresh/", body={"video": list(video_ids)})
-        self._expect(status, body, "asking for a reindex")
+        body = self._expect(status, body, "asking for a reindex")
+        return body.get("task_id") if isinstance(body, dict) else None
+
+    def reindex_queue(self) -> int:
+        """(0.29.0) GET /api/refresh/: how many videos, channels and playlists wait to be reindexed."""
+        status, body = self._request("GET", "/api/refresh/")
+        return int((self._expect(status, body, "reading the reindex queue") or {}).get("total_queued") or 0)
+
+    def reindex_state(self, video_id: str) -> str:
+        """(0.29.0) `in_queue` or `not_in_queue`. The video being worked on is `not_in_queue` too: v0.6.1
+        writes its mark under another key than it reads."""
+        status, body = self._request("GET", "/api/refresh/", {"type": "video", "id": video_id})
+        return str((self._expect(status, body, "looking in the reindex queue") or {}).get("state") or "")
 
     def reindex_channels(self, channel_ids: list[str]) -> None:
         """POST /api/refresh/ with {"channel": [...]}: the channels' own details read from YouTube
