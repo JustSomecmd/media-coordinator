@@ -94,6 +94,7 @@ class FakeTA:
         self.videos: dict[str, dict] = {}
         self.progress_posts: list[tuple[str, float]] = []
         self.watched_posts: list[tuple[str, bool]] = []
+        self.progress_cleared: list[str] = []      # DELETE /api/video/<id>/progress/
         self.queue: dict[str, dict] = {}
         self.tasks: dict[str, dict] = {}
         self.unavailable: set[str] = set()   # upcoming or live: the task adds nothing
@@ -361,6 +362,10 @@ class FakeTA:
             if position > 5:
                 player["position"] = position
             return 200, {"youtube_id": parts[2], "position": position, "watched": player["watched"]}
+        if len(parts) == 4 and parts[:2] == ["api", "video"] and parts[3] == "progress" and method == "DELETE":
+            self.progress_cleared.append(parts[2])
+            (self.videos.get(parts[2], {}).get("player") or {}).pop("position", None)
+            return 204, None
         if path == "/api/watched/" and method == "POST":
             video = self.videos.get((body or {}).get("id"))
             if video is None:

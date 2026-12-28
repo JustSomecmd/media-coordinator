@@ -269,7 +269,7 @@ class Services:
         if self.push is not None:
             extra.append("unified_push")
         if self.progress is not None:
-            extra += ["progress", "progress_compare"]
+            extra += ["progress", "progress_compare", "continue_remove"]
         if ta_ready:
             extra += ["ta_blocked", "subscription_events"]
             if self.lists is not None:

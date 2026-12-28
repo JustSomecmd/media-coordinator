@@ -134,6 +134,7 @@ APP_SESSION_WINDOW = 900.0
 # save this recent is still taken as the session's (0.8.5).
 IDLE_STOP_WINDOW = 1800.0
 PLACE_OK = 15.0
+TA_KEEPS_FROM = 5.0        # TubeArchivist keeps no place up to this many seconds (its VideoProgressView)
 READBACK_AFTER_SESSION = 30.0  # Jellyfin is read back this long after it tells of an app's session
 
 
@@ -201,6 +202,20 @@ class ProgressStore:
         for name, kind in WRITE_COLUMNS:
             if name not in have:
                 conn.execute(f"ALTER TABLE progress_writes ADD COLUMN {name} {kind}")
+        if "off_list" not in {r[1] for r in conn.execute("PRAGMA table_info(progress)")}:
+            # (0.32.0) when it was taken off Continue watching; NULL once it's played again
+            conn.execute("ALTER TABLE progress ADD COLUMN off_list REAL")
+            self.forget_marks()
+
+    def forget_marks(self) -> None:
+        """Up to 0.31.0 a mark by hand on a video without a place counted as a play. The days' lists lose
+        those: a day's only play that's the very save of a mark, at the start and by no player."""
+        gone = self.db.execute(
+            "DELETE FROM watch_history WHERE kind='youtube' AND first_at=last_at AND EXISTS (SELECT 1 FROM progress p "
+            "WHERE p.kind='youtube' AND p.key=watch_history.key AND p.source='app' AND p.player IS NULL "
+            "AND p.position < 1 AND ABS(p.updated_at - watch_history.first_at) < 2)").rowcount
+        if gone:
+            log.info("Took %d marks by hand out of the watch history", gone)
 
     @staticmethod
     def shape(row) -> dict:
@@ -217,8 +232,9 @@ class ProgressStore:
         return self.db.one("SELECT * FROM progress WHERE kind=? AND key=?", (kind, key))
 
     def save(self, kind: str, key: str, position, duration, finished: bool, updated_at: float | None,
-             device: str | None, player: str | None, source: str) -> tuple[dict, bool]:
-        """Keeps the save unless what's kept is newer. Answers what's kept, and whether it changed."""
+             device: str | None, player: str | None, source: str, play: bool = True) -> tuple[dict, bool]:
+        """Keeps the save unless what's kept is newer. Answers what's kept, and whether it changed. A
+        `play` made after the video was taken off Continue watching puts it back there."""
         now = self.clock()
         stamp = min(updated_at, now) if updated_at else now
         old = self.row(kind, key)
@@ -232,10 +248,26 @@ class ProgressStore:
             "duration=excluded.duration, finished=excluded.finished, updated_at=excluded.updated_at, "
             "device=excluded.device, player=excluded.player, source=excluded.source",
             (kind, key, position, duration, 1 if finished else 0, stamp, device, player, source))
+        if play:
+            self.db.execute("UPDATE progress SET off_list=NULL WHERE kind=? AND key=? AND off_list < ?",
+                            (kind, key, stamp))
         record = self.get(kind, key)
         if self.events is not None:
             self.events.flash("progress", record)
         return record, True
+
+    def set_off_list(self, youtube_ids: list[str], off: bool, device: str | None) -> list[str]:
+        """(0.32.0) Takes videos off Continue watching, or puts them back. Nothing else about them
+        changes, `updated_at` least of all. Answers those it changed."""
+        changed = []
+        for youtube_id in dict.fromkeys(youtube_ids):
+            if self.db.execute("UPDATE progress SET off_list=? WHERE kind='youtube' AND key=? AND off_list IS "
+                               + ("NULL" if off else "NOT NULL"),
+                               (self.clock() if off else None, youtube_id)).rowcount:
+                changed.append(youtube_id)
+        if changed and self.events is not None:
+            self.events.add("continue_changed", {"youtube_ids": changed, "removed": off, "device": device})
+        return changed
 
     def since(self, since: float, limit: int) -> tuple[list[dict], bool]:
         rows = self.db.all("SELECT * FROM progress WHERE updated_at >= ? ORDER BY updated_at, kind, key LIMIT ?",
@@ -243,13 +275,15 @@ class ProgressStore:
         return [self.shape(r) for r in rows[:limit]], len(rows) > limit
 
     def continue_watching(self, limit: int) -> list[dict]:
-        """TubeArchivist videos started and not finished, last played first. A JRWI episode's video
+        """TubeArchivist videos started and not finished, last played first, without those taken off the
+        list since they were last played (0.32.0). A JRWI episode's video
         (an episode's YouTube upload, or a members-only video handed over to TubeArchivist, as the
         link table knows them) is left out (0.13.1, the user's choice): it's the archive's, and
         shows in the apps' JRWI section from the archiver's own Continue watching."""
         jrwi = ("AND NOT EXISTS (SELECT 1 FROM jrwi_posts j WHERE j.youtube_id = progress.key) "
                 if self.db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='jrwi_posts'") else "")
         rows = self.db.all("SELECT * FROM progress WHERE kind='youtube' AND finished=0 AND position >= 10 "
+                           "AND off_list IS NULL "
                            "AND (duration IS NULL OR position < duration - 1) " + jrwi +
                            "ORDER BY updated_at DESC LIMIT ?", (limit,))
         return [self.shape(r) for r in rows]
@@ -490,13 +524,17 @@ class Progress(threading.Thread):
             old = self.store.row(kind, key)
             duration = old["duration"] if old is not None else None
         old = self.store.row(kind, key)
-        mark_only = body.get("finished") is not None and old is not None and \
-            abs(float(position) - (old["position"] or 0)) < 1    # a watched button, not a play
+        # A watched button, not a play: it says `finished`, and comes from no player, or leaves the place
+        # where it was, or at the start (0.32.0; before, only the place told, so the mark of a video
+        # without one counted as a play, and so did taking the mark off one that was part way).
+        mark_only = body.get("finished") is not None and (
+            player is None or position < 1
+            or (old is not None and abs(float(position) - (old["position"] or 0)) < 1))
         if finished is None:
             finished = bool(self.ta_watched(float(position), duration) if kind == "youtube"
                             else is_watched(float(position), duration, self.watched_left()))
         record, changed = self.store.save(kind, key, float(position), duration, finished, updated_at,
-                                          device["name"], player, "app")
+                                          device["name"], player, "app", play=not mark_only)
         if not mark_only:
             self.played(kind, key, updated_at or self.clock(), device["name"])
         if changed:
@@ -734,7 +772,8 @@ class Progress(threading.Thread):
                 # TubeArchivist with the archive's rule (the archive's answer comes back as the
                 # coordinator's own save, which isn't copied again).
                 self.note_save(f"archive post {jrwi_post}", "Jellyfin", None, position, False)
-                self.played("youtube", row["youtube_id"], stamp, "Jellyfin")
+                if ticks > 0:
+                    self.played("youtube", row["youtube_id"], stamp, "Jellyfin")
                 body = {"position": position, "updated_at": iso(stamp), "device": DEVICE}
                 if before[1] and ticks == 0:
                     body["finished"] = False  # marked unplayed in Jellyfin
@@ -751,8 +790,8 @@ class Progress(threading.Thread):
             if played:
                 position = duration or position
             record, changed = self.store.save(kind, key, position, duration, finished, stamp, "Jellyfin", None,
-                                              "jellyfin")
-            if changed and not (played and ticks == 0):
+                                              "jellyfin", play=ticks > 0)
+            if changed and ticks > 0:     # without a place it's Jellyfin's mark that changed, on or off
                 self.played(kind, key, stamp, "Jellyfin")
             if changed:
                 self.note_save(key, "Jellyfin", None, record["position"], record["finished"])
@@ -969,11 +1008,17 @@ class Progress(threading.Thread):
             self.ta.set_watched(youtube_id, True)
             self.after_ta_write(youtube_id)
             return
+        place = ta_hold(job["position"], job["duration"])
         if last is None or last[1]:
             # Taking the mark off (a rewatch), or not knowing: TubeArchivist keeps a watched
-            # video's mark whatever place it's sent.
+            # video's mark whatever place it's sent. This drops its place too.
             self.ta.set_watched(youtube_id, False)
-        self.ta.set_progress(youtube_id, ta_hold(job["position"], job["duration"]))
+        elif place <= TA_KEEPS_FROM:
+            # TubeArchivist doesn't keep a place this near the start, and holds on to the one before,
+            # so the video would stay where it was on its own Continue watching (0.32.0).
+            self.ta.clear_progress(youtube_id)
+        if place > TA_KEEPS_FROM:
+            self.ta.set_progress(youtube_id, place)
         self.after_ta_write(youtube_id)
 
     def write_jellyfin(self, item_id: str, job: dict) -> None:

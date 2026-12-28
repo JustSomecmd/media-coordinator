@@ -16,7 +16,7 @@ from media_coordinator.auth import Auth  # noqa: E402
 from media_coordinator.connections import Connections  # noqa: E402
 from media_coordinator.db import DB  # noqa: E402
 from media_coordinator.devices import Devices  # noqa: E402
-from media_coordinator.events import Events  # noqa: E402
+from media_coordinator.events import Events, iso  # noqa: E402
 from media_coordinator.jellyfin import Jellyfin  # noqa: E402
 from media_coordinator.links import LinkIndex, Linker  # noqa: E402
 from media_coordinator.progress import DEVICE, TA_PLUGIN, Progress, ProgressStore, is_watched, parse_time, ta_hold  # noqa: E402
@@ -180,6 +180,96 @@ class AppSaveTest(Fixture):
         # Y1 is a JRWI episode's YouTube upload (post 301): the archive's, so left out (0.13.1)
         self.assertEqual([r["youtube_id"] for r in self.hub.store.continue_watching(10)], [Y2, "Plain000001"])
         self.assertEqual([r["youtube_id"] for r in self.hub.store.continue_watching(1)], [Y2])
+
+
+class OffTheListTest(Fixture):
+    """0.32.0: taking a video off Continue watching, the user by way of the Tubedroid chat, 2026-12-28."""
+
+    A, B = "Plain000001", "Plain000002"
+
+    def setUp(self):
+        super().setUp()
+        self.now = [1_800_000_000.0]
+        self.hub.clock = self.hub.store.clock = lambda: self.now[0]
+        self.play(self.A, 300.0)
+        self.now[0] += 60
+        self.play(self.B, 200.0)
+        self.now[0] += 60
+
+    def play(self, key, position, **more):
+        return self.save(youtube_id=key, position=position, duration=900.0, player="p1", **more)
+
+    def shown(self):
+        return [r["youtube_id"] for r in self.hub.store.continue_watching(10)]
+
+    def off(self, *ids, back=False):
+        return self.hub.store.set_off_list(list(ids), not back, "Pixel")
+
+    def test_only_the_list_changes(self):
+        before = self.hub.store.get("youtube", self.B)
+        seen = self.events.flashes_after(0)
+        self.assertEqual(self.off(self.B, self.B, "Unknown0001"), [self.B])
+        self.assertEqual(self.off(self.B), [])
+        self.assertEqual(self.shown(), [self.A])
+        self.assertEqual(self.hub.store.get("youtube", self.B), before)
+        self.assertEqual(self.events.flashes_after(0), seen)
+        self.now[0] += 60
+        self.assertEqual(self.off(self.B, self.A, back=True), [self.B])
+        self.assertEqual(self.shown(), [self.B, self.A])       # in its old spot
+        self.assertEqual([(e["type"], e["data"]) for e in self.events.after(0, 9)], [
+            ("continue_changed", {"youtube_ids": [self.B], "removed": True, "device": "Pixel"}),
+            ("continue_changed", {"youtube_ids": [self.B], "removed": False, "device": "Pixel"})])
+
+    def test_played_again_its_back(self):
+        self.off(self.A)
+        self.now[0] += 60
+        self.play(self.A, 310.0)
+        self.assertEqual(self.shown(), [self.A, self.B])
+
+    def test_a_mark_by_hand_leaves_it_off(self):
+        self.off(self.A)
+        self.now[0] += 60
+        self.save(youtube_id=self.A, position=300.0, finished=True)
+        self.save(youtube_id=self.A, position=300.0, finished=False)
+        self.assertEqual(self.shown(), [self.B])
+
+    def test_a_save_from_before_the_removal_leaves_it_off(self):
+        self.off(self.A)
+        made = self.now[0] - 30
+        self.now[0] += 600
+        record = self.play(self.A, 350.0, updated_at=iso(made))
+        self.assertEqual(record["position"], 350.0)            # the place is taken
+        self.assertEqual(self.shown(), [self.B])
+        self.play(self.A, 360.0, updated_at=iso(self.now[0] - 60))
+        self.assertEqual(self.shown(), [self.A, self.B])
+
+    def test_played_in_jellyfins_own_client(self):
+        self.save(youtube_id=Y2, position=100.0, duration=600.0, player="p1")
+        self.off(Y2)
+        self.now[0] += 7200
+        for ticks in (100, 200):
+            self.hub.jellyfin_told([{"ItemId": "jf-ta2", "PlaybackPositionTicks": ticks * 10**7, "Played": False}])
+        self.assertEqual(self.shown()[0], Y2)
+
+
+class StartAgainTest(Fixture):
+    def test_tubearchivist_drops_a_place_that_goes_back_to_the_start(self):
+        """It keeps no place up to 5 seconds, and held on to the one before (0.32.0)."""
+        self.hub.set_mode("on")
+        self.save(youtube_id=Y2, position=120.0, duration=600.0, player="p1")
+        self.hub.drain()
+        self.assertEqual(self.ta.videos[Y2]["player"]["position"], 120.0)
+        self.save(youtube_id=Y2, position=0.0, finished=False)
+        self.hub.drain()
+        self.assertEqual(self.ta.progress_cleared, [Y2])
+        self.assertNotIn("position", self.ta.videos[Y2]["player"])
+        self.assertEqual(self.ta.progress_posts, [(Y2, 120.0)])
+        self.assertEqual(self.jf.user_data["jf-ta2"]["PlaybackPositionTicks"], 0)
+        # not knowing what it holds, the mark is taken off, which drops the place as well
+        self.hub.last_written.clear()
+        self.save(youtube_id=Y2, position=1.0, finished=False)
+        self.hub.drain()
+        self.assertEqual((self.ta.watched_posts[-1], self.ta.progress_cleared), ((Y2, False), [Y2]))
 
 
 class JrwiTest(Fixture):
@@ -455,7 +545,7 @@ class HistoryTest(AppSessionTest):
         self.save(youtube_id="Plain000001", position=30.0, duration=900.0)
         self.save(youtube_id=Y2, position=50.0, duration=900.0)
         self.save(youtube_id="Plain000001", position=60.0, duration=900.0)          # again: listed once
-        self.save(youtube_id="Plain000002", position=60.0, duration=900.0, finished=True)   # a play to its end
+        self.save(youtube_id="Plain000002", position=60.0, duration=900.0, finished=True, player="p1")   # a play to its end
         self.hub.app_save("youtube", "Plain000002", {"position": 60.0, "finished": False}, {"name": "Desktop"})
         self.save(youtube_id=Y1, position=10.0, duration=900.0)                     # a JRWI episode's upload
         items = self.hub.store.history(day)
@@ -470,6 +560,42 @@ class HistoryTest(AppSessionTest):
         self.save(youtube_id="Plain000003", position=0.0, duration=900.0, updated_at="2026-01-01T10:00:00+00:00")
         self.hub.app_save("youtube", "Plain000003", {"position": 0.0, "finished": True}, {"name": "Pixel"})
         self.assertEqual([i["youtube_id"] for i in self.hub.store.history(day)], [])
+
+    def today(self) -> list[str]:
+        day = time.strftime("%Y-%m-%d", time.localtime(self.hub.clock()))
+        return [i.get("youtube_id") or i.get("jellyfin_id") or i.get("jrwi_item") for i in self.hub.store.history(day)]
+
+    def test_marks_by_hand_arent_plays(self):
+        """0.32.0, the Tubedroid chat's request of 2026-12-28."""
+        self.save(youtube_id="Plain000001", position=0.0, duration=900.0, finished=True)      # never played
+        self.save(youtube_id="Plain000002", position=0.0, duration=900.0, finished=True, player="p1")
+        self.save(youtube_id="Plain000003", position=400.0, updated_at="2026-01-01T10:00:00+00:00", player="p1")
+        self.save(youtube_id="Plain000003", position=0.0, finished=False)                     # was part way
+        self.save(youtube_id="Plain000004", position=900.0, duration=900.0, finished=True)    # at its end
+        self.assertEqual(self.today(), [])
+        self.save(youtube_id="Plain000005", position=900.0, duration=900.0, finished=True, player="p1")   # played there
+        self.assertEqual(self.today(), ["Plain000005"])
+
+    def test_unplayed_in_jellyfin_isnt_a_play(self):
+        self.told("jf-film", 0)
+        self.told("jf-film", 0, played=True)
+        self.told("jf-film", 0)
+        self.assertEqual(self.today(), [])
+        self.told("jf-film", 3000)
+        self.assertEqual(self.today(), ["jf-film"])
+
+    def test_the_update_takes_old_marks_out(self):
+        for n, (body, plays) in enumerate((
+                ({"position": 0.0, "finished": True}, 1), ({"position": 300.0, "player": "p1"}, 1),
+                ({"position": 0.0, "finished": False}, 2))):
+            key = f"Plain00000{n}"
+            self.save(youtube_id=key, duration=900.0, **body)
+            at = self.db.one("SELECT updated_at FROM progress WHERE key=?", (key,))["updated_at"]
+            self.db.execute("DELETE FROM watch_history WHERE key=?", (key,))
+            for k in range(plays):
+                self.hub.store.note_played("youtube", key, at + k * 0.01 - 60 * (plays - 1 - k), "Pixel")
+        self.hub.store.forget_marks()
+        self.assertEqual(sorted(self.today()), ["Plain000001", "Plain000002"])
 
     def test_a_late_save_counts_on_its_own_day(self):
         self.save(youtube_id="Plain000004", position=20.0, duration=900.0, updated_at="2026-11-30T21:00:00+00:00")
@@ -649,6 +775,17 @@ class ApiTest(Fixture):
         self.assertEqual(([i["youtube_id"] for i in since["items"]], since["more"]), ([Y2], False))
         self.assertEqual(self.call("GET", "/api/progress?since=yesterday")[0], 400)
         self.assertEqual([i["youtube_id"] for i in self.call("GET", "/api/continue")[1]["items"]], [Y2])
+
+    def test_continue_remove_and_restore(self):
+        self.assertIn("continue_remove", self.call("GET", "/api/ping")[1]["features"])
+        self.call("PUT", "/api/progress", {"youtube_id": "Plain000001", "position": 100, "duration": 900})
+        ids = {"youtube_ids": ["Plain000001"]}
+        self.assertEqual(self.call("POST", "/api/continue/remove", ids), (200, {"changed": 1}))
+        self.assertEqual(self.call("GET", "/api/continue")[1]["items"], [])
+        self.assertEqual(self.call("POST", "/api/continue/restore", ids), (200, {"changed": 1}))
+        self.assertEqual(len(self.call("GET", "/api/continue")[1]["items"]), 1)
+        self.assertEqual(self.call("POST", "/api/continue/remove", {"youtube_ids": "Plain000001"})[0], 400)
+        self.assertEqual(self.call("POST", "/api/continue/remove", {"youtube_ids": ["x"] * 501})[0], 400)
 
     def test_video_objects_with_continue_and_history(self):
         """0.19.0: with video=1, TubeArchivist's video on each entry; ones it no longer has left out."""

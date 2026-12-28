@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.24)
+# media-coordinator API contract (v0.25)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.25 (coordinator 0.32.0, from the Tubedroid chat's request of 2026-12-28 in
+  `claude/coordinator-request-marks.md`, asked for by the user):** a video can be taken off Continue
+  watching with its place kept, `POST /api/continue/remove` and `/restore`, and the event
+  `continue_changed` (feature `continue_remove`). A save with `finished` and without `player` is a mark by
+  hand, so it doesn't count in the watch history. Nothing else in v0.24 changed.
 - **v0.24 (coordinator 0.31.0, asked for by the user on 2026-12-28):** `GET /api/removed` has only the
   videos YouTube itself says can't be watched there any more, private and members-only ones too, each
   with the reason in `unavailable` (feature `removed_checked`); `checking` beside `total`. `video_removed`
@@ -190,6 +195,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12&video=1` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. `video=1` (v0.14): with TubeArchivist's video on each. |
+| `POST /api/continue/remove`, `POST /api/continue/restore` | `app` | (v0.25) Take videos off Continue watching with their places kept, and put them back. |
 | `GET /api/history?date=2026-12-20&video=1` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). `video=1` (v0.14): with TubeArchivist's video on its videos. |
 | `POST /api/seen` | `app` | (v0.12) These videos' pages were opened (Seen videos, below). |
 | `GET /api/seen?youtube_ids=` | `app` | (v0.12) Which of these are seen. |
@@ -261,6 +267,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `progress` (v0.4): `/api/progress`, `/api/continue`, the stream's `progress` messages, and
     since v0.5 the `progress_writes_changed` event;
   - `progress_compare` (v0.6): `POST /api/progress/writes`;
+  - `continue_remove` (v0.25): `POST /api/continue/remove` and `/restore`, and the `continue_changed` event;
   - `history` (v0.11): `GET /api/history`;
   - `watched_rule` (v0.15): `/api/watched-rule`, `watched_rule` in the ping and the
     `watched_rule_changed` event;
@@ -621,6 +628,9 @@ PUT /api/progress
   characters); `updated_at`, for a save made earlier (offline), with a UTC offset; `finished`,
   `true` or `false` to decide it outright (a watched button), or left out for the coordinator
   to decide. `device` comes from the token.
+- **A mark by hand (v0.25)** is a save with `finished` and without `player`; so is one with `finished` that
+  leaves the place where it was, or at the start (under a second). Any other save is a play. A player
+  always sends its `player`, a watched button leaves it out.
 - **Watched:** a save without `finished` is watched when what's left is at most the rule's
   seconds, or its share of something shorter; and not watched further back, so playing a watched
   video again from earlier takes the mark off. The answer's `finished` says what was decided.
@@ -679,6 +689,25 @@ PUT /api/watched-rule  {"left_seconds": 60}
   for what it's playing, can say so ("another device saved newer"). An app that was away
   reads `GET /api/progress` for what it needs.
 
+**Taking a video off Continue watching (v0.25, feature `continue_remove`):**
+
+```
+POST /api/continue/remove   {"youtube_ids": ["…"]}   → {"changed": 1}
+POST /api/continue/restore  {"youtube_ids": ["…"]}   → {"changed": 1}
+```
+
+- **Only the list changes.** The place, the mark and `updated_at` stay as they are, here and on the other
+  servers, so a restored video is back in its old spot. Neither call counts as a play.
+- **Until it's played again:** the next play made after the removal, on any device or in Jellyfin's own
+  clients, puts it back. A mark by hand doesn't, nor does a save made before the removal and sent
+  later (by its `updated_at`), whose place is still taken.
+- **Up to 500 IDs,** safe to send twice. `changed` counts those that weren't off (or on) the list yet; a
+  video without a place is skipped.
+- **`continue_changed` event** (kept and numbered): `data: {"youtube_ids": [...], "removed": true, "device":
+  "Pixel"}`, `false` when restored, with the IDs that changed. A play that puts one back makes none: it's
+  on the stream as `progress`.
+- **TubeArchivist's own pages** go by its own places and still list the video.
+
 **TubeArchivist's video on the entries (v0.14, feature `video_objects`):** with `video=1`,
 `GET /api/continue` and `GET /api/history` put TubeArchivist's own video object, as
 `GET /api/video/<id>/` gives it, on each TubeArchivist video as `video`, so an app draws its cards
@@ -705,9 +734,10 @@ GET /api/history?date=2026-12-20
   `date` is the coordinator's own day (its `TZ`); left out, today. `days` lists the days kept,
   newest first. Kept 30 days.
 - **What counts as played:** a save from an app (`PUT /api/progress`), a play in Jellyfin's own
-  clients, or an app's save of a JRWI episode in the archive past its start. A save that only
-  sets the watched mark (a watched button, the place unchanged) doesn't count, nor does Jellyfin
-  marking an item played on its own.
+  clients, or an app's save of a JRWI episode in the archive past its start. A mark by hand (above)
+  doesn't count, nor does Jellyfin's played mark going on or off without a place. Up to coordinator
+  0.31.0 a mark on a video without a place did, and so did taking the mark off one that was part way; the
+  update takes the marks it finds out of the last 30 days.
 - **`kind`:** `youtube` (a TubeArchivist video, by `youtube_id`), `jellyfin` (Jellyfin's own
   movies and episodes, by `jellyfin_id`) or `jrwi` (the archiver's item, by `jrwi_item`). A JRWI
   episode's YouTube upload played through TubeArchivist counts as its episode, so it's listed
@@ -721,7 +751,9 @@ GET /api/history?date=2026-12-20
 - **`on`:**
   - **A TubeArchivist video:** the place to TubeArchivist (`POST /api/video/<id>/progress/`),
     held just short of TubeArchivist's own watched rule (half of a video under a minute, 90%
-    up to 15 minutes, else 3 minutes before the end) so TubeArchivist doesn't mark it early;
+    up to 15 minutes, else 3 minutes before the end) so TubeArchivist doesn't mark it early
+    (since 0.32.0 one of 5 seconds or less is dropped there with `DELETE`, as TubeArchivist doesn't
+    save those and kept the place from before);
     the watched mark, on and off, by the rule above (`POST /api/watched/`); and the place and
     played mark to its copies in Jellyfin (`POST /UserItems/{id}/UserData`, which Jellyfin saves
     as given, without its own 90% rule).

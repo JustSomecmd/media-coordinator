@@ -30,7 +30,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.24"
+CONTRACT = "0.25"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -212,6 +212,10 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_seen(path, "POST", device)
+        elif path in ("/api/continue/remove", "/api/continue/restore"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_continue_change(path.endswith("/remove"), device)
         elif path == "/api/vpn/switch":
             device = self.api_device("app")
             if device is not None:
@@ -839,6 +843,20 @@ class ApiMixin:
                     kept.append({**item, "video": videos[item["youtube_id"]]})
             items = kept
         self.api_json(200, {"items": items})
+
+    def api_continue_change(self, off: bool, device: dict) -> None:
+        """(0.32.0) Takes videos off Continue watching, or puts them back."""
+        hub = self.progress_hub()
+        if hub is None:
+            return
+        body = self.read_json()
+        ids = body.get("youtube_ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(v, str) and 0 < len(v) <= 64 for v in ids):
+            self.api_error(400, "bad_request", "Send {\"youtube_ids\": [\"...\"]}")
+        elif len(ids) > 500:
+            self.api_error(400, "bad_request", "At most 500 at once")
+        else:
+            self.api_json(200, {"changed": len(hub.store.set_off_list(ids, off, device["name"]))})
 
     def video_objects(self, youtube_ids: list[str]) -> dict | None:
         """With `video=1` and the feature on: TubeArchivist's video for each ID (None: it hasn't

@@ -195,6 +195,12 @@ class TubeArchivist:
         status, body = self._request("POST", f"/api/video/{quote(video_id)}/progress/", body={"position": position})
         return self._expect(status, body, "saving a place") or {}
 
+    def clear_progress(self, video_id: str) -> None:
+        """(0.32.0) DELETE /api/video/<id>/progress/: the place TubeArchivist kept is gone, and with it the
+        video from its own Continue watching. The watched mark stays as it is."""
+        status, body = self._request("DELETE", f"/api/video/{quote(video_id)}/progress/")
+        self._expect(status, body, "dropping a place", ok=(200, 204, 404))
+
     def set_watched(self, video_id: str, watched: bool) -> None:
         """POST /api/watched/: marks a video watched or not; either way its kept place is dropped."""
         status, body = self._request("POST", "/api/watched/", body={"id": video_id, "is_watched": watched})
