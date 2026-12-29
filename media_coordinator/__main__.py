@@ -217,7 +217,8 @@ def run_coordinator(cfg: config.Config) -> int:
     lists.on_youtube = services.on_youtube.details
     feeds_vpn = services.feeds_vpn = FeedsVpn(
         db, events, watcher.ta, connections, watcher.stopping, say=watcher.say, feeds=watcher.failed_feeds_again,
-        channels=services.on_youtube.try_again, videos=checks.try_again)
+        channels=services.on_youtube.try_again, videos=checks.try_again,
+        holds=lambda: watcher.pace.holds)
     feeds_vpn.activity = activity
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open

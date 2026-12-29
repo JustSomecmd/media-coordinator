@@ -6,7 +6,11 @@ or 403. The coordinator then has the feed reader's gluetun reconnect, as it does
 (`vpn.py`), and has what was turned away asked again at once rather than an hour later.
 
 - **What counts:** one such answer about a channel's page, two different videos in a row (0.34.0: the bot
-  check can be for one video alone), or three feeds in a row. Not a feed's 404 or 500: YouTube gives those to everyone, for hours at a time some days.
+  check can be for one video alone), or three feeds in a row. Not a feed's 404 or 500: YouTube gives those to everyone, for
+  hours at a time some days.
+- **HTTP 503** (0.35.0) is given to an address that asks too fast, but to everyone too when YouTube's feeds are
+  down. So feeds are first left alone for a while (`feed_pace.py`), and only when they still get it after
+  that is there a new server. For a video or a channel's page it isn't counted.
 - **How often:** at most `attempts` times (a setting of its own, 2 unless changed) for one spell. A spell
   ends 6 hours after its last new server, or once what was turned away has worked again more than 10
   minutes after it.
@@ -37,13 +41,15 @@ class FeedsVpn(VpnSwitcher):
     PREFIX = "feeds_vpn"
     EVENT = "feeds_vpn_changed"
 
-    def __init__(self, *args, feeds=None, channels=None, videos=None, **kwargs):
+    def __init__(self, *args, feeds=None, channels=None, videos=None,
+                 holds=lambda: 2, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "feeds-vpn"
         self.asked = threading.Lock()
         self.pending: tuple[str, str] | None = None      # (why, by): a switch about to start
         self.pending_since = 0.0
         self.last_done = 0.0
+        self.holds = holds                               # how often in a row the feeds were left alone
         self.refused_in_a_row: dict[str, set[str]] = {}  # part -> the channels or videos turned away
         self.again = [part for part in (feeds, channels, videos) if part is not None]
 
@@ -84,12 +90,17 @@ class FeedsVpn(VpnSwitcher):
             why = report.get("refused")
             if not isinstance(why, str) or not why:
                 return
+            if why == "HTTP 503" and part != "feeds":
+                return
             refused = self.refused_in_a_row.setdefault(part, set())
             refused.add(str(report.get("video_id") or report.get("channel_id")))
             needed = IN_A_ROW.get(part, 1)
             if part == "feeds":
                 needed = min(needed, max(1, self.db.one("SELECT COUNT(DISTINCT channel_id) AS n FROM feeds")["n"]))
             if len(refused) < needed:
+                return
+            if why == "HTTP 503" and self.holds() < 2:      # it may pass by itself
+                refused.clear()
                 return
             self.blocked(part, " ".join(why.split())[:40])
 

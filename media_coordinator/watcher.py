@@ -160,6 +160,7 @@ class Watcher:
         self.feeds_changed = threading.Condition()
         self.claim_lock = threading.Lock()
         self.pace = FeedPace(db, self.now)
+        self.stopped_at: float | None = float(db.get_meta("feeds_stopped") or 0) or None    # by the stop button
         self.next_task_check = 0.0
         # For the bar at the top of the page: what's being done now, and how the last feed read went.
         # `version` goes up whenever either changes; `revision` when something the page lists changes.
@@ -343,6 +344,21 @@ class Watcher:
         self.feeds_wake()
         return cursor.rowcount
 
+    def stop_reading(self) -> None:
+        """(0.35.0) The stop button: the feed reader gets nothing to ask YouTube, no feed, channel's page or
+        video, until it's started again, also after a restart."""
+        if not self.stopped_at:
+            self.stopped_at = self.now()
+            self.db.set_meta("feeds_stopped", str(self.stopped_at))
+            self.say("info", "Feed reads stopped, as asked: the feed reader asks YouTube nothing until they're started again")
+
+    def start_reading(self) -> None:
+        if self.stopped_at:
+            self.stopped_at = None
+            self.db.set_meta("feeds_stopped", None)
+            self.leave_feeds(0)                 # spread out, not every feed at once
+            self.say("info", "Feed reads started again, as asked")
+
     def request_sync(self) -> None:
         self.sync_requested = True
         self.wake.set()
@@ -487,7 +503,7 @@ class Watcher:
         """The next due feed for the reader, booked for FEED_LEASE seconds; None when none is due."""
         now = self.now()
         self.reader_seen = now
-        if not self.ta.has_token():  # nothing could be done with what it finds
+        if not self.ta.has_token() or self.stopped_at:  # nothing could be done with what it finds
             return None
         with self.claim_lock:
             feed = self.db.one(
@@ -525,6 +541,8 @@ class Watcher:
                 return None
             row = self.db.one("SELECT MIN(next_poll) AS t FROM feeds")
             until_due = (row["t"] - self.now()) if row and row["t"] is not None else left
+            if self.stopped_at or not self.ta.has_token():
+                until_due = left
             with self.feeds_changed:
                 self.feeds_changed.wait(max(0.05, min(left, until_due, 5.0)))
 
@@ -883,6 +901,7 @@ class Watcher:
                           (now, *(reading or (None, None))))["n"]
         return {"now": now, "alive": now - self.last_loop < 300, "activity": activity, "last": last,
                 "next": upcoming, "due": due, "version": self.version, "revision": self.revision,
+                "stopped_at": self.stopped_at,
                 "reader": self.reader_state(),
                 "feeds": self.db.one("SELECT COUNT(*) AS n FROM feeds")["n"]}
 

@@ -30,6 +30,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.26, with a stop button in coordinator 0.35.0 (2026-12-29, asked for by the user):** while feed reads
+  are stopped on the main page, `GET /api/feeds/next` answers `204`. `refused` can be `HTTP 503`. No call changed.
 - **v0.26, slower in coordinator 0.34.0 (2026-12-29, asked for by the user):** videos marked as removed are
   checked one about every 5 minutes, and a new VPN server for the feed reader takes two different videos
   turned away. No call changed.
@@ -513,8 +515,10 @@ POST /api/feeds/video
 - **One video at a time,** about 5 minutes apart (0.34.0; 15 seconds before). One not reported within 3 minutes is handed out again.
 
 **Turned away by YouTube (v0.26):** a report with `status` `error`, about a feed, a channel or a video, has
-`refused`: why, when YouTube turned the reader away (`bot detection`, `HTTP 429`, `HTTP 403`), else `null`.
-A feed's 404 or 500 isn't that, as YouTube gives those to everyone at times.
+`refused`: why, when YouTube turned the reader away (`bot detection`, `HTTP 429`, `HTTP 403`, since 0.35.0
+`HTTP 503`), else `null`. A feed's 404 or 500 isn't that, as YouTube gives those to everyone at times. A 503
+can be either: it slows the feeds down (below), and brings a new server only for feeds that still get it
+after they were left alone once.
 
 - **A new VPN server:** with the reader's own gluetun set up on the Settings page, the coordinator has it
   reconnect after one such answer about a channel, or in a row about two videos (0.34.0) or three channels'

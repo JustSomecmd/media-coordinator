@@ -3,8 +3,8 @@
 Up to 0.33.0 every feed kept to its own schedule whatever YouTube answered, so an address that was turned
 away was asked again some hundreds of times an hour, and a new one got every failed feed at once.
 
-- **What counts:** HTTP 403 or 429 for three channels' feeds in a row (`refused` in the feed reader's
-  reports). Not a 404 or 500: YouTube gives those to everyone at times.
+- **What counts:** HTTP 403, 429 or (0.35.0) 503 for three channels' feeds in a row (`refused` in the feed
+  reader's reports). Not a 404 or 500: YouTube gives those to everyone at times.
 - **Then no feed is read** for 10 minutes, twice as long each time it's still so, 2 hours at most. A new
   VPN server ends the wait. Either way the feeds come round again spread out, not all at once.
 - **And each is read half as often,** a quarter if it happens again. After 6 hours without it, that's

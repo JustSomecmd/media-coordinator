@@ -110,8 +110,25 @@ class WhenTest(Fixture):
             self.vpn.heard_from(part, {"status": "error", "error": "YouTube answered 404", "refused": None})
             self.vpn.heard_from(part, {"status": "error", "error": "from an older feed reader"})
         self.assertFalse(self.vpn.paused())
-        self.assertEqual([youtube.FeedError("", s).refused for s in (None, 404, 500, 403, 429)],
-                         [None, None, None, "HTTP 403", "HTTP 429"])
+        self.assertEqual([youtube.FeedError("", s).refused for s in (None, 404, 500, 403, 429, 503)],
+                         [None, None, None, "HTTP 403", "HTTP 429", "HTTP 503"])
+
+    def test_503_only_after_the_feeds_were_left_alone_once(self):
+        """0.35.0: it can be YouTube's own trouble, which a new server doesn't help."""
+        self.feeds(9)
+        holds = [1]
+        self.vpn.holds = lambda: holds[0]
+        for part in ("channels", "videos", "videos"):
+            self.vpn.heard_from(part, refused("HTTP 503", video_id=str(len(self.said)), channel_id="UC1"))
+        for channel in ("UC1", "UC2", "UC3"):
+            self.vpn.heard_from("feeds", refused("HTTP 503", channel_id=channel))
+        self.assertFalse(self.vpn.paused())
+        holds[0] = 2
+        for channel in ("UC4", "UC5"):
+            self.vpn.heard_from("feeds", refused("HTTP 503", channel_id=channel))
+        self.assertFalse(self.vpn.paused())
+        self.vpn.heard_from("feeds", refused("HTTP 503", channel_id="UC6"))
+        self.assertTrue(self.vpn.paused())
 
     def test_up_to_the_attempts(self):
         def block(after):
@@ -229,6 +246,47 @@ class ThroughTheApiTest(Fixture):
         self.db.execute("UPDATE feeds SET next_poll=0")
         self.assertTrue(self.reader.read_one(wait=0))
         self.assertEqual(self.db.one("SELECT errors FROM feeds")["errors"], 0)
+
+    def test_503_leaves_the_feeds_alone_then_a_new_server(self):
+        self.watcher.sync_channels()
+        self.vpn.holds = lambda: self.watcher.pace.holds
+        self.yt.feeds[f"channel_id={CH_A}"] = (503, b"")
+        self.db.execute("UPDATE feeds SET next_poll=0")
+        self.assertTrue(self.reader.read_one(wait=0))
+        self.assertGreater(self.db.one("SELECT next_poll FROM feeds")["next_poll"], time.time() + 590)
+        self.assertFalse(self.vpn.paused())
+        self.db.execute("UPDATE feeds SET next_poll=0")           # ten minutes later
+        self.assertTrue(self.reader.read_one(wait=0))
+        self.assertTrue(self.vpn.paused())
+        self.vpn.run_pending()
+        self.assertEqual((self.changed()[0]["why"], self.watcher.pace.holds), ("HTTP 503", 0))
+
+    def test_the_stop_button(self):
+        self.watcher.sync_channels()
+        self.watch.check()
+        self.checks.follow([VIDEO], quiet=True)
+        self.db.execute("UPDATE feeds SET next_poll=0")
+        self.assertIn("Stop feed reads", self.browser.get("/")[2])
+        self.browser.post("/actions/stop")
+        page = self.browser.get("/")[2]
+        self.assertIn("Feed reads are stopped", page)
+        self.assertIn("Start feed reads", page)
+        self.assertNotIn("Check every feed now", page)
+        self.browser.post("/actions/check")                       # from a page opened before
+        before = len(self.yt.requests)
+        started, used = time.monotonic(), time.process_time()
+        self.assertFalse(self.reader.read_one(wait=1))            # held, without spinning
+        self.assertGreater(time.monotonic() - started, 0.9)
+        self.assertLess(time.process_time() - used, 0.5)
+        self.assertEqual(len(self.yt.requests), before)           # no feed, page or video
+        self.assertTrue(self.watcher.reader_state()["ok"])
+        self.assertIsNotNone(Watcher(self.cfg, self.db, ta=self.client).stopped_at)     # a restart keeps it
+        self.browser.post("/actions/start")
+        self.assertIn("Stop feed reads", self.browser.get("/")[2])
+        self.assertGreater(self.db.one("SELECT next_poll FROM feeds")["next_poll"], time.time() - 5)
+        self.assertIsNone(Watcher(self.cfg, self.db, ta=self.client).stopped_at)
+        self.assertTrue(self.reader.read_one(wait=0))
+        self.assertGreater(len(self.yt.requests), before)
 
     def test_a_read_the_switch_cut_off_isnt_an_error(self):
         self.watcher.sync_channels()

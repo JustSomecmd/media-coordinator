@@ -1035,6 +1035,10 @@ class ApiMixin:
             wait = min(max(float(query.get("wait") or 0), 0.0), 30.0)
         except ValueError:
             wait = 0.0
+        if self.watcher.stopped_at:                                     # (0.35.0) the stop button
+            self.watcher.wait_for_feed(wait)
+            self.send(204, b"", "application/json")
+            return
         vpn = self.page.services.feeds_vpn
         if vpn is not None and vpn.paused():                            # (0.33.0) its VPN is reconnecting
             self.watcher.reader_seen = self.watcher.now()

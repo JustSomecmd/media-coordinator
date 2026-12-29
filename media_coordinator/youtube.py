@@ -77,8 +77,9 @@ class FeedError(Exception):
     @property
     def refused(self) -> str | None:
         """(0.33.0) Why, when YouTube turned the asker away rather than failed. A feed's 404 or 500 isn't
-        that: YouTube gives those to everyone at times."""
-        return f"HTTP {self.status}" if self.status in (403, 429) else None
+        that: YouTube gives those to everyone at times. A 503 can be either (0.35.0): it's what an address
+        gets that asks too fast, and what everyone gets when the feeds are down."""
+        return f"HTTP {self.status}" if self.status in (403, 429, 503) else None
 
 
 @dataclass(frozen=True)

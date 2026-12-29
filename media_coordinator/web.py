@@ -329,7 +329,10 @@ class Page:
         )
 
     def dashboard(self, flash: tuple[str, str] | None = None) -> str:
-        nav = ("<form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
+        nav = (("<form method=\"post\" action=\"actions/start\"><button>Start feed reads</button></form>"
+                if self.watcher.stopped_at else
+                "<form method=\"post\" action=\"actions/check\"><button>Check every feed now</button></form>"
+                "<form method=\"post\" action=\"actions/stop\"><button class=\"quiet\">Stop feed reads</button></form>") +
                "<form method=\"post\" action=\"actions/sync\"><button class=\"quiet\">Read channels again</button></form>"
                "<a class=\"button quiet\" href=\"devices\">Devices</a>"
                "<a class=\"button quiet\" href=\"settings\">Settings</a>")
@@ -375,6 +378,10 @@ class Page:
             tone, head = "bad", "Stopped: the watcher hasn't moved for 5 minutes. See the container's log."
         elif what == "no_token":
             tone, head = "warn", "Waiting for a TubeArchivist token. Add it in <a href=\"settings\">Settings</a>."
+        elif n["stopped_at"] and what in ("idle", "start"):
+            tone, head = "warn", (f"Feed reads are stopped (the button was pressed {since_span(n['stopped_at'], now)}). "
+                                  "New videos are left to TubeArchivist's own scan.")
+            nxt = None
         elif n["feeds"] and n["reader"]["seen"] is None and what in ("idle", "start"):
             tone, head = "warn", ("No feed reader has asked for feeds yet. Start one with <code>ROLE=feeds</code> "
                                   "and allow it on the <a href=\"devices\">Devices</a> page.")
@@ -420,7 +427,7 @@ class Page:
         if nxt and not idle and what != "no_token":
             sub.append(f"Next: {channel_ref(nxt, bold=False)} {until_span(nxt['at'], now)}")
         more = n["due"] - (1 if nxt and nxt["at"] <= now else 0)  # due now, besides the next one
-        if more > 0 and not idle:
+        if more > 0 and not idle and not n["stopped_at"]:
             sub.append(f"{plural(more, 'more feed')} due now")
         lines = []
         for job in running:
@@ -898,7 +905,8 @@ class Page:
                                   "coordinator has that gluetun reconnect and asks again at once. The number above is how many "
                                   "times it does that for one spell; 0 means never by itself. A spell ends 6 hours after its "
                                   "last new server, or once it has worked again for 10 minutes. It tries again if it "
-                                  "lands on TubeArchivist's address. A feed's 404 or 500 doesn't count: YouTube gives "
+                                  "lands on TubeArchivist's address. For feeds, HTTP 503 counts too, but only when they still get it "
+                                  "after a pause of 10 minutes, as it can also be YouTube's own trouble. A feed's 404 or 500 doesn't count: YouTube gives "
                                   "those to everyone at times. This gluetun needs the same role in its "
                                   "<code>/gluetun/auth/config.toml</code> as TubeArchivist's. Empty the address to forget it.")
 
@@ -1874,7 +1882,12 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             threading.Timer(0.5, self.page.services.restart).start()
             return
         if path == "/actions/check":
-            self.watcher.request_check()
+            if not self.watcher.stopped_at:              # a page from before it was stopped
+                self.watcher.request_check()
+        elif path == "/actions/stop":
+            self.watcher.stop_reading()
+        elif path == "/actions/start":
+            self.watcher.start_reading()
         elif path == "/actions/sync":
             self.watcher.request_sync()
         elif path.startswith("/actions/retry/"):
