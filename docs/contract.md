@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.25)
+# media-coordinator API contract (v0.26)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.26 (coordinator 0.33.0, asked for by the user on 2026-12-29):** the feed reader's own VPN gets a
+  new server when YouTube turns the feed reader away. For apps only a new event, `feeds_vpn_changed`;
+  nothing in v0.25 changed. For the feed reader: `refused` in its reports.
 - **v0.25 (coordinator 0.32.0, from the Tubedroid chat's request of 2026-12-28 in
   `claude/coordinator-request-marks.md`, asked for by the user):** a video can be taken off Continue
   watching with its place kept, `POST /api/continue/remove` and `/restore`, and the event
@@ -506,6 +509,17 @@ POST /api/feeds/video
   reached. The next video waits an hour, twice as long after each in a row, 12 hours at most.
 - **One video at a time,** at least 15 seconds apart. One not reported within 3 minutes is handed out again.
 
+**Turned away by YouTube (v0.26):** a report with `status` `error`, about a feed, a channel or a video, has
+`refused`: why, when YouTube turned the reader away (`bot detection`, `HTTP 429`, `HTTP 403`), else `null`.
+A feed's 404 or 500 isn't that, as YouTube gives those to everyone at times.
+
+- **A new VPN server:** with the reader's own gluetun set up on the Settings page, the coordinator has it
+  reconnect after one such answer about a channel or a video, or three feeds in a row. At most 2 times
+  (a setting, 0 for never) for one spell, which ends 6 hours after its last new server, or once what was
+  turned away has worked again more than 10 minutes after it.
+- **Meanwhile** `GET /api/feeds/next` answers `204`, and a read cut off by the switch (up to a minute after
+  it) isn't counted. Then what was turned away is handed out again at once, in place of the waits above.
+
 ### Links (v0.3)
 
 What a video or episode is on the other servers: TubeArchivist, Jellyfin and the JRWI archiver,
@@ -588,7 +602,8 @@ PUT /api/push
   `aes128gcm`); the connector decrypts them.
 - **`types`:** which events to push, of `video_found`, `video_downloaded`, `video_failed`,
   `ta_blocked`, `channel_subscribed`, `channel_unsubscribed`, `jellyfin_item_added`, `video_removed`,
-  `held_video_handed_over`, `held_transcript_changed` and (v0.16) `vpn_server_changed`. Left out,
+  `held_video_handed_over`, `held_transcript_changed`, (v0.16) `vpn_server_changed` and (v0.26)
+  `feeds_vpn_changed`. Left out,
   `video_downloaded`, `video_failed`, `ta_blocked` and `jellyfin_item_added`.
 - **One endpoint per device** (per token). A new `PUT` replaces it; `DELETE /api/push` takes it
   away, and so does taking back the device's token.
@@ -1573,6 +1588,10 @@ POST /api/vpn/switch
   (not by default).
 - **During a switch** TubeArchivist's own pages and API stay reachable; only its way out to the
   internet drops for a few seconds, so a download running then can fail and is tried again.
+- **The feed reader's VPN (v0.26)** is another gluetun, with settings of its own on the Settings page
+  (Turned away by YouTube, above). `GET /api/vpn` and `POST /api/vpn/switch` are only about
+  TubeArchivist's. Its new servers are told of as **`feeds_vpn_changed`** (kept and numbered), with the
+  same `data` as `vpn_server_changed`; `why` can also be `HTTP 429`.
 
 ## Notifications
 

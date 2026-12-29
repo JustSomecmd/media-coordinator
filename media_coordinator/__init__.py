@@ -1,3 +1,3 @@
 """Queue new YouTube uploads in TubeArchivist within minutes, from YouTube's RSS feeds."""
 
-VERSION = "0.32.0"
+VERSION = "0.33.0"

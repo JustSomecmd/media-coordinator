@@ -22,6 +22,7 @@ NTFY_TYPES = {
     "channel_subscribed": "A channel is subscribed or unsubscribed in TubeArchivist",
     "video_removed": "A video is found removed from YouTube, private or for members only",
     "vpn_server_changed": "TubeArchivist's VPN gets a new server",
+    "feeds_vpn_changed": "The feed reader's VPN gets a new server",
 }
 NTFY_DEFAULT = ["video_downloaded", "video_failed", "ta_blocked"]
 
@@ -113,11 +114,17 @@ class Connections:
     def gluetun_url(self) -> str | None:
         return self._get("gluetun_url")
 
-    def set_gluetun(self, url: str | None, key: str | None, keep_key: bool = False) -> None:
-        values = {"gluetun_url": url or None}
-        if not keep_key:
-            values["gluetun_key"] = key or None
-        self._set(**values)
+    def set_gluetun(self, url: str | None, key: str | None) -> None:
+        self._set(gluetun_url=url or None, gluetun_key=key or None)
+
+    # the feed reader's own gluetun (0.33.0)
+
+    def feeds_gluetun(self) -> dict | None:
+        url, key = self._get("feeds_gluetun_url"), self._get("feeds_gluetun_key")
+        return {"url": url, "key": key} if url and key else None
+
+    def set_feeds_gluetun(self, url: str | None, key: str | None) -> None:
+        self._set(feeds_gluetun_url=url or None, feeds_gluetun_key=key or None)
 
     # ntfy
 

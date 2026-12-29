@@ -33,6 +33,7 @@ from .videos import VideoLookup
 from .youtube_channels import YouTubeChannels
 from .playlists import Playlists
 from .topics import Topics
+from .feeds_vpn import FeedsVpn
 from .vpn import VpnSwitcher
 from .subscribers import SubscriberWatch
 from .activity import Activity
@@ -214,6 +215,10 @@ def run_coordinator(cfg: config.Config) -> int:
     services.on_youtube = YouTubeChannels(db, watcher)
     services.removed_checks = checks
     lists.on_youtube = services.on_youtube.details
+    feeds_vpn = services.feeds_vpn = FeedsVpn(
+        db, events, watcher.ta, connections, watcher.stopping, say=watcher.say, feeds=watcher.failed_feeds_again,
+        channels=services.on_youtube.try_again, videos=checks.try_again)
+    feeds_vpn.activity = activity
     server = web.make_server(cfg, db, watcher, auth, devices, services)
     lists.streams_open = lambda: server.RequestHandlerClass.app_streams.open
     server_settings.holders = [watcher, server.RequestHandlerClass.page, server.RequestHandlerClass,
@@ -243,7 +248,7 @@ def run_coordinator(cfg: config.Config) -> int:
     worker.start()
     backups.start()
     for thread in (follower, archiver, ntfy, links, pusher, progress, lists, account, holdings, reindex,
-                   subscribers, seen, vpn, topics, search):
+                   subscribers, seen, vpn, feeds_vpn, topics, search):
         thread.start()
     log.info("media-coordinator %s: web app and API on port %s, TubeArchivist at %s",
              VERSION, cfg.web_port, cfg.ta_url)

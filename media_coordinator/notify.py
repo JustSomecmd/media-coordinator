@@ -68,11 +68,12 @@ def message_for(event: dict, ta_public_url: str | None = None) -> dict | None:
             data.get("reason"), "Removed from YouTube")
         return {"title": f"{what}: {channel}" if channel else what,
                 "message": title, "tags": ["wastebasket"], "click": click}
-    if kind == "vpn_server_changed":
+    if kind in ("vpn_server_changed", "feeds_vpn_changed"):
         to = data.get("to") or {}
         where = ", ".join(part for part in (to.get("city"), to.get("country")) if part)
         address = to.get("public_ip") or "a new address"
-        return {"title": "New VPN server for TubeArchivist",
+        whose = "TubeArchivist" if kind == "vpn_server_changed" else "the feed reader"
+        return {"title": f"New VPN server for {whose}",
                 "message": f"{address}{' in ' + where if where else ''} ({data.get('why') or 'asked'}, "
                            f"{data.get('by') or ''})".replace(", )", ")"),
                 "tags": ["globe_with_meridians"]}

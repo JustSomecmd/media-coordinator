@@ -108,6 +108,12 @@ def valid_url(url: str) -> bool:
 
 
 class VpnSwitcher(threading.Thread):
+    """TubeArchivist's gluetun; the feed reader's own is `FeedsVpn` in feeds_vpn.py (0.33.0)."""
+
+    WHOSE = "TubeArchivist"
+    PREFIX = "vpn"                     # of what it keeps in `meta`
+    EVENT = "vpn_server_changed"
+
     def __init__(self, db, events: Events | None, ta, connections, stopping: threading.Event, say=None,
                  clock=time.time, gluetun_factory=Gluetun, wait=None):
         super().__init__(name="vpn", daemon=True)
@@ -129,14 +135,21 @@ class VpnSwitcher(threading.Thread):
 
     # -- settings ------------------------------------------------------------------------------
 
+    def settings(self) -> dict | None:
+        return self.connections.gluetun()
+
+    def avoid(self) -> set[str]:
+        """Addresses that count as the old one when it lands on them."""
+        return set()
+
     def client(self) -> Gluetun | None:
-        settings = self.connections.gluetun()
+        settings = self.settings()
         if not settings:
             return None
         return self.gluetun_factory(settings["url"], settings["key"])
 
     def attempts(self) -> int:
-        value = self.db.get_meta("vpn_attempts")
+        value = self.db.get_meta(self.PREFIX + "_attempts")
         try:
             return max(0, min(ATTEMPTS_MAX, int(value))) if value is not None else DEFAULT_ATTEMPTS
         except ValueError:
@@ -145,7 +158,7 @@ class VpnSwitcher(threading.Thread):
     def set_attempts(self, attempts: int) -> None:
         if not 0 <= attempts <= ATTEMPTS_MAX:
             raise ValueError(f"attempts are 0 to {ATTEMPTS_MAX}")
-        self.db.set_meta("vpn_attempts", str(attempts))
+        self.db.set_meta(self.PREFIX + "_attempts", str(attempts))
 
     def _json(self, key: str, default):
         try:
@@ -155,10 +168,10 @@ class VpnSwitcher(threading.Thread):
         return value if value is not None else default
 
     def history(self) -> list[dict]:
-        return self._json("vpn_history", [])
+        return self._json(self.PREFIX + "_history", [])
 
     def spell(self) -> dict | None:
-        return self._json("vpn_spell", None)
+        return self._json(self.PREFIX + "_spell", None)
 
     # -- what's told to it ---------------------------------------------------------------------
 
@@ -190,39 +203,40 @@ class VpnSwitcher(threading.Thread):
         self.state["switching"] = True
         started = self.clock()
         try:
-            with self.activity.task("vpn", "Picking a new VPN server for TubeArchivist") as job:
+            with self.activity.task(self.PREFIX, f"Picking a new VPN server for {self.WHOSE}") as job:
                 try:
                     before = client.public_ip()
                 except GluetunError:
                     before = {}
+                avoid = self.avoid()
                 after: dict = {}
                 tries = 0
                 for tries in range(1, SAME_SERVER_TRIES + 1):
-                    job.update("vpn", detail=f"Reconnecting (try {tries})")
+                    job.update(self.PREFIX, detail=f"Reconnecting (try {tries})")
                     client.set_status("stopped")
                     self.wait(2)
                     client.set_status("running")
                     after = self.connected(client)
-                    if not before.get("public_ip") or after.get("public_ip") != before.get("public_ip"):
+                    if after.get("public_ip") not in avoid | {before.get("public_ip")}:
                         break
-                    log.info("Gluetun came back on the same address; trying again")
+                    log.info("Gluetun came back on an address to avoid; trying again")
             result = {"at": iso(self.clock()), "why": why, "by": by, "from": before, "to": after,
                       "tries": tries, "seconds": round(self.clock() - started, 1), **(detail or {})}
             same = before.get("public_ip") and after.get("public_ip") == before.get("public_ip")
             result["same_address"] = bool(same)
-            self.db.set_meta("vpn_history", json.dumps(([result] + self.history())[:HISTORY_KEPT]))
+            self.db.set_meta(self.PREFIX + "_history", json.dumps(([result] + self.history())[:HISTORY_KEPT]))
             where = ", ".join(part for part in (after.get("city"), after.get("country")) if part)
             self.say("info" if not same else "warning",
-                     f"New VPN server for TubeArchivist ({why}): {after.get('public_ip') or 'address unknown'}"
+                     f"New VPN server for {self.WHOSE} ({why}): {after.get('public_ip') or 'address unknown'}"
                      + (f" in {where}" if where else "") + (" (the same address as before)" if same else ""))
             if self.events is not None:
-                self.events.add("vpn_server_changed", {k: result[k] for k in ("why", "by", "from", "to", "same_address")})
+                self.events.add(self.EVENT, {k: result[k] for k in ("why", "by", "from", "to", "same_address")})
             self.state["error"] = None
             self.carry_on(why, detail or {})
             return result
         except GluetunError as err:
             self.state["error"] = str(err)
-            self.say("warning", f"Couldn't pick a new VPN server: {err}")
+            self.say("warning", f"Couldn't pick a new VPN server for {self.WHOSE}: {err}")
             raise
         finally:
             self.state["switching"] = False

@@ -489,6 +489,11 @@ class Watcher:
         return {"channel_id": feed["channel_id"], "kind": feed["kind"], "etag": feed["etag"],
                 "last_modified": feed["last_modified"]}
 
+    def failed_feeds_again(self) -> None:
+        """(0.33.0) Feeds that failed are read again now, as the feed reader has a new address."""
+        self.db.execute("UPDATE feeds SET next_poll=? WHERE errors > 0", (self.now(),))
+        self.feeds_wake()
+
     def wait_for_feed(self, wait: float) -> dict | None:
         """claim_feed(), waiting up to `wait` seconds for a feed to come due."""
         deadline = time.monotonic() + max(0.0, wait)

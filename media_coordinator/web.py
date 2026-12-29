@@ -243,6 +243,7 @@ class Services:
         self.seen = seen
         self.videos = None   # VideoLookup (0.19.0)
         self.vpn = None      # VpnSwitcher (0.21.0)
+        self.feeds_vpn = None      # FeedsVpn (0.33.0)
         self.playlists = None   # Playlists (0.24.0)
         self.on_youtube = None  # YouTubeChannels (0.26.0)
         self.removed_checks = None  # RemovedChecks (0.31.0)
@@ -751,6 +752,7 @@ class Page:
         parts.append(self.reindex_panel())
         parts.append(self.seen_panel())
         parts.append(self.vpn_panel())
+        parts.append(self.feeds_vpn_panel())
         parts.append(self.youtube_panel())
         parts.append(self.subscribers_panel())
         parts.append(self.account_panel())
@@ -875,10 +877,35 @@ class Page:
                 "that hasn't happened 6 hours after it was asked counts as a try.</p></div>")
 
     def vpn_panel(self) -> str:
-        vpn = self.services.vpn
+        return self.gluetun_panel(self.services.vpn, "gluetun", "TubeArchivist's VPN (gluetun)", "http://gluetun:8000",
+                                  "New servers when YouTube blocks TubeArchivist", "",
+                                  "When YouTube's bot detection stops a TubeArchivist task, or a download fails "
+                                  "with HTTP 403, the coordinator has gluetun reconnect, which picks a server at random from what "
+                                  "its settings allow, then starts TubeArchivist's download queue again (with the 403 downloads "
+                                  "first). The number above is how many times it does that for one spell of blocks; 0 means "
+                                  "never by itself. A spell ends when something downloads again, or after 6 hours without a "
+                                  "block. The key is from the role in gluetun's <code>/gluetun/auth/config.toml</code>, which "
+                                  "needs <code>GET /v1/vpn/status</code>, <code>PUT /v1/vpn/status</code> and "
+                                  "<code>GET /v1/publicip/ip</code>. Empty the address to forget gluetun.")
+
+    def feeds_vpn_panel(self) -> str:
+        """(0.33.0)"""
+        return self.gluetun_panel(self.services.feeds_vpn, "feeds-gluetun", "The feed reader's VPN (gluetun)",
+                                  "http://feeds-vpn:8000", "New servers when YouTube turns the feed reader away",
+                                  "leave empty to use the key of TubeArchivist's" if self.services.connections.gluetun() else "",
+                                  "For a feed reader behind a gluetun of its own. When YouTube turns it away (bot detection, or "
+                                  "HTTP 429 or 403, from three feeds in a row or once for a channel's page or a video), the "
+                                  "coordinator has that gluetun reconnect and asks again at once. The number above is how many "
+                                  "times it does that for one spell; 0 means never by itself. A spell ends 6 hours after its "
+                                  "last new server, or once it has worked again for 10 minutes. It tries again if it "
+                                  "lands on TubeArchivist's address. A feed's 404 or 500 doesn't count: YouTube gives "
+                                  "those to everyone at times. This gluetun needs the same role in its "
+                                  "<code>/gluetun/auth/config.toml</code> as TubeArchivist's. Empty the address to forget it.")
+
+    def gluetun_panel(self, vpn, form: str, title: str, example: str, attempts: str, no_key: str, hint: str) -> str:
         if vpn is None:
             return ""
-        settings = self.services.connections.gluetun()
+        settings = vpn.settings()
         now = time.time()
         lines = []
         if settings:
@@ -909,28 +936,21 @@ class Page:
                              f"(since {esc(ago(spell.get('started'), now))}).</p>")
             if vpn.state["error"]:
                 lines.append(f"<p class=\"bad\">{esc(vpn.state['error'])}</p>")
-            lines.append("<form method=\"post\" action=\"settings/gluetun/switch\">"
+            lines.append(f"<form method=\"post\" action=\"settings/{form}/switch\">"
                          "<input type=\"hidden\" name=\"go\" value=\"1\"><button>Pick a new VPN server</button></form>")
         else:
             lines.append("<p>Not set up.</p>")
-        return ("<div class=\"panel\"><h2>TubeArchivist's VPN (gluetun)</h2>" + "".join(lines) +
-                "<form method=\"post\" action=\"settings/gluetun\" class=\"stack\">"
+        return (f"<div class=\"panel\"><h2>{title}</h2>" + "".join(lines) +
+                f"<form method=\"post\" action=\"settings/{form}\" class=\"stack\">"
                 f"<label>Control server address<input type=\"text\" name=\"url\" "
-                f"value=\"{esc((settings or {}).get('url') or '')}\" placeholder=\"http://gluetun:8000\" "
+                f"value=\"{esc((settings or {}).get('url') or '')}\" placeholder=\"{example}\" "
                 "spellcheck=\"false\"></label>"
                 "<label>API key<input type=\"password\" name=\"key\" autocomplete=\"off\" spellcheck=\"false\" "
-                f"placeholder=\"{'leave empty to keep the saved one' if settings else ''}\"></label>"
-                f"<label>New servers when YouTube blocks TubeArchivist <input type=\"number\" name=\"attempts\" "
+                f"placeholder=\"{'leave empty to keep the saved one' if settings else no_key}\"></label>"
+                f"<label>{attempts} <input type=\"number\" name=\"attempts\" "
                 f"min=\"0\" max=\"10\" value=\"{vpn.attempts()}\"></label>"
                 "<button>Check and save</button></form>"
-                "<p class=\"hint\">When YouTube's bot detection stops a TubeArchivist task, or a download fails "
-                "with HTTP 403, the coordinator has gluetun reconnect, which picks a server at random from what "
-                "its settings allow, then starts TubeArchivist's download queue again (with the 403 downloads "
-                "first). The number above is how many times it does that for one spell of blocks; 0 means "
-                "never by itself. A spell ends when something downloads again, or after 6 hours without a "
-                "block. The key is from the role in gluetun's <code>/gluetun/auth/config.toml</code>, which "
-                "needs <code>GET /v1/vpn/status</code>, <code>PUT /v1/vpn/status</code> and "
-                "<code>GET /v1/publicip/ip</code>. Empty the address to forget gluetun.</p></div>")
+                f"<p class=\"hint\">{hint}</p></div>")
 
     def seen_panel(self) -> str:
         seen = self.services.seen
@@ -1836,6 +1856,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                                                                                      "links", "progress", "lists",
                                                                                      "account", "account/playlists",
                                                                                      "reindex", "subscribers", "seen", "watched", "gluetun",
+                                                                                     "feeds-gluetun",
                                                                                      "youtube",
                                                                                      "server"):
             self.post_connection(path[len("/settings/"):], form, session_id)
@@ -1943,7 +1964,8 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
         services = self.page.services
         flash = None
         if not form and what in ("jellyfin", "archiver", "ntfy", "progress", "account", "reindex", "subscribers",
-                                 "server", "seen", "watched", "gluetun", "gluetun/switch", "youtube", "youtube/read"):
+                                 "server", "seen", "watched", "gluetun", "gluetun/switch", "youtube", "youtube/read",
+                                 "feeds-gluetun", "feeds-gluetun/switch"):
             # Nothing arrived (a body the coordinator couldn't read): saving would empty these settings.
             self.set_flash(session_id, "bad", "The form arrived empty, so nothing was changed. Reload the page "
                                               "and try again.")
@@ -2080,8 +2102,9 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 on_youtube.turn(form.get("on") == "yes")
                 flash = ("ok", "Saved: channels' pages are read once a day." if on_youtube.on() else
                          "Saved: channels' pages aren't read any more. Counts already read are used for 3 days.")
-        elif what == "gluetun":
-            vpn = services.vpn
+        elif what in ("gluetun", "feeds-gluetun"):
+            vpn, save = ((services.vpn, services.connections.set_gluetun) if what == "gluetun" else
+                         (services.feeds_vpn, services.connections.set_feeds_gluetun))
             url = form.get("url", "").strip()
             key = form.get("key", "").strip()
             try:
@@ -2090,28 +2113,29 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                     raise ValueError("this coordinator can't switch servers")
                 vpn.set_attempts(attempts)
                 if not url:
-                    services.connections.set_gluetun(None, None)
+                    save(None, None)
                     flash = ("ok", "Gluetun forgotten: no more new servers.")
                 else:
                     if not valid_gluetun_url(url):
                         raise ValueError("the address should start with http:// or https://")
-                    keep = not key and bool(services.connections.gluetun())
-                    if not key and not keep:
+                    held = vpn.settings() or (services.connections.gluetun() if what == "feeds-gluetun" else None)
+                    if not key and not held:
                         raise ValueError("an API key is needed")
-                    check = Gluetun(url, key or services.connections.gluetun()["key"], timeout=5)
+                    key = key or held["key"]
+                    check = Gluetun(url, key, timeout=5)
                     try:
                         address = check.public_ip()
                         status = check.status()
                     except GluetunError as err:
                         raise ValueError(str(err)) from err
-                    services.connections.set_gluetun(url, key, keep_key=keep)
+                    save(url, key)
                     flash = ("ok", f"Saved and checked: the VPN is {status or 'unknown'}, on "
                                    f"{address.get('public_ip') or 'an unknown address'}.")
             except ValueError as err:
                 flash = ("bad", f"Nothing saved: {err}.")
-        elif what == "gluetun/switch":
-            vpn = services.vpn
-            if vpn is None or not services.connections.gluetun():
+        elif what in ("gluetun/switch", "feeds-gluetun/switch"):
+            vpn = services.vpn if what == "gluetun/switch" else services.feeds_vpn
+            if vpn is None or not vpn.settings():
                 flash = ("bad", "Gluetun isn't set up.")
             elif vpn.state["switching"]:
                 flash = ("bad", "A new server is already being picked.")

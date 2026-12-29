@@ -198,7 +198,7 @@ class FeedReader:
             fetched = youtube.fetch_feed(youtube.feed_url(self.cfg.feed_base, channel_id, kind),
                                          feed.get("etag"), feed.get("last_modified"))
         except youtube.FeedError as err:
-            return {**result, "status": "error", "error": str(err)}
+            return {**result, "status": "error", "error": str(err), "refused": err.refused}
         if fetched.entries is None:
             return {**result, "status": "not_modified", "etag": fetched.etag, "last_modified": fetched.last_modified}
         return {**result, "status": "ok", "etag": fetched.etag, "last_modified": fetched.last_modified,
@@ -213,7 +213,8 @@ class FeedReader:
         try:
             found = youtube.fetch_channel(self.cfg.feed_base, job["channel_id"], bool(job.get("about")), gap)
         except youtube.FeedError as err:
-            return {"channel_id": job["channel_id"], "status": "error", "error": str(err)}
+            return {"channel_id": job["channel_id"], "status": "error", "error": str(err),
+                    "refused": err.refused}
         return {"channel_id": job["channel_id"], "status": "ok", "error": None, **found}
 
     def check_video(self, job: dict) -> dict:
@@ -226,9 +227,10 @@ class FeedReader:
             verdict, words = youtube.fetch_video(self.cfg.feed_base, job["video_id"], self._visitors, gap)
         except youtube.FeedError as err:
             self._visitors.clear()
-            return {**result, "error": str(err)}
+            return {**result, "error": str(err), "refused": err.refused}
         if verdict == "refused":
-            return {**result, "error": f"YouTube turned the feed reader away: {words}"}
+            self._visitors.clear()           # the next try is as someone new, maybe from another address
+            return {**result, "error": f"YouTube turned the feed reader away: {words}", "refused": "bot detection"}
         return {**result, "status": "ok", "verdict": verdict, "words": words}
 
     def read_one(self, wait: float = LONG_POLL) -> bool:

@@ -89,6 +89,11 @@ class RemovedChecks:
 
     # -- the feed reader's calls -------------------------------------------------------------
 
+    def try_again(self) -> None:
+        """(0.33.0) The feed reader leaves from another address now: no more waiting after a refusal."""
+        with self.lock:
+            self.errors, self.retry_at = 0, 0.0
+
     def claim(self) -> dict | None:
         """The next video to ask YouTube about: new ones first, then those never asked about."""
         with self.lock:

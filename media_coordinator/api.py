@@ -30,7 +30,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.25"
+CONTRACT = "0.26"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -1035,6 +1035,12 @@ class ApiMixin:
             wait = min(max(float(query.get("wait") or 0), 0.0), 30.0)
         except ValueError:
             wait = 0.0
+        vpn = self.page.services.feeds_vpn
+        if vpn is not None and vpn.paused():                            # (0.33.0) its VPN is reconnecting
+            self.watcher.reader_seen = self.watcher.now()
+            if vpn.hold(wait):
+                self.send(204, b"", "application/json")
+                return
         checks = self.page.services.removed_checks
         if checks is not None and query.get("videos") == "yes":         # (0.31.0)
             video = checks.claim()
@@ -1053,6 +1059,18 @@ class ApiMixin:
         else:
             self.api_json(200, {"feed": feed})
 
+    def reported(self, part: str, report: dict, take, nothing):
+        """(0.33.0) `take(report)`, unless a new VPN server for the feed reader cut this read off: what
+        was handed out then comes round again by itself. The feed reader's VPN hears of the rest."""
+        vpn = self.page.services.feeds_vpn
+        if vpn is None:
+            return take(report)
+        if vpn.cut_off(report):
+            return nothing
+        result = take(report)
+        vpn.heard_from(part, report)
+        return result
+
     def api_channel_read(self) -> None:
         """(0.26.0) What the feed reader found on a channel's page."""
         report = self.read_json()
@@ -1062,7 +1080,7 @@ class ApiMixin:
         elif not isinstance(report, dict) or report.get("status") not in ("ok", "error"):
             self.api_error(400, "bad_request", "Expected what a channel's page gave (see the contract)")
         else:
-            self.api_json(200, {"kept": on_youtube.report(report)})
+            self.api_json(200, {"kept": self.reported("channels", report, on_youtube.report, False)})
 
     def api_video_check(self) -> None:
         """(0.31.0) What YouTube told the feed reader about a video."""
@@ -1073,7 +1091,7 @@ class ApiMixin:
         elif not isinstance(report, dict) or report.get("status") not in ("ok", "error"):
             self.api_error(400, "bad_request", "Expected what YouTube said of a video (see the contract)")
         else:
-            self.api_json(200, {"kept": checks.report(report)})
+            self.api_json(200, {"kept": self.reported("videos", report, checks.report, False)})
 
     def api_read(self) -> None:
         report = self.read_json()
@@ -1081,4 +1099,4 @@ class ApiMixin:
                 or not isinstance(report.get("entries", []), list):
             self.api_error(400, "bad_request", "Expected a feed read report (see the contract)")
             return
-        self.api_json(200, {"new": self.watcher.report_read(report)})
+        self.api_json(200, {"new": self.reported("feeds", report, self.watcher.report_read, 0)})

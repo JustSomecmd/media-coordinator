@@ -92,6 +92,11 @@ class YouTubeChannels:
             "ORDER BY y.read IS NOT NULL, y.tried IS NOT NULL, y.tried, c.channel_id")
         return [dict(r) for r in rows if youtube.CHANNEL_ID.fullmatch(r["channel_id"])]
 
+    def try_again(self) -> None:
+        """(0.33.0) The feed reader leaves from another address now: no more waiting after a refusal."""
+        with self.lock:
+            self.errors, self.retry_at = 0, 0.0
+
     def claim(self) -> dict | None:
         """The next channel to read, or None when none is due."""
         if not self.on():
