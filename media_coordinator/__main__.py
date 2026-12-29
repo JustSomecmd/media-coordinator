@@ -32,6 +32,7 @@ from .seen import Seen
 from .videos import VideoLookup
 from .youtube_channels import YouTubeChannels
 from .playlists import Playlists
+from .segments import Segments
 from .topics import Topics
 from .feeds_vpn import FeedsVpn
 from .vpn import VpnSwitcher
@@ -131,6 +132,18 @@ def connect_topics(db, events, lists, seen, playlists, subscribers, stopping) ->
     return topics
 
 
+def connect_segments(db, events, lists) -> Segments:
+    """(0.36.0) The segments marked by hand, told when TubeArchivist's videos were read whole."""
+    segments = Segments(db, events)
+    other = lists.on_read_whole
+
+    def read_whole():
+        other()
+        segments.read_whole()
+    lists.on_read_whole = read_whole
+    return segments
+
+
 def connect_search(db, events, ta, lists, videos, stopping) -> Search:
     """(0.28.0) The search, told of every change to what it looks in, beside the topics."""
     search = Search(db, ta, lists, videos, stopping)
@@ -211,6 +224,7 @@ def run_coordinator(cfg: config.Config) -> int:
                                               watcher.stopping)
     search = services.search = connect_search(db, events, watcher.ta, lists, services.videos, watcher.stopping)
     services.client_configs = ClientConfigs(cfg, db)
+    services.segments = connect_segments(db, events, lists)
     services.vpn = vpn
     services.on_youtube = YouTubeChannels(db, watcher)
     services.removed_checks = checks

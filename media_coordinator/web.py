@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import VERSION, youtube
-from .api import APP_STREAM_LIMIT, PLAYLIST_PATH, ApiMixin
+from .api import APP_STREAM_LIMIT, PLAYLIST_PATH, SEGMENT_PATH, ApiMixin
 from .auth import COOKIE, MIN_PASSWORD, SESSION_SECONDS, Auth
 from .config import Config
 from .db import DB
@@ -250,6 +250,7 @@ class Services:
         self.topics = None      # Topics (0.27.0)
         self.search = None      # Search (0.28.0)
         self.client_configs = None   # ClientConfigs (0.28.0)
+        self.segments = None         # Segments (0.36.0)
         self.subscribers = subscribers
         self.activity = activity
         self.server_settings = settings
@@ -297,6 +298,8 @@ class Services:
             extra += ["holdings"]
         if self.client_configs is not None:
             extra += ["client_configs"]
+        if self.segments is not None:
+            extra += ["segments"]
         if self.progress is not None:
             extra += ["history", "watched_rule"]
         if self.vpn is not None and self.connections.gluetun():
@@ -1806,6 +1809,10 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
             device = self.api_device("app")
             if device is not None:
                 self.api_client_configs("PUT", None, device)
+        elif SEGMENT_PATH.fullmatch(path) and method in ("PUT", "DELETE"):
+            device = self.api_device("app")
+            if device is not None:
+                self.api_segment_change(method, *SEGMENT_PATH.fullmatch(path).groups(), device)
         elif path == "/api/watched-rule" and method == "PUT":
             device = self.api_device("app")
             if device is not None:

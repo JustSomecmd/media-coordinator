@@ -24,13 +24,14 @@ from .vpn import GluetunError
 from .client_configs import ConfigError
 from .playlists import PlaylistError
 from .search import LIMIT_MAX
+from .segments import YOUTUBE_ID, SegmentError
 from .topics import TopicError
 from .push import DEFAULT_TYPES, PUSH_TYPES, PushError, check_endpoint, check_keys
 from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.26"
+CONTRACT = "0.27"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -43,6 +44,8 @@ REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{20,100}")
 CHANNEL_VIDEOS = re.compile(r"/api/channels/([A-Za-z0-9_-]{1,64})/videos")
 TOPIC_PATH = re.compile(r"/api/topics/(t_[a-z0-9]{1,40}|unsorted)(/videos)?")
 TOPIC_PIN = re.compile(r"/api/topics/pins/([A-Za-z0-9_-]{1,64})")
+SEGMENTS_PATH = re.compile(r"/api/segments/([A-Za-z0-9_-]{11})")
+SEGMENT_PATH = re.compile(r"/api/segments/([A-Za-z0-9_-]{11})/([A-Za-z0-9_-]{1,64})")
 PLAYLIST_PATH = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})")
 PLAYLIST_ACTION = re.compile(r"/api/playlists/([A-Za-z0-9_-]{1,80})/(add|remove|move|rename|changed)")
 
@@ -131,6 +134,9 @@ class ApiMixin:
             device = self.api_device("app")
             if device is not None:
                 self.api_client_configs("GET", path[len("/api/client-configs/"):] or None, device)
+        elif path == "/api/segments" or SEGMENTS_PATH.fullmatch(path):
+            if self.api_device("app") is not None:
+                self.api_segments(path)
         elif path == "/api/vpn":
             if self.api_device("app") is not None:
                 self.api_vpn()
@@ -843,6 +849,38 @@ class ApiMixin:
                     kept.append({**item, "video": videos[item["youtube_id"]]})
             items = kept
         self.api_json(200, {"items": items})
+
+    def api_segments(self, path: str) -> None:
+        """(0.36.0) The segments marked by hand: one video's, or many videos' at once."""
+        segments = self.page.services.segments
+        if segments is None:
+            self.api_error(404, "not_found", "No such endpoint")
+            return
+        one = SEGMENTS_PATH.fullmatch(path)
+        if one:
+            self.api_json(200, {"youtube_id": one.group(1), "segments": segments.of([one.group(1)]).get(one.group(1), [])})
+            return
+        ids = list(dict.fromkeys(v for v in (self.query().get("youtube_ids") or "").split(",") if v))
+        if not ids or len(ids) > MAX_ASKED or not all(YOUTUBE_ID.fullmatch(v) for v in ids):
+            self.api_error(400, "bad_request", f"Send youtube_ids=a,b, up to {MAX_ASKED} YouTube IDs")
+            return
+        found = segments.of(ids)
+        self.api_json(200, {"videos": [{"youtube_id": v, "segments": found[v]} for v in ids if v in found]})
+
+    def api_segment_change(self, method: str, youtube_id: str, segment_id: str, device: dict) -> None:
+        segments = self.page.services.segments
+        if segments is None:
+            self.api_error(404, "not_found", "No such endpoint")
+        elif method == "DELETE":
+            if segments.delete(youtube_id, segment_id, device["name"]):
+                self.api_json(200, {"deleted": True})
+            else:
+                self.api_error(404, "not_found", "No such segment")
+        else:
+            try:
+                self.api_json(200, segments.put(youtube_id, segment_id, self.read_json(), device["name"]))
+            except SegmentError as err:
+                self.api_error(err.status, err.code, str(err))
 
     def api_continue_change(self, off: bool, device: dict) -> None:
         """(0.32.0) Takes videos off Continue watching, or puts them back."""

@@ -186,7 +186,7 @@ class ChannelsTest(unittest.TestCase):
         self.assertEqual((row["subs"], row["videos"], row["views"], row["joined"], len(row["country"])),
                          (None, None, None, None, 80))
         self.assertEqual(self.call("POST", "/api/feeds/channel", {"status": "maybe"}, token=self.feeds_token)[0], 400)
-        self.assertEqual(self.call("GET", "/api/ping")[1]["contract"], "0.26")
+        self.assertEqual(self.call("GET", "/api/ping")[1]["contract"], "0.27")
         self.assertIn("youtube_channels", self.call("GET", "/api/ping")[1]["features"])
 
     def test_every_channel_once_a_day_spread_over_it(self):

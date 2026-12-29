@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.26)
+# media-coordinator API contract (v0.27)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,10 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.27 (coordinator 0.36.0, from the Tubedroid chat's request of 2026-12-29 in
+  `claude/coordinator-request-segments.md`, asked for by the user):** segments of a video marked by hand, to
+  skip as SponsorBlock's are: `/api/segments` and the event `segments_changed` (feature `segments`). Nothing
+  in v0.26 changed.
 - **v0.26, with a stop button in coordinator 0.35.0 (2026-12-29, asked for by the user):** while feed reads
   are stopped on the main page, `GET /api/feeds/next` answers `204`. `refused` can be `HTTP 503`. No call changed.
 - **v0.26, slower in coordinator 0.34.0 (2026-12-29, asked for by the user):** videos marked as removed are
@@ -203,6 +207,8 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/progress?youtube_id=&jellyfin_id=` | `app` | (v0.4) The places kept for these. |
 | `GET /api/progress?since=<time>` | `app` | (v0.4) Every place saved at or after a time. |
 | `GET /api/continue?limit=12&video=1` | `app` | (v0.4) TubeArchivist videos started and not finished, last played first. `video=1` (v0.14): with TubeArchivist's video on each. |
+| `GET /api/segments/<youtube_id>`, `GET /api/segments?youtube_ids=a,b` | `app` | (v0.27) The segments marked by hand in a video, or in many (Segments marked by hand, below). |
+| `PUT` and `DELETE /api/segments/<youtube_id>/<id>` | `app` | (v0.27) Make or change one, and delete it. |
 | `POST /api/continue/remove`, `POST /api/continue/restore` | `app` | (v0.25) Take videos off Continue watching with their places kept, and put them back. |
 | `GET /api/history?date=2026-12-20&video=1` | `app` | (v0.11) What was watched that day, in the order first played (Progress, below). `video=1` (v0.14): with TubeArchivist's video on its videos. |
 | `POST /api/seen` | `app` | (v0.12) These videos' pages were opened (Seen videos, below). |
@@ -306,6 +312,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
   - `channels_changed` (v0.22): `POST /api/channels/changed`. Listed with `topics`;
   - `search` (v0.23): `GET /api/search`. Listed while the coordinator has a TubeArchivist token;
   - `client_configs` (v0.23): `/api/client-configs`;
+  - `segments` (v0.27): `/api/segments` and the `segments_changed` event;
   - `settings` (v0.8): `/api/settings` and the `settings_changed` event;
   - `playlist_sessions` (v0.8): `/api/playlist-sessions` and the `playlist_session_changed`
     event;
@@ -1530,6 +1537,41 @@ GET /api/search?q=harbor&channels=10&playlists=10&videos=30&videos_page=1
 7. **The order:** fewest typos first (none before any), then fewest beginnings that aren't whole words,
    then the words next to each other as typed. After that, videos by newest download, channels by how
    many videos they have here, playlists by how many of theirs are downloaded.
+
+### Segments marked by hand (v0.27)
+
+Parts of a TubeArchivist video the user marked in an app, to skip as SponsorBlock's are. Feature
+`segments`. TubeArchivist can't take them: its own come from sponsor.ajay.app alone and are read anew at
+every reindex. So they're the coordinator's, and an app reads both. Nothing is sent to SponsorBlock.
+
+```
+GET /api/segments/<youtube_id>
+→ {"youtube_id": "…", "segments": [{"id": "1b4e28ba-…", "start": 252.0, "end": 311.5, "category": "sponsor",
+                                    "device": "Pixel", "changed": "2026-12-29T16:30:00+00:00"}]}
+
+GET /api/segments?youtube_ids=a,b
+→ {"videos": [{"youtube_id": "…", "segments": […]}]}
+
+PUT /api/segments/<youtube_id>/<id>      {"start": 252.0, "end": 311.5, "category": "sponsor"}   → the segment
+DELETE /api/segments/<youtube_id>/<id>   → {"deleted": true}
+```
+
+- **The app makes the `id`** (a UUID; letters, figures, `-` and `_`, up to 64), so one sent twice is one
+  segment. A `PUT` for one that's there changes it; the same again changes nothing and tells no one.
+- **The last to arrive counts.** There's no time in a `PUT`, so one kept offline and sent later goes over a
+  change made since, and brings back a segment deleted since.
+- **By start,** the earliest first. A video without any answers an empty list; asked about many (up to 100),
+  those without any are left out.
+- **`category`:** `sponsor`, `selfpromo`, `interaction`, `intro`, `outro`, `preview`, `filler` or
+  `music_offtopic`.
+- **`start` and `end`** are seconds in TubeArchivist's file, kept to the millisecond: `start` 0 or more, `end`
+  at least a second later. They aren't checked against the video's length, and segments may overlap.
+- **Refused for good:** `400 bad_request`, and `409 too_many` for a new one past 100 in a video. `DELETE` of one
+  that's gone: `404 not_found`.
+- **`segments_changed` event** (kept and numbered): `{"youtube_id", "device"}`, for each one made, changed or
+  deleted.
+- **How long:** until 30 days after TubeArchivist's video is deleted. For a video TubeArchivist never got, a
+  year after the last change. No event tells of that. They're in the coordinator's nightly copy.
 
 ### The apps' own configurations (v0.23)
 
