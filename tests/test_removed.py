@@ -153,7 +153,7 @@ class ChecksTest(unittest.TestCase):
         self.yt.videos[video_id] = play
         self.lists.check_removed(force=True)
 
-    def ask(self, seconds: float = 20) -> str | None:
+    def ask(self, seconds: float = 400) -> str | None:
         """The feed reader's next question, asked and reported."""
         self.now[0] += seconds
         job = self.checks.claim()
@@ -231,8 +231,9 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.listed(), {B: "private"})
         self.assertIsNone(self.ask(3 * 24 * HOUR))           # asked twice is enough
         self.assertEqual(len(self.told()), 2)
-        self.yt.videos[A] = GONE                             # gone after all, a week on
-        self.assertEqual(self.ask(4 * 24 * HOUR), A)
+        self.yt.videos[A] = GONE                             # gone after all, a month on
+        self.assertIsNone(self.ask(4 * 24 * HOUR))
+        self.assertEqual(self.ask(24 * 24 * HOUR), A)
         self.assertEqual((self.listed(), len(self.told())), ({A: "removed", B: "private"}, 3))
 
     def test_refused_decides_nothing_and_waits(self):
@@ -242,13 +243,34 @@ class ChecksTest(unittest.TestCase):
         self.ask()
         self.assertEqual((self.listed(), self.told()), ({}, []))
         self.assertIn("bot", self.checks.summary()["last"]["error"])
-        self.assertIsNone(self.ask(0.9 * HOUR))
-        self.assertEqual(self.ask(0.2 * HOUR), A)
-        self.assertIsNone(self.ask(1.9 * HOUR))              # then two hours
+        self.assertIsNone(self.ask(0.2 * HOUR))
+        self.assertEqual(self.ask(0.1 * HOUR), A)
+        self.assertIsNone(self.ask(0.4 * HOUR))              # then half an hour
         self.yt.videos[A] = GONE
         self.assertEqual(self.ask(0.2 * HOUR), A)
         self.assertEqual(self.listed(), {A: "removed"})
         self.assertEqual(len(self.said), 2)                  # refused once, and the video
+
+    def test_after_a_refusal_another_video_first(self):
+        self.lists.check_removed()
+        self.update()
+        self.mark(A, BOT)
+        self.mark(B, GONE)
+        self.assertEqual([self.ask(), self.ask(0.3 * HOUR), self.ask()], [A, B, A])
+        self.assertEqual(self.listed(), {B: "removed"})
+
+    def test_one_every_five_minutes_or_so(self):
+        self.lists.check_removed()
+        self.update()
+        for video in (A, B, C, D):
+            self.mark(video, GONE)
+        asked = []
+        for _ in range(200):
+            if self.ask(10):
+                asked.append(self.now[0])
+        gaps = [b - a for a, b in zip(asked, asked[1:])]
+        self.assertEqual(len(gaps), 3)
+        self.assertTrue(all(200 <= gap <= 410 for gap in gaps), gaps)
 
     def test_an_answer_it_doesnt_know(self):
         self.lists.check_removed()
@@ -279,7 +301,7 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.checks.claim(), {"video_id": A})
         self.assertIsNone(self.checks.claim())
         self.assertFalse(self.checks.report({"video_id": B, "status": "ok", "verdict": "removed"}))
-        self.assertEqual(self.ask(200), A)                   # a reader that died: handed out again
+        self.assertEqual(self.ask(400), A)                   # a reader that died: handed out again
 
     def test_check_all(self):
         self.lists.check_removed()

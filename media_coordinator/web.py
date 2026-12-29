@@ -894,7 +894,7 @@ class Page:
                                   "http://feeds-vpn:8000", "New servers when YouTube turns the feed reader away",
                                   "leave empty to use the key of TubeArchivist's" if self.services.connections.gluetun() else "",
                                   "For a feed reader behind a gluetun of its own. When YouTube turns it away (bot detection, or "
-                                  "HTTP 429 or 403, from three feeds in a row or once for a channel's page or a video), the "
+                                  "HTTP 429 or 403, for three feeds or two videos in a row, or one channel's page), the "
                                   "coordinator has that gluetun reconnect and asks again at once. The number above is how many "
                                   "times it does that for one spell; 0 means never by itself. A spell ends 6 hours after its "
                                   "last new server, or once it has worked again for 10 minutes. It tries again if it "
@@ -1268,13 +1268,15 @@ class Page:
 
         watching = f"<b>{plural(s['channels'], 'channel')}</b><span>{plural(s['feeds'], 'feed')}"
         if s["feeds_failing"]:
-            watching += f" · <em class=\"warn\">{s['feeds_failing']} failing</em>"
+            why = "; ".join(f"{n} × {_short(error or 'no reason', 60)}" for error, n in s["feed_errors"])
+            watching += f" · <em class=\"warn\">{s['feeds_failing']} failing</em> ({esc(why)})"
         if s["feeds_starting"]:
             watching += f" · {s['feeds_starting']} not read yet"
         watching += "</span>"
 
         poll = (f"<b>Every {s['poll_minutes']:g} min</b>"
-                f"<span>channels read from TubeArchivist {esc(ago(s['last_sync'], now))}</span>")
+                + ("<span class=\"warn\">slower for some hours, as YouTube turned feeds away</span>" if s["poll_slowed"] else
+                   f"<span>channels read from TubeArchivist {esc(ago(s['last_sync'], now))}</span>"))
         if s["last_sync_error"]:
             poll = f"<b>Every {s['poll_minutes']:g} min</b><span class=\"bad\">{esc(s['last_sync_error'])}</span>"
 
@@ -2190,7 +2192,7 @@ class Handler(ApiMixin, BaseHTTPRequestHandler):
                 flash = ("bad", "The lists aren't kept.")
             elif form.get("check") and services.removed_checks is not None:
                 count = services.removed_checks.check_all()
-                flash = ("ok", f"Checking {plural(count, 'video')} on YouTube again, two or so a minute. What's on the "
+                flash = ("ok", f"Checking {plural(count, 'video')} on YouTube again, one every 5 minutes or so. What's on the "
                                "apps' list stays there meanwhile.")
             else:
                 services.lists.read_again()

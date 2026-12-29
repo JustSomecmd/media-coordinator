@@ -30,6 +30,9 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.26, slower in coordinator 0.34.0 (2026-12-29, asked for by the user):** videos marked as removed are
+  checked one about every 5 minutes, and a new VPN server for the feed reader takes two different videos
+  turned away. No call changed.
 - **v0.26 (coordinator 0.33.0, asked for by the user on 2026-12-29):** the feed reader's own VPN gets a
   new server when YouTube turns the feed reader away. For apps only a new event, `feeds_vpn_changed`;
   nothing in v0.25 changed. For the feed reader: `refused` in its reports.
@@ -507,18 +510,22 @@ POST /api/feeds/video
   that's blocked in a country, sold, or for some ages is `available`.
 - **`status` `error`:** YouTube turned the reader away (bot detection, too many requests) or couldn't be
   reached. The next video waits an hour, twice as long after each in a row, 12 hours at most.
-- **One video at a time,** at least 15 seconds apart. One not reported within 3 minutes is handed out again.
+- **One video at a time,** about 5 minutes apart (0.34.0; 15 seconds before). One not reported within 3 minutes is handed out again.
 
 **Turned away by YouTube (v0.26):** a report with `status` `error`, about a feed, a channel or a video, has
 `refused`: why, when YouTube turned the reader away (`bot detection`, `HTTP 429`, `HTTP 403`), else `null`.
 A feed's 404 or 500 isn't that, as YouTube gives those to everyone at times.
 
 - **A new VPN server:** with the reader's own gluetun set up on the Settings page, the coordinator has it
-  reconnect after one such answer about a channel or a video, or three feeds in a row. At most 2 times
+  reconnect after one such answer about a channel, or in a row about two videos (0.34.0) or three channels'
+  feeds. At most 2 times
   (a setting, 0 for never) for one spell, which ends 6 hours after its last new server, or once what was
   turned away has worked again more than 10 minutes after it.
 - **Meanwhile** `GET /api/feeds/next` answers `204`, and a read cut off by the switch (up to a minute after
-  it) isn't counted. Then what was turned away is handed out again at once, in place of the waits above.
+  it) isn't counted. Then what was turned away is handed out again without the waits above, feeds spread out.
+- **Feeds slow down (0.34.0):** after three channels' feeds turned away in a row none is handed out for 10
+  minutes (twice as long each time again, 2 hours at most) or until there's a new address, and then each
+  comes round half as often, or a quarter. Every 6 hours without it that's halved, until it's as usual.
 
 ### Links (v0.3)
 
@@ -931,11 +938,11 @@ GET /api/removed?page=1&size=25
 - **`unavailable`** (v0.24): `reason` is `removed`, `account_terminated` (the channel's account is gone),
   `private` or `members_only`; take one you don't know as `removed`. `words` is what YouTube says, in English
   (or `null`), `since` when it came on the list, `checked` when YouTube was last asked.
-- **When it's checked** (v0.24): each newly marked video within a minute or so, and again a day later, when it
-  comes off the list if it's there after all. A video that's there stays off the list, and is asked about
-  again every week while TubeArchivist's mark stays. `checking` is how many marked videos YouTube hasn't
-  been asked about yet: they're not in the list or in `total`. After the update to 0.31.0 that's all of
-  them, two or so a minute. A video TubeArchivist's stats count as removed needn't be in the list.
+- **When it's checked** (v0.24; slower since 0.34.0): each newly marked video within some minutes, and again a
+  day later, when it comes off the list if it's there after all. A video that's there stays off the list, and
+  is asked about again every month while TubeArchivist's mark stays. `checking` is how many marked videos
+  YouTube hasn't been asked about yet: they're not in the list or in `total`. After the update to 0.31.0
+  that's all of them, one about every 5 minutes. A video TubeArchivist's stats count as removed needn't be in the list.
 - **How it's kept:** the coordinator reads TubeArchivist's video stats
   (`GET /api/stats/video/`, `active_false.doc_count`) every 15 minutes, and the list again whole
   when that count changes, and once a day whatever it is (one video back and another gone leaves

@@ -10,7 +10,9 @@ watched there is on the list the apps get and in the notifications.
 - **Listed at once,** with a reason: `removed`, `account_terminated`, `private` or `members_only`. It's
   asked again a day later, and taken off the list if it's there after all.
 - **There after all:** it goes on the list of videos to reindex, as only a reindex that works takes
-  TubeArchivist's mark off. While the mark stays it's asked about again every week.
+  TubeArchivist's mark off. While the mark stays it's asked about again every month.
+- **Slowly** (0.34.0): one about every 5 minutes, at uneven intervals. YouTube's player is where its bot
+  detection is, and two a minute (0.31.0) drew it.
 - **No answer** (bot detection, too many requests, words it doesn't know) decides nothing.
 """
 
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import threading
 import time
 
@@ -42,11 +45,11 @@ CREATE TABLE IF NOT EXISTS removed_checks (
 
 LISTED = ("removed", "account_terminated", "private", "members_only")
 AGAIN_AFTER = 24 * 3600.0
-THERE_EVERY = 7 * 24 * 3600.0
+THERE_EVERY = 30 * 24 * 3600.0
 UNDECIDED = 6 * 3600.0
-GAP = 15.0                 # the least time between two
+GAP = (200.0, 400.0)       # between two, somewhere in here
 LEASE = 180.0
-RETRY = 3600.0             # when YouTube refuses the feed reader; doubled each time, up to RETRY_MOST
+RETRY = 900.0              # when YouTube refuses the feed reader; doubled each time, up to RETRY_MOST
 RETRY_MOST = 12 * 3600.0
 IN_LIST = "c.verdict IN ('removed', 'account_terminated', 'private', 'members_only')"
 
@@ -60,7 +63,8 @@ class RemovedChecks:
         self.reindex = lambda youtube_id, refresh: None
         self.lock = threading.Lock()
         self.job: tuple[float, str] | None = None
-        self.last_job = 0.0
+        self.next_job = 0.0
+        self.refused: str | None = None        # the video YouTube last refused to answer about
         self.errors = 0
         self.retry_at = 0.0
         db.connect().executescript(SCHEMA)
@@ -84,7 +88,7 @@ class RemovedChecks:
     def check_all(self) -> int:
         """Every one again, listed or not, starting with the feed reader's next question."""
         with self.lock:
-            self.errors, self.retry_at, self.job = 0, 0.0, None
+            self.errors, self.retry_at, self.job, self.refused = 0, 0.0, None, None
             return self.db.execute("UPDATE removed_checks SET next=?, again=0", (self.clock(),)).rowcount
 
     # -- the feed reader's calls -------------------------------------------------------------
@@ -95,15 +99,17 @@ class RemovedChecks:
             self.errors, self.retry_at = 0, 0.0
 
     def claim(self) -> dict | None:
-        """The next video to ask YouTube about: new ones first, then those never asked about."""
+        """The next video to ask YouTube about: new ones first, then those never asked about. One YouTube
+        refused to answer about goes last, as another may tell whether it's the video or the address."""
         with self.lock:
             now = self.clock()
-            if now < self.retry_at or now - self.last_job < GAP or (self.job and now - self.job[0] < LEASE):
+            if now < self.retry_at or now < self.next_job or (self.job and now - self.job[0] < LEASE):
                 return None
             for row in self.db.all("SELECT youtube_id FROM removed_checks WHERE next <= ? "
-                                   "ORDER BY verdict IS NOT NULL, quiet, next, youtube_id", (now,)):
+                                   "ORDER BY youtube_id IS ?, verdict IS NOT NULL, quiet, next, youtube_id",
+                                   (now, self.refused)):
                 if youtube.VIDEO_ID.fullmatch(row["youtube_id"]):
-                    self.job, self.last_job = (now, row["youtube_id"]), now
+                    self.job, self.next_job = (now, row["youtube_id"]), now + random.uniform(*GAP)
                     return {"video_id": row["youtube_id"]}
         return None
 
@@ -122,11 +128,12 @@ class RemovedChecks:
                 error = str(report.get("error") or "the check failed")[:300]
                 self.retry_at = now + min(RETRY * 2 ** min(self.errors, 10), RETRY_MOST)
                 self.errors += 1
+                self.refused = youtube_id
                 self.db.set_meta("removed_checks_last", json.dumps({"at": now, "error": error}))
                 if before.get("error") != error:
                     self.say("warning", f"Checking videos removed from YouTube: {error}")
                 return False
-            self.errors = 0
+            self.errors, self.refused = 0, None
             self.db.set_meta("removed_checks_last", json.dumps({"at": now, "error": None}))
             row = self.db.one("SELECT * FROM removed_checks WHERE youtube_id=?", (youtube_id,))
             if row is None:              # TubeArchivist took its mark off meanwhile

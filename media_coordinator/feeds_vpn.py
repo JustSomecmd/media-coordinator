@@ -5,8 +5,8 @@ The feed reader says in its reports when YouTube turned it away (`refused`): bot
 or 403. The coordinator then has the feed reader's gluetun reconnect, as it does with TubeArchivist's
 (`vpn.py`), and has what was turned away asked again at once rather than an hour later.
 
-- **What counts:** one such answer about a video or a channel's page, or three feeds in a row. Not a
-  feed's 404 or 500: YouTube gives those to everyone, for hours at a time some days.
+- **What counts:** one such answer about a channel's page, two different videos in a row (0.34.0: the bot
+  check can be for one video alone), or three feeds in a row. Not a feed's 404 or 500: YouTube gives those to everyone, for hours at a time some days.
 - **How often:** at most `attempts` times (a setting of its own, 2 unless changed) for one spell. A spell
   ends 6 hours after its last new server, or once what was turned away has worked again more than 10
   minutes after it.
@@ -25,7 +25,7 @@ import time
 from .vpn import GluetunError, VpnSwitcher, log
 
 PARTS = ("feeds", "channels", "videos")
-FEEDS_IN_A_ROW = 3
+IN_A_ROW = {"feeds": 3, "videos": 2}       # different ones; a channel's page counts at once
 SPELL = 6 * 3600.0
 WORKS_AFTER = 600.0          # working this long after a switch ends the spell
 CUT_OFF = 60.0               # a read that failed this soon after a switch was cut off by it
@@ -44,7 +44,7 @@ class FeedsVpn(VpnSwitcher):
         self.pending: tuple[str, str] | None = None      # (why, by): a switch about to start
         self.pending_since = 0.0
         self.last_done = 0.0
-        self.refused_in_a_row: set[str] = set()          # the channels whose feeds were
+        self.refused_in_a_row: dict[str, set[str]] = {}  # part -> the channels or videos turned away
         self.again = [part for part in (feeds, channels, videos) if part is not None]
 
     def settings(self) -> dict | None:
@@ -78,18 +78,19 @@ class FeedsVpn(VpnSwitcher):
             return
         with self.asked:
             if report.get("status") != "error":
-                if part == "feeds":
-                    self.refused_in_a_row.clear()
+                self.refused_in_a_row.pop(part, None)
                 self.works(part)
                 return
             why = report.get("refused")
             if not isinstance(why, str) or not why:
                 return
+            refused = self.refused_in_a_row.setdefault(part, set())
+            refused.add(str(report.get("video_id") or report.get("channel_id")))
+            needed = IN_A_ROW.get(part, 1)
             if part == "feeds":
-                self.refused_in_a_row.add(str(report.get("channel_id")))
-                feeds = self.db.one("SELECT COUNT(DISTINCT channel_id) AS n FROM feeds")["n"]
-                if len(self.refused_in_a_row) < min(FEEDS_IN_A_ROW, max(1, feeds)):
-                    return
+                needed = min(needed, max(1, self.db.one("SELECT COUNT(DISTINCT channel_id) AS n FROM feeds")["n"]))
+            if len(refused) < needed:
+                return
             self.blocked(part, " ".join(why.split())[:40])
 
     def spell(self) -> dict | None:

@@ -35,6 +35,7 @@ from . import youtube
 from .config import Config
 from .db import DB
 from .events import Events, iso
+from .feed_pace import FeedPace
 from .ta import NO_TOKEN, TAError, TAUnreachable, TubeArchivist
 
 log = logging.getLogger("media_coordinator")
@@ -158,6 +159,7 @@ class Watcher:
         self.reader_seen: float | None = None
         self.feeds_changed = threading.Condition()
         self.claim_lock = threading.Lock()
+        self.pace = FeedPace(db, self.now)
         self.next_task_check = 0.0
         # For the bar at the top of the page: what's being done now, and how the last feed read went.
         # `version` goes up whenever either changes; `revision` when something the page lists changes.
@@ -462,9 +464,21 @@ class Watcher:
 
     # -- feeds -----------------------------------------------------------------------------
 
+    def feed_seconds(self) -> float:
+        """The time between two reads of a feed: longer for some hours after YouTube turned them away."""
+        return self.cfg.poll_seconds * self.pace.factor()
+
+    def leave_feeds(self, seconds: float) -> None:
+        """No feed is read for so long, and after that they come round spread out as usual."""
+        start, span = self.now() + seconds, self.feed_seconds()
+        for row in self.db.all("SELECT channel_id, kind FROM feeds WHERE next_poll < ?", (start,)):
+            self.db.execute("UPDATE feeds SET next_poll=? WHERE channel_id=? AND kind=?",
+                            (start + random.uniform(0, span), row["channel_id"], row["kind"]))
+        self.feeds_wake()
+
     def error_delay(self, errors: int) -> float:
         if errors < 6:
-            return self.cfg.poll_seconds
+            return self.feed_seconds()
         return min(self.cfg.poll_seconds * 2 ** (errors - 5), max(3600.0, self.cfg.poll_seconds))
 
     # -- the feed reader's two calls (contract: GET /api/feeds/next, POST /api/feeds/read) ---------
@@ -490,8 +504,13 @@ class Watcher:
                 "last_modified": feed["last_modified"]}
 
     def failed_feeds_again(self) -> None:
-        """(0.33.0) Feeds that failed are read again now, as the feed reader has a new address."""
-        self.db.execute("UPDATE feeds SET next_poll=? WHERE errors > 0", (self.now(),))
+        """(0.33.0) The feed reader has a new address: no more waiting for feeds that failed or were left
+        alone. (0.34.0) Spread out: all at once is a poor way to start on it."""
+        self.pace.new_address()
+        now, span = self.now(), self.feed_seconds()
+        for row in self.db.all("SELECT channel_id, kind FROM feeds WHERE errors > 0 OR next_poll > ?", (now + span,)):
+            self.db.execute("UPDATE feeds SET next_poll=? WHERE channel_id=? AND kind=?",
+                            (now + random.uniform(0, span), row["channel_id"], row["kind"]))
         self.feeds_wake()
 
     def wait_for_feed(self, wait: float) -> dict | None:
@@ -532,8 +551,17 @@ class Watcher:
                 (now, error, errors, now + self.error_delay(errors), channel_id, kind))
             if errors in (3, 12, 48):
                 self.say("warning", f"{name}'s feed ({label}) has failed {errors} times in a row: {error}")
+            if report.get("refused"):
+                channels = self.db.one("SELECT COUNT(DISTINCT channel_id) AS n FROM feeds")["n"]
+                hold = self.pace.turned_away(channel_id, channels)
+                if hold is not None:
+                    self.leave_feeds(hold)
+                    self.say("warning", f"YouTube turns the feeds away ({error}): none are read for {_duration(hold)}, or "
+                                        "until there's a new VPN server, and then for some hours every "
+                                        f"{self.feed_seconds() / 60:g} min instead of {self.cfg.poll_minutes:g}")
             self.read_done(feed, error=error)
             return 0
+        self.pace.worked()
 
         entries = []
         if status == "ok":
@@ -549,7 +577,7 @@ class Watcher:
         self.db.execute(
             "UPDATE feeds SET last_poll=?, last_ok=?, last_error=NULL, errors=0, etag=?, last_modified=?, "
             "next_poll=? WHERE channel_id=? AND kind=?",
-            (now, now, etag, modified, now + self.cfg.poll_seconds * random.uniform(0.9, 1.1),
+            (now, now, etag, modified, now + self.feed_seconds() * random.uniform(0.9, 1.1),
              channel_id, kind))
         if status != "ok":
             self.read_done(feed, unchanged=True)
@@ -808,7 +836,10 @@ class Watcher:
             "feeds_failing": feeds["failing"] or 0,
             "feeds_starting": feeds["starting"] or 0,
             "next_poll": feeds["next"],
-            "poll_minutes": self.cfg.poll_minutes,
+            "poll_minutes": self.feed_seconds() / 60,
+            "poll_slowed": self.pace.factor() > 1,
+            "feed_errors": [(row["last_error"], row["n"]) for row in self.db.all(
+                "SELECT last_error, COUNT(*) AS n FROM feeds WHERE errors > 0 GROUP BY last_error ORDER BY n DESC LIMIT 3")],
             "too_many_feeds": feed_count * max(self.cfg.request_gap, 0.5) > self.cfg.poll_seconds,
             "last_sync": self.last_sync,
             "last_sync_error": self.last_sync_error,

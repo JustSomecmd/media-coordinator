@@ -68,14 +68,21 @@ class Fixture(unittest.TestCase):
     def changed(self, kind="feeds_vpn_changed"):
         return [e["data"] for e in self.events.after(0, 100) if e["type"] == kind]
 
+    def block(self, why="bot detection"):
+        for video in ("Gone0000001", "Gone0000002"):
+            self.vpn.heard_from("videos", refused(why, video_id=video))
+
     def feeds(self, count):
         for n in range(count):
             self.db.execute("INSERT INTO feeds(channel_id, kind, next_poll) VALUES(?, 'all', 0)", (f"UC{n}",))
 
 
 class WhenTest(Fixture):
-    def test_bot_detection_on_a_video(self):
-        self.vpn.heard_from("videos", refused("bot detection"))
+    def test_bot_detection_on_two_videos(self):
+        self.vpn.heard_from("videos", refused("bot detection", video_id="Gone0000001"))
+        self.vpn.heard_from("videos", refused("bot detection", video_id="Gone0000001"))
+        self.assertFalse(self.vpn.paused())                       # it may be that video alone
+        self.vpn.heard_from("videos", refused("bot detection", video_id="Gone0000002"))
         self.assertTrue(self.vpn.paused())
         self.vpn.run_pending()
         self.assertFalse(self.vpn.paused())
@@ -109,7 +116,7 @@ class WhenTest(Fixture):
     def test_up_to_the_attempts(self):
         def block(after):
             self.now[0] += after
-            self.vpn.heard_from("videos", refused("bot detection"))
+            self.block()
             self.vpn.run_pending()
             return len(self.changed())
         self.assertEqual([block(1), block(60), block(3600), block(3600)], [1, 2, 2, 2])
@@ -117,7 +124,7 @@ class WhenTest(Fixture):
         self.assertEqual(block(5 * 3600), 3)                      # 6 hours after the last new server
 
     def test_working_again_ends_the_spell(self):
-        self.vpn.heard_from("videos", refused())
+        self.block()
         self.vpn.run_pending()
         self.now[0] += 60
         self.vpn.heard_from("videos", OK)                         # too soon to say
@@ -130,10 +137,10 @@ class WhenTest(Fixture):
 
     def test_never_by_itself_with_0_or_without_gluetun(self):
         self.vpn.set_attempts(0)
-        self.vpn.heard_from("videos", refused())
+        self.block()
         self.vpn.set_attempts(2)
         self.connections.set_feeds_gluetun(None, None)
-        self.vpn.heard_from("videos", refused())
+        self.block()
         self.assertFalse(self.vpn.paused())
 
     def test_not_on_tubearchivists_address(self):
@@ -148,7 +155,7 @@ class WhenTest(Fixture):
 
     def test_a_gluetun_that_fails_lets_the_reader_go_on(self):
         self.connections.set_feeds_gluetun(self.gluetun.url, "wrong")
-        self.vpn.heard_from("videos", refused())
+        self.block()
         self.vpn.run_pending()
         self.assertFalse(self.vpn.paused())
         self.assertIn("for the feed reader", self.said[-1])
@@ -184,16 +191,19 @@ class ThroughTheApiTest(Fixture):
         self.server.server_close()
         super().tearDown()
 
-    def test_a_video_turned_away_is_asked_again_from_the_new_address(self):
-        self.checks.follow([VIDEO], quiet=True)
-        self.yt.videos[VIDEO] = BOT
+    def test_videos_turned_away_are_asked_again_from_the_new_address(self):
+        self.checks.follow([VIDEO, "Gone0000002"], quiet=True)
+        self.yt.videos[VIDEO] = self.yt.videos["Gone0000002"] = BOT
         self.assertTrue(self.reader.read_one(wait=0))
-        self.assertGreater(self.checks.retry_at, time.time() + 3000)
+        self.assertGreater(self.checks.retry_at, time.time() + 800)
+        self.assertFalse(self.vpn.paused())
+        self.checks.retry_at = self.checks.next_job = 0
+        self.assertTrue(self.reader.read_one(wait=0))
         self.assertFalse(self.reader.read_one(wait=0))            # nothing while the VPN is down
         self.vpn.run_pending()
         self.assertEqual(self.checks.retry_at, 0)
-        self.yt.videos[VIDEO] = GONE
-        self.checks.last_job = 0
+        self.yt.videos[VIDEO] = self.yt.videos["Gone0000002"] = GONE
+        self.checks.next_job = 0
         self.assertTrue(self.reader.read_one(wait=0))
         self.assertEqual(self.checks.summary()["listed"], 1)
 
@@ -214,7 +224,10 @@ class ThroughTheApiTest(Fixture):
         self.vpn.run_pending()
         self.assertEqual(self.changed()[0]["why"], "HTTP 429")
         self.yt.set_feed(CH_A, "all", [])
-        self.assertTrue(self.reader.read_one(wait=0))             # at once, not at its next turn
+        due = self.db.one("SELECT next_poll FROM feeds")["next_poll"]
+        self.assertLess(due, time.time() + 600)                   # not after the wait, nor all at once
+        self.db.execute("UPDATE feeds SET next_poll=0")
+        self.assertTrue(self.reader.read_one(wait=0))
         self.assertEqual(self.db.one("SELECT errors FROM feeds")["errors"], 0)
 
     def test_a_read_the_switch_cut_off_isnt_an_error(self):
