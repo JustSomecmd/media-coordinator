@@ -1,4 +1,4 @@
-# media-coordinator API contract (v0.27)
+# media-coordinator API contract (v0.28)
 
 The contract between the coordinator and the apps (Tubedroid, Winchivist and the shared Kotlin
 library), and between the coordinator and its own feed reader. Written by the ta-feedwatch chat.
@@ -30,6 +30,11 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 
 ## Changes
 
+- **v0.28 (coordinator 0.37.0, from the Tubedroid chat's request of 2027-01-02 in
+  `claude/coordinator-request-members-only.md`, asked for by the user):** members only apart from what's
+  unavailable: `kind` and `counts` on `GET /api/removed` (feature `removed_kinds`). A members-only video is asked
+  about again every week, and one that's gone after that is told of, with `was` in `video_removed`. Without
+  `kind` the list is as in v0.27.
 - **v0.27 (coordinator 0.36.0, from the Tubedroid chat's request of 2026-12-29 in
   `claude/coordinator-request-segments.md`, asked for by the user):** segments of a video marked by hand, to
   skip as SponsorBlock's are: `/api/segments` and the event `segments_changed` (feature `segments`). Nothing
@@ -220,7 +225,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
 | `GET /api/watched-rule` | `app` | (v0.15) When a TubeArchivist video counts as watched (Progress, below). |
 | `PUT /api/watched-rule` | `app` | (v0.15) Change it. |
 | `POST /api/progress/writes` | `app` | (v0.6) The progress writes the app made itself (Comparing, below). |
-| `GET /api/removed?page=1&size=25` | `app` | (v0.7) Videos removed from YouTube (Lists, below). |
+| `GET /api/removed?page=1&size=25&kind=` | `app` | (v0.7) Videos removed from YouTube (Lists, below). `kind` (v0.28): `unavailable` or `members_only`. |
 | `GET /api/watch-later` | `app` | (v0.7) Watch Later's playlist ID and counts. |
 | `POST /api/watch-later/changed` | `app` | (v0.7) The app changed Watch Later: count it again now. |
 | `GET /api/channels/featured?count=6&videos=10&seed=` | `app` | (v0.7) Channels picked at random, with their newest videos. |
@@ -296,6 +301,7 @@ v0.3 is phase 2, the link table (`/api/links`), and the rest of phase 1: Unified
     coordinator has a TubeArchivist token;
   - `removed_checked` (v0.24): the list has only what YouTube itself says is gone, private or for members
     only, with `unavailable` on each video. Listed with `removed_list`;
+  - `removed_kinds` (v0.28): `kind` and `counts` on `GET /api/removed`. Listed with `removed_checked`;
   - `watch_later` (v0.7): `GET /api/watch-later`, `POST /api/watch-later/changed` and the
     `watch_later_changed` event. Listed while it has a TubeArchivist token;
   - `featured_channels` (v0.7): `GET /api/channels/featured`. Listed while it has a
@@ -934,13 +940,23 @@ videos and channels in them are TubeArchivist's own objects, as `GET /api/video/
 **Removed from YouTube** (feature `removed_list`):
 
 ```
-GET /api/removed?page=1&size=25
+GET /api/removed?page=1&size=25&kind=unavailable
 → {"videos": [{"youtube_id": "…", "title": "…", "active": false, "published": "…", "channel": {…},
                "player": {…}, …,
                "unavailable": {"reason": "private", "words": "…", "since": "2026-12-28T12:00:00+00:00",
                                "checked": "2026-12-29T12:01:00+00:00"}}],
-   "total": 41, "checking": 0, "page": 1, "page_size": 25, "more": true, "indexed": "2026-12-15T14:02:11+00:00"}
+   "total": 36, "checking": 0, "page": 1, "page_size": 25, "more": true, "indexed": "2026-12-15T14:02:11+00:00",
+   "counts": {"removed":            {"videos": 24, "media_size": 25769803776, "duration": 91840.0},
+              "account_terminated": {"videos": 3,  "media_size": 3221225472,  "duration": 11520.0},
+              "private":            {"videos": 9,  "media_size": 9663676416,  "duration": 33900.0},
+              "members_only":       {"videos": 5,  "media_size": 5368709120,  "duration": 18060.0}}}
 ```
+
+- **`kind` (v0.28, feature `removed_kinds`):** `unavailable` for what's removed, private or gone with its account;
+  `members_only` for what's on YouTube still, for the channel's members. Left out, both together; anything
+  else is `400 bad_request`. `total`, `page` and `more` go by what was asked for.
+- **`counts`** (v0.28): always all four reasons, whatever the `kind`, in bytes and seconds. For the counts
+  alone, ask with `size=1`.
 
 - **What's in it (v0.24):** the videos TubeArchivist marks `active: false` that YouTube itself says can't be
   watched there any more. TubeArchivist marks one after any error in a reindex but bot detection, so the
@@ -949,11 +965,13 @@ GET /api/removed?page=1&size=25
 - **`unavailable`** (v0.24): `reason` is `removed`, `account_terminated` (the channel's account is gone),
   `private` or `members_only`; take one you don't know as `removed`. `words` is what YouTube says, in English
   (or `null`), `since` when it came on the list, `checked` when YouTube was last asked.
+  A video that goes from members only to one of the others, or back, has a new `since` (v0.28).
 - **When it's checked** (v0.24; slower since 0.34.0): each newly marked video within some minutes, and again a
   day later, when it comes off the list if it's there after all. A video that's there stays off the list, and
   is asked about again every month while TubeArchivist's mark stays. `checking` is how many marked videos
   YouTube hasn't been asked about yet: they're not in the list or in `total`. After the update to 0.31.0
-  that's all of them, one about every 5 minutes. A video TubeArchivist's stats count as removed needn't be in the list.
+  that's all of them, one about every 5 minutes. A members-only video is asked about again every week
+  (v0.28), as it can be opened to everybody or taken down. A video TubeArchivist's stats count as removed needn't be in the list.
 - **How it's kept:** the coordinator reads TubeArchivist's video stats
   (`GET /api/stats/video/`, `active_false.doc_count`) every 15 minutes, and the list again whole
   when that count changes, and once a day whatever it is (one video back and another gone leaves
@@ -969,6 +987,8 @@ GET /api/removed?page=1&size=25
   `data`: `{"youtube_id", "title", "channel_id", "channel", "published", "reason", "words"}`, the last two
   (v0.24) as in `unavailable`, so it can be private or for members only. Not sent for videos marked before
   the coordinator's first read, or before the update to 0.31.0. None is sent when one comes off the list.
+  (v0.28) One that goes from `members_only` to another reason is told again, as it's unavailable only then:
+  `was` is then `members_only`, and `null` the first time. Other changes of reason aren't told.
   It can go to ntfy and UnifiedPush too (not by default).
 
 **Watch Later** (feature `watch_later`):

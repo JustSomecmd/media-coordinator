@@ -598,10 +598,9 @@ class HistoryTest(AppSessionTest):
         self.assertEqual(sorted(self.today()), ["Plain000001", "Plain000002"])
 
     def test_a_late_save_counts_on_its_own_day(self):
-        self.save(youtube_id="Plain000004", position=20.0, duration=900.0, updated_at="2026-11-30T21:00:00+00:00")
-        import time as _time
-        day = _time.strftime("%Y-%m-%d", _time.localtime(_time.mktime(_time.strptime("2026-11-30 21:00", "%Y-%m-%d %H:%M"))
-                                                          - _time.timezone))
+        at = self.hub.clock() - 3 * 86400                         # kept 30 days, so not a date of its own
+        self.save(youtube_id="Plain000004", position=20.0, duration=900.0, updated_at=iso(at))
+        day = time.strftime("%Y-%m-%d", time.localtime(at))
         self.assertTrue(any(i.get("youtube_id") == "Plain000004" for i in self.hub.store.history(day)))
 
 

@@ -9,6 +9,9 @@ watched there is on the list the apps get and in the notifications.
   or told of, before its first answer.
 - **Listed at once,** with a reason: `removed`, `account_terminated`, `private` or `members_only`. It's
   asked again a day later, and taken off the list if it's there after all.
+- **Members only is apart** (0.37.0, the user, 2027-01-02): YouTube still has those, so they're not
+  unavailable. They're asked about again every week, as one can be opened to everybody or taken down.
+  Going from members only to one of the others is listed anew and told of, as it's gone only then.
 - **There after all:** it goes on the list of videos to reindex, as only a reindex that works takes
   TubeArchivist's mark off. While the mark stays it's asked about again every month.
 - **Slowly** (0.34.0): one about every 5 minutes, at uneven intervals. YouTube's player is where its bot
@@ -46,12 +49,26 @@ CREATE TABLE IF NOT EXISTS removed_checks (
 LISTED = ("removed", "account_terminated", "private", "members_only")
 AGAIN_AFTER = 24 * 3600.0
 THERE_EVERY = 30 * 24 * 3600.0
+MEMBERS_EVERY = 7 * 24 * 3600.0
 UNDECIDED = 6 * 3600.0
 GAP = (200.0, 400.0)       # between two, somewhere in here
 LEASE = 180.0
 RETRY = 900.0              # when YouTube refuses the feed reader; doubled each time, up to RETRY_MOST
 RETRY_MOST = 12 * 3600.0
-IN_LIST = "c.verdict IN ('removed', 'account_terminated', 'private', 'members_only')"
+KINDS = {None: LISTED, "unavailable": LISTED[:3], "members_only": LISTED[3:]}    # of GET /api/removed
+
+
+def in_list(kind: str | None = None) -> str:
+    """The SQL for the videos of a kind, `c` being removed_checks."""
+    return f"c.verdict IN ({', '.join(repr(verdict) for verdict in KINDS[kind])})"
+
+
+def size_and_duration(video: dict) -> tuple[int, float]:
+    """A TubeArchivist video's file in bytes and its length in seconds, 0 for what it doesn't say."""
+    player = video.get("player") if isinstance(video.get("player"), dict) else {}
+    size, duration = (value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+                      for value in (video.get("media_size"), player.get("duration")))
+    return int(size), float(duration)
 
 
 class RemovedChecks:
@@ -68,6 +85,9 @@ class RemovedChecks:
         self.errors = 0
         self.retry_at = 0.0
         db.connect().executescript(SCHEMA)
+        # Up to 0.36.0 these weren't asked about after the second day. Spread over the week.
+        db.execute("UPDATE removed_checks SET next=? + ABS(RANDOM() % ?) WHERE next IS NULL AND verdict='members_only'",
+                   (clock(), int(MEMBERS_EVERY)))
 
     def follow(self, youtube_ids: list[str], quiet: bool) -> None:
         """The videos TubeArchivist marks as removed now. `quiet`: they were so before, so no news."""
@@ -140,15 +160,20 @@ class RemovedChecks:
                 return False
             verdict = report.get("verdict")
             if verdict in LISTED:
-                listed = row["verdict"] in LISTED
+                was = row["verdict"] if row["verdict"] in LISTED else None
+                members = verdict == "members_only"
+                # from members only to gone, or back: another list, so as new there
+                listed = was is not None and (was == "members_only") == members
+                gone_now = was == "members_only" and not members
                 second = listed and now - (row["since"] or now) >= AGAIN_AFTER / 2
                 self.db.execute(
                     "UPDATE removed_checks SET verdict=?, words=?, checked=?, since=?, next=?, again=?, told=1 "
                     "WHERE youtube_id=?",
                     (verdict, words, now, row["since"] if listed else now,
-                     None if second else now + AGAIN_AFTER, int(second), youtube_id))
-                if not row["told"] and not row["quiet"]:
-                    tell = (youtube_id, verdict, words)
+                     now + AGAIN_AFTER if not second else now + MEMBERS_EVERY if members else None,
+                     int(second), youtube_id))
+                if gone_now or (not row["told"] and not row["quiet"]):
+                    tell = (youtube_id, verdict, words, was)
             elif verdict == "available":
                 if row["verdict"] != "available":
                     log.info("%s is marked as removed in TubeArchivist, but it's on YouTube", youtube_id)
@@ -168,7 +193,7 @@ class RemovedChecks:
         row = self.db.one("SELECT video FROM removed_videos WHERE youtube_id=?", (youtube_id,))
         return json.loads(row["video"]) if row else {}
 
-    def tell(self, youtube_id: str, reason: str, words: str | None) -> None:
+    def tell(self, youtube_id: str, reason: str, words: str | None, was: str | None = None) -> None:
         video = self._video(youtube_id)
         channel = video.get("channel") if isinstance(video.get("channel"), dict) else {}
         what = {"private": "Private on YouTube now", "members_only": "For members only on YouTube now"}.get(
@@ -178,7 +203,7 @@ class RemovedChecks:
             self.events.add("video_removed", {
                 "youtube_id": youtube_id, "title": video.get("title"), "channel_id": channel.get("channel_id"),
                 "channel": channel.get("channel_name"), "published": video.get("published"),
-                "reason": reason, "words": words})
+                "reason": reason, "words": words, "was": was})
 
     # -- for the apps and the page -------------------------------------------------------------
 
@@ -187,6 +212,18 @@ class RemovedChecks:
         """What each video of GET /api/removed has as `unavailable` (contract v0.24)."""
         return {"reason": row["verdict"], "words": row["words"], "since": iso(row["listed_since"]),
                 "checked": iso(row["checked"])}
+
+    def counts(self) -> dict:
+        """(0.37.0) How many videos there are for each reason, with their size and playing time."""
+        found = {reason: {"videos": 0, "media_size": 0, "duration": 0.0} for reason in LISTED}
+        for row in self.db.all("SELECT c.verdict, v.video FROM removed_videos v JOIN removed_checks c "
+                               f"ON c.youtube_id=v.youtube_id AND {in_list()}"):
+            size, duration = size_and_duration(json.loads(row["video"]))
+            entry = found[row["verdict"]]
+            entry["videos"] += 1
+            entry["media_size"] += size
+            entry["duration"] = round(entry["duration"] + duration, 3)
+        return found
 
     def last(self) -> dict | None:
         try:

@@ -36,7 +36,7 @@ from datetime import datetime
 from .activity import NO_ACTIVITY
 from .events import Events, iso
 from .playlists import slim
-from .removed import IN_LIST
+from .removed import in_list, size_and_duration
 from .ta import TAError
 
 log = logging.getLogger("media_coordinator")
@@ -232,11 +232,10 @@ class Lists(threading.Thread):
         if not channel_id:
             return
         held = sizes.setdefault(channel_id, [0, 0, 0.0, None])
-        size = video.get("media_size")
-        held[0] += int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0
+        size, duration = size_and_duration(video)
+        held[0] += size
         held[1] += 1
-        duration = (video.get("player") or {}).get("duration")
-        held[2] += float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
+        held[2] += duration
         when = video.get("date_downloaded")
         if isinstance(when, (int, float)) and not isinstance(when, bool) and (held[3] is None or when > held[3]):
             held[3] = float(when)
@@ -518,12 +517,13 @@ class Lists(threading.Thread):
                              + (f", {len(added)} new" if added and not first else ""))
         return len(added)
 
-    def removed_page(self, page: int = 1, size: int = REMOVED_PAGE) -> dict:
+    def removed_page(self, page: int = 1, size: int = REMOVED_PAGE, kind: str | None = None) -> dict:
+        """`kind` (0.37.0): `unavailable`, `members_only`, or both with None."""
         size = min(max(size, 1), REMOVED_PAGE_MAX)
         page = max(page, 1)
         # (0.31.0) Only what YouTube doesn't show any more, by the coordinator's own check.
         table = "removed_videos v" if self.checks is None else \
-            f"removed_videos v JOIN removed_checks c ON c.youtube_id=v.youtube_id AND {IN_LIST}"
+            f"removed_videos v JOIN removed_checks c ON c.youtube_id=v.youtube_id AND {in_list(kind)}"
         total = (self.db.one(f"SELECT COUNT(*) AS n FROM {table}") or {"n": 0})["n"]
         kept = "" if self.checks is None else ", c.verdict, c.words, c.since AS listed_since, c.checked"
         rows = self.db.all(f"SELECT v.youtube_id, v.video, v.seen{kept} FROM {table} ORDER BY v.published DESC, v.youtube_id LIMIT ? OFFSET ?",
@@ -535,7 +535,7 @@ class Lists(threading.Thread):
         pages = -(-total // size) if total else 0
         return {"videos": videos, "total": total, "page": page, "page_size": size,
                 "more": page < pages, "indexed": iso(float(read)) if read else None,
-                **({"checking": self.checks.summary()["checking"]} if self.checks is not None else {})}
+                **({"checking": self.checks.summary()["checking"], "counts": self.checks.counts()} if self.checks is not None else {})}
 
     def fresh(self, row) -> dict:
         """The kept video, with the coordinator's own place and mark when they're newer than the read."""

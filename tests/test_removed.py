@@ -22,6 +22,7 @@ from media_coordinator.lists import Lists  # noqa: E402
 from media_coordinator.notify import message_for  # noqa: E402
 from media_coordinator.reader import CoordinatorClient, FeedReader  # noqa: E402
 from media_coordinator.reindex import Reindexer  # noqa: E402
+from media_coordinator.removed import RemovedChecks  # noqa: E402
 from media_coordinator.ta import TubeArchivist  # noqa: E402
 from media_coordinator.watcher import Watcher  # noqa: E402
 from tests.fakes import BOT, FOR_KIDS, GONE, MEMBERS, PREMIUM, PRIVATE, THERE, FakeTA, FakeYouTube  # noqa: E402
@@ -315,6 +316,80 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.ask(), A)
         self.assertEqual(len(self.told()), 1)
 
+    def set_up_kinds(self):
+        self.lists.check_removed()
+        self.update()
+        for n, (video, play) in enumerate(((A, GONE), (B, PRIVATE), (C, MEMBERS), (D, MEMBERS))):
+            self.ta.videos[video].update(media_size=10 ** (n + 9), published=f"2026-01-0{n + 1}")
+            self.ta.videos[video]["player"]["duration"] = 100.5 + n
+            self.mark(video, play)
+        for _ in range(4):
+            self.ask()
+
+    def test_members_only_apart(self):
+        """0.37.0, the Tubedroid chat's request of 2027-01-02."""
+        self.set_up_kinds()
+
+        def ids(**more):
+            page = self.lists.removed_page(**more)
+            return [v["youtube_id"] for v in page["videos"]], page["total"], page["more"]
+        self.assertEqual(ids(), ([D, C, B, A], 4, False))
+        self.assertEqual(ids(kind="unavailable"), ([B, A], 2, False))
+        self.assertEqual(ids(kind="members_only"), ([D, C], 2, False))
+        self.assertEqual(ids(kind="unavailable", size=1), ([B], 2, True))
+        self.assertEqual(ids(kind="unavailable", size=1, page=2), ([A], 2, False))
+        counts = {"removed": {"videos": 1, "media_size": 10 ** 9, "duration": 100.5},
+                  "account_terminated": {"videos": 0, "media_size": 0, "duration": 0.0},
+                  "private": {"videos": 1, "media_size": 10 ** 10, "duration": 101.5},
+                  "members_only": {"videos": 2, "media_size": 11 * 10 ** 11, "duration": 206.0}}
+        for kind in (None, "unavailable", "members_only"):
+            self.assertEqual(self.lists.removed_page(size=1, kind=kind)["counts"], counts)
+
+    def test_members_only_is_asked_about_every_week(self):
+        self.set_up_kinds()
+        self.assertEqual({self.ask(24 * HOUR)} | {self.ask() for _ in range(3)}, {A, B, C, D})
+        self.assertIsNone(self.ask(6 * 24 * HOUR))
+        self.yt.videos[C] = THERE                            # opened to everybody
+        self.assertEqual({self.ask(25 * HOUR), self.ask()}, {C, D})
+        self.assertIsNone(self.ask())
+        self.assertEqual(self.listed(), {A: "removed", B: "private", D: "members_only"})
+        self.assertEqual(self.ask(7 * 24 * HOUR), D)
+        self.assertEqual(len(self.told()), 4)
+
+    def test_from_members_only_to_gone_is_told(self):
+        self.lists.check_removed()
+        self.mark(A, MEMBERS)
+        self.update()                                        # marked before the coordinator checked: no news
+        before = len(self.told())
+        self.ask()
+        self.ask(25 * HOUR)
+        self.assertEqual(len(self.told()), before)
+        since = self.lists.removed_page()["videos"][0]["unavailable"]["since"]
+        self.yt.videos[A] = PRIVATE
+        self.assertEqual(self.ask(8 * 24 * HOUR), A)
+        told = self.told()[before:]
+        self.assertEqual([(t["youtube_id"], t["reason"], t["was"]) for t in told], [(A, "private", "members_only")])
+        unavailable = self.lists.removed_page(kind="unavailable")["videos"][0]["unavailable"]
+        self.assertGreater(unavailable["since"], since)      # from when it's unavailable
+        self.yt.videos[A] = GONE                             # asked again a day later, as any new one
+        self.assertEqual(self.ask(25 * HOUR), A)
+        self.assertEqual(self.listed(), {A: "removed"})
+        self.assertIsNone(self.ask(30 * 24 * HOUR))
+        self.assertEqual(len(self.told()), before + 1)       # from one kind of gone to another isn't news
+
+    def test_the_first_told_has_no_was(self):
+        self.set_up_kinds()
+        self.assertEqual([t["was"] for t in self.told()], [None] * 4)
+
+    def test_at_the_update_members_only_is_asked_about_again(self):
+        self.set_up_kinds()
+        self.db.execute("UPDATE removed_checks SET next=NULL")
+        start = self.now[0]
+        RemovedChecks(self.db, clock=lambda: start)
+        due = {row["youtube_id"]: row["next"] for row in self.db.all("SELECT youtube_id, next FROM removed_checks")}
+        self.assertEqual((due[A], due[B]), (None, None))
+        self.assertTrue(all(0 <= due[v] - start <= 7 * 24 * HOUR for v in (C, D)), due)
+
     def test_the_notification_says_which(self):
         def title(reason):
             return message_for({"type": "video_removed", "data": {"title": "x", "channel": "Alpha", "reason": reason}},
@@ -361,6 +436,10 @@ class ChecksTest(unittest.TestCase):
                 return response.status, json.loads(response.read() or b"null")
             app = devices.create("Pixel", "app")[1]
             self.assertIn("removed_checked", call("GET", "/api/ping")[1]["features"])
+            self.assertIn("removed_kinds", call("GET", "/api/ping")[1]["features"])
+            self.assertEqual(call("GET", "/api/removed?kind=members_only")[1]["total"], 0)
+            self.assertEqual(call("GET", "/api/removed?kind=unavailable&size=1")[1]["counts"]["removed"]["videos"], 1)
+            self.assertEqual(call("GET", "/api/removed?kind=private")[1]["code"], "bad_request")
             answer = call("GET", "/api/removed")[1]
             self.assertEqual((answer["total"], answer["checking"], answer["videos"][0]["unavailable"]["words"]),
                              (1, 0, "Video <b>unavailable. Removed by the uploader."))

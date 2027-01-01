@@ -277,7 +277,7 @@ class Services:
             if self.lists is not None:
                 extra += ["removed_list", "watch_later", "featured_channels", "channel_sizes", "channel_videos"]
                 if self.removed_checks is not None:
-                    extra += ["removed_checked"]
+                    extra += ["removed_checked", "removed_kinds"]
                 if self.on_youtube is not None:
                     extra += ["youtube_channels"]
             if self.seen is not None:
@@ -1085,7 +1085,7 @@ class Page:
         said = [text for text in (
             f"{counts.get('removed', 0) + counts.get('account_terminated', 0)} gone",
             f"{counts.get('private', 0)} private" if counts.get("private") else "",
-            f"{counts.get('members_only', 0)} for members only" if counts.get("members_only") else "",
+            f"{counts.get('members_only', 0)} for members only, which the apps list apart" if counts.get("members_only") else "",
             f"{found['available']} still there, so not on the apps' list" if found["available"] else "",
             f"{found['checking']} still to be checked" if found["checking"] else "") if text]
         line = f"<br>By the coordinator's own check: {', '.join(said)}."
@@ -1159,7 +1159,8 @@ class Page:
                    if self.services.removed_checks is not None else "")
                 + "<p class=\"hint\">TubeArchivist marks a video as removed after almost any error from YouTube, so the "
                 "feed reader asks YouTube itself, and again a day later. The apps' list, and the notification, have "
-                "only what can't be watched there any more, private and members-only videos too. TubeArchivist's "
+                "only what isn't there any more, or is private. Videos for a channel's members only aren't counted with "
+                "those: the apps can list them apart, and they're asked about again every week. TubeArchivist's "
                 "marks are looked at every 15 minutes, and read whole when they change and once a day. Watch Later is read "
                 "every minute while an app holds the stream, else every 10 minutes. Channel sizes are read whole every "
                 "6 hours and 10 minutes after a download.</p></div>")

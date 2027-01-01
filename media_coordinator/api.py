@@ -23,6 +23,7 @@ from .ta import TAError
 from .vpn import GluetunError
 from .client_configs import ConfigError
 from .playlists import PlaylistError
+from .removed import KINDS
 from .search import LIMIT_MAX
 from .segments import YOUTUBE_ID, SegmentError
 from .topics import TopicError
@@ -31,7 +32,7 @@ from .push import fit as push_fit, send as push_send
 
 log = logging.getLogger("media_coordinator")
 
-CONTRACT = "0.27"
+CONTRACT = "0.28"
 FEATURES = ["devices", "events", "stream", "video_events"]
 APP_STREAM_LIMIT = 16
 MAX_ASKED = 100
@@ -624,7 +625,11 @@ class ApiMixin:
                 except ValueError:
                     self.api_error(400, "bad_request", "page and size should be whole numbers")
                     return
-                self.api_json(200, lists.removed_page(page, size))
+                kind = query.get("kind") or None
+                if kind not in KINDS:
+                    self.api_error(400, "bad_request", "kind should be unavailable or members_only, or left out for both")
+                    return
+                self.api_json(200, lists.removed_page(page, size, kind))
             elif path == "/api/watch-later":
                 answer = lists.watch_later()
                 if answer["checked"] is None:
