@@ -539,6 +539,13 @@ class JrwiYoutubeThroughJellyfinTest(AppSessionTest):
 class HistoryTest(AppSessionTest):
     """0.15.0: what was watched each day, in the order first played."""
 
+    def setUp(self):
+        super().setUp()
+        now = time.localtime()                  # at noon, so that no test is run over midnight
+        noon = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 12, 0, 0, 0, 0, -1))
+        started = time.monotonic()
+        self.hub.clock = self.hub.store.clock = lambda: noon + time.monotonic() - started
+
     def test_the_days_plays_in_order(self):
         import time as _time
         day = _time.strftime("%Y-%m-%d", _time.localtime(self.hub.clock()))
